@@ -28,6 +28,7 @@
   } from '@lucide/svelte'
   import RecipientField from './RecipientField.svelte'
   import AttachmentViewerModal from './AttachmentViewerModal.svelte'
+  import OnlyOfficeModal from './OnlyOfficeModal.svelte'
   import type { AppInfo, Attachment, ComposeMode, Contact, UploadInfo } from '@/lib/types'
   import { MOD_KEY } from '@/lib/format'
   import { api, apiUrl, attachmentUrl, uploadAttachment, uploadUrl } from '@/lib/api'
@@ -97,6 +98,7 @@
   let uploading = $state(0)
   let dragOver = $state(false)
   let previewAtt = $state<ComposeAttachment | null>(null)
+  let officePreviewAtt = $state<ComposeAttachment | null>(null)
 
   // ----- WYSIWYG editor state -----
   let sourceMode = $state(false)
@@ -844,7 +846,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (previewAtt) return
+    if (previewAtt || officePreviewAtt) return
     const mod = event.metaKey || event.ctrlKey
     if (mod && event.key === 'Enter') {
       event.preventDefault()
@@ -1203,13 +1205,30 @@
                 {#if inline}・內嵌圖片{:else if att.kind === 'image'}・圖片{/if}
               </span>
             </span>
+            {#if appInfo?.onlyofficeEnabled && att.office}
+              <button
+                type="button"
+                class="attachment-office"
+                onclick={() => {
+                  previewAtt = null
+                  officePreviewAtt = att
+                }}
+                aria-label={`以 OnlyOffice 檢視 ${att.name}`}
+                title="以 OnlyOffice 檢視（唯讀）"
+              >
+                O
+              </button>
+            {/if}
             {#if isPreviewableAttachment(att.name, att.kind)}
               <button
                 type="button"
                 class="attachment-view"
-                onclick={() => (previewAtt = att)}
+                onclick={() => {
+                  officePreviewAtt = null
+                  previewAtt = att
+                }}
                 aria-label={`檢視 ${att.name}`}
-                title="檢視附件（唯讀）"
+                title={appInfo?.onlyofficeEnabled && att.office ? '內建檢視（唯讀）' : '檢視附件（唯讀）'}
               >
                 <Eye size={13} />
               </button>
@@ -1267,8 +1286,25 @@
       attachment={previewAtt}
       url={previewAtt.previewUrl}
       downloadUrl={`${previewAtt.previewUrl}${previewAtt.previewUrl.includes('?') ? '&' : '?'}download=1`}
+      uploadId={previewAtt.id}
       appInfo={appInfo}
+      onOpenUploadOffice={(att) => {
+        previewAtt = null
+        officePreviewAtt = att as ComposeAttachment
+      }}
       onClose={() => (previewAtt = null)}
+    />
+  {/key}
+{/if}
+
+{#if officePreviewAtt && appInfo}
+  {#key officePreviewAtt.id}
+    <OnlyOfficeModal
+      uploadId={officePreviewAtt.id}
+      attachment={officePreviewAtt}
+      mode="view"
+      appInfo={appInfo}
+      onClose={() => (officePreviewAtt = null)}
     />
   {/key}
 {/if}
@@ -1937,6 +1973,7 @@
   }
 
   .attachment-remove,
+  .attachment-office,
   .attachment-view {
     display: inline-flex;
     align-items: center;
@@ -1949,6 +1986,20 @@
     transition:
       background-color 0.14s var(--ease),
       color 0.14s var(--ease);
+  }
+
+  .attachment-office {
+    font-size: 11px;
+    font-weight: 850;
+    line-height: 1;
+    color: #fff6ee;
+    background: linear-gradient(180deg, #f67b4d, #e75d2d);
+    box-shadow: 0 4px 10px -6px rgba(226, 92, 42, 0.7);
+  }
+
+  .attachment-office:hover {
+    filter: brightness(1.07);
+    color: #fff;
   }
 
   .attachment-view:hover {

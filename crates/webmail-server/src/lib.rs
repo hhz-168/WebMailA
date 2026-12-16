@@ -446,15 +446,29 @@ fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: 
 #[derive(Deserialize)]
 struct EditorQuery {
     #[serde(rename = "emailId")]
-    email_id: String,
+    email_id: Option<String>,
     #[serde(rename = "attachmentId")]
-    attachment_id: String,
+    attachment_id: Option<String>,
+    /// Staged compose upload id (not yet saved as a draft or sent).
+    #[serde(rename = "uploadId")]
+    upload_id: Option<String>,
     mode: Option<String>,
 }
 
 async fn office_editor(State(state): State<AppState>, Query(query): Query<EditorQuery>) -> Response {
     let mode = query.mode.as_deref().filter(|m| *m == "edit" || *m == "view");
-    match state.store.create_editor_session(&query.email_id, &query.attachment_id, mode) {
+    let result = if let Some(upload_id) = query.upload_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        state.store.create_upload_editor_session(upload_id, mode)
+    } else {
+        match (
+            query.email_id.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+            query.attachment_id.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        ) {
+            (Some(email_id), Some(attachment_id)) => state.store.create_editor_session(email_id, attachment_id, mode),
+            _ => Err(StoreError::Invalid("缺少 emailId + attachmentId 或 uploadId".to_string())),
+        }
+    };
+    match result {
         Ok(session) => Html(office_page::editor_html(&session)).into_response(),
         Err(StoreError::Office(OfficeError::Disabled)) => {
             let hint = "WEBMAIL_ONLYOFFICE_PUBLIC_URL=http://localhost:8082\nWEBMAIL_ONLYOFFICE_JWT_SECRET=請換成一組足夠長的隨機字串\nWEBMAIL_BACKEND_URL=http://webmail:8080\n\n# 最簡單的方式：使用專案內附的 Docker Compose\ndocker compose up -d --build\n# 開啟 http://localhost:8080";

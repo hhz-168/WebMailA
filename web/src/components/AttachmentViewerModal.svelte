@@ -44,17 +44,36 @@
     url: string
     downloadUrl: string
     emailId?: string | null
+    /// Staged compose upload id when previewing an attachment before it is saved/sent.
+    uploadId?: string | null
     appInfo?: AppInfo | null
     onOpenOffice?: (emailId: string, attachment: Attachment, mode: 'edit' | 'view') => void
+    onOpenUploadOffice?: (attachment: Attachment | UploadInfo, mode: 'edit' | 'view') => void
     onClose: () => void
   }
 
-  let { attachment, url, downloadUrl, emailId = null, appInfo = null, onOpenOffice, onClose }: Props = $props()
+  let {
+    attachment,
+    url,
+    downloadUrl,
+    emailId = null,
+    uploadId = null,
+    appInfo = null,
+    onOpenOffice,
+    onOpenUploadOffice,
+    onClose
+  }: Props = $props()
 
   const mode = $derived(previewModeFor(attachment.name, attachment.kind))
   const ext = $derived(attachmentExt(attachment.name))
   const metaLabel = $derived(previewModeLabel(mode, attachment.name))
-  const officeAvailable = $derived(!!(attachment.office && appInfo?.onlyofficeEnabled && emailId && onOpenOffice))
+  const officeAvailable = $derived(
+    !!(
+      attachment.office &&
+      appInfo?.onlyofficeEnabled &&
+      ((emailId && onOpenOffice) || (uploadId && onOpenUploadOffice))
+    )
+  )
   const engineName = $derived(
     mode === 'pdf'
       ? 'PDF.js'
@@ -138,8 +157,12 @@
   }
 
   function openInOffice() {
-    if (!emailId || !onOpenOffice) return
     // Keep the preview read-only; OnlyOffice's modal offers an explicit switch to edit mode.
+    if (uploadId && onOpenUploadOffice) {
+      onOpenUploadOffice(attachment, 'view')
+      return
+    }
+    if (!emailId || !onOpenOffice) return
     onOpenOffice(emailId, attachment as Attachment, 'view')
   }
 

@@ -1170,10 +1170,44 @@ impl Store {
         Ok(session)
     }
 
+    /// Build an OnlyOffice session for a staged compose upload (not yet committed to a draft
+    /// or sent mail). The synthetic `upload:{id}` email key keeps signed references separate
+    /// from real mail attachments.
+    pub fn create_upload_editor_session(&self, upload_id: &str, mode: Option<&str>) -> Result<EditorSession, StoreError> {
+        let cfg = self.onlyoffice.as_ref().ok_or(OfficeError::Disabled)?;
+        let (info, path) = self.upload(upload_id)?;
+        let meta = fs::metadata(&path)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let stamp = format!("{}-{}", meta.len(), mtime);
+        let attachment = upload_as_attachment(&info);
+        let settings = self.settings.read().unwrap().clone();
+        let key = format!("{}{}", UPLOAD_EMAIL_PREFIX, info.id);
+        let session = office::build_editor_session(
+            cfg,
+            &key,
+            &attachment,
+            &stamp,
+            mode,
+            &settings.display_name(),
+            &settings.email,
+        )?;
+        Ok(session)
+    }
+
     /// Resolve the signed download reference Document Server uses to fetch a file.
     pub fn office_download(&self, token: &str) -> Result<(Attachment, Vec<u8>), StoreError> {
         let cfg = self.onlyoffice.as_ref().ok_or(OfficeError::Disabled)?;
         let claims = cfg.verify_ref(token, "download")?;
+        if let Some(upload_id) = claims.email_id.strip_prefix(UPLOAD_EMAIL_PREFIX) {
+            let (info, path) = self.upload(upload_id)?;
+            let bytes = fs::read(path)?;
+            return Ok((upload_as_attachment(&info), bytes));
+        }
         let (_, attachment, path) = self.attachment(&claims.email_id, &claims.attachment_id)?;
         let bytes = fs::read(path)?;
         Ok((attachment, bytes))
@@ -1191,6 +1225,14 @@ impl Store {
 
     /// Persist edited bytes returned by OnlyOffice and refresh size + Markdown front matter.
     pub fn store_office_result(&self, claims: &RefClaims, bytes: &[u8]) -> Result<(), StoreError> {
+        if let Some(upload_id) = claims.email_id.strip_prefix(UPLOAD_EMAIL_PREFIX) {
+            let (mut info, path) = self.upload(upload_id)?;
+            fs::write(&path, bytes)?;
+            info.size = bytes.len() as u64;
+            fs::create_dir_all(self.upload_meta_dir())?;
+            fs::write(self.upload_record_path(&info.id), serde_json::to_vec_pretty(&info)?)?;
+            return Ok(());
+        }
         let mut state = self.state.write().unwrap();
         let email = state
             .emails
@@ -1224,6 +1266,19 @@ impl Store {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+const UPLOAD_EMAIL_PREFIX: &str = "upload:";
+
+fn upload_as_attachment(info: &UploadInfo) -> Attachment {
+    Attachment {
+        id: info.id.clone(),
+        name: info.name.clone(),
+        mime: info.mime.clone(),
+        size: info.size,
+        kind: info.kind.clone(),
+        office: info.office,
+    }
+}
+
 fn new_id(prefix: &str) -> String {
     let raw = Uuid::new_v4().simple().to_string();
     format!("{}-{}", prefix, &raw[..10])
@@ -1982,5 +2037,46 @@ mod tests {
         // Disabled installations return a clear error.
         let disabled = Store::open(tempfile::tempdir().unwrap().path(), None, true).unwrap();
         assert!(matches!(disabled.create_editor_session("m-q4-2", "att-q4-2-1", None), Err(StoreError::Office(OfficeError::Disabled))));
+    }
+
+    #[test]
+    fn onlyoffice_supports_staged_compose_uploads() {
+        use crate::office::OnlyOfficeConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = OnlyOfficeConfig {
+            public_url: "http://localhost:8082".into(),
+            backend_url: "http://webmail.test".into(),
+            jwt_secret: "secret-for-tests".into(),
+        };
+        let store = Store::open(dir.path(), Some(cfg.clone()), true).unwrap();
+        let uploaded = store.store_upload(Some("memo.docx"), None, b"PK\x03\x04-docx-bytes".to_vec()).unwrap();
+        assert!(uploaded.office);
+        let session = store.create_upload_editor_session(&uploaded.id, Some("view")).unwrap();
+        assert!(!session.can_edit);
+        assert_eq!(session.doc_type, "word");
+        let key = session.config["document"]["key"].clone();
+
+        // Download ref resolves back to the staged upload bytes.
+        let dl_token = session.config["document"]["url"].as_str().unwrap().split("token=").nth(1).unwrap();
+        let dl = store.office_download(dl_token);
+        assert!(dl.is_ok(), "upload download failed: {:?}", dl.err());
+        let (att, bytes) = dl.unwrap();
+        assert_eq!(att.name, "memo.docx");
+        assert_eq!(bytes, b"PK\x03\x04-docx-bytes");
+
+        // Edit callback overwrites the staged upload and updates its metadata size.
+        let cb_ref = session.config["editorConfig"]["callbackUrl"].as_str().unwrap().split("token=").nth(1).unwrap();
+        let claims = store.verify_callback_ref(cb_ref).unwrap();
+        assert_eq!(claims.email_id, format!("upload:{}", uploaded.id));
+        let edited = b"PK\x03\x04-edited-docx".to_vec();
+        store.store_office_result(&claims, &edited).unwrap();
+        let (info, path) = store.upload(&uploaded.id).unwrap();
+        assert_eq!(info.size, edited.len() as u64);
+        assert_eq!(fs::read(path).unwrap(), edited);
+
+        // Mode participates in the document key so view/edit sessions don't share cache.
+        let edit_session = store.create_upload_editor_session(&uploaded.id, Some("edit")).unwrap();
+        assert!(edit_session.can_edit);
+        assert_ne!(edit_session.config["document"]["key"], key);
     }
 }

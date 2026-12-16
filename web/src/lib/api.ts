@@ -171,6 +171,28 @@ export function officeEditorUrl(emailId: string, attachmentId: string, mode: 'ed
   return apiUrl(`/api/office/editor?${params.toString()}`)
 }
 
+/** Open an OnlyOffice session for a staged compose upload (not yet saved as a draft). */
+export function officeUploadEditorUrl(uploadId: string, mode: 'edit' | 'view'): string {
+  const params = new URLSearchParams({ uploadId, mode })
+  return apiUrl(`/api/office/editor?${params.toString()}`)
+}
+
+export async function downloadUpload(uploadId: string, filename?: string): Promise<void> {
+  const url = uploadUrl(uploadId, true)
+  if (isTauriRuntime()) {
+    await openExternal(url)
+    return
+  }
+  const a = document.createElement('a')
+  a.href = url
+  if (filename) a.download = filename
+  a.rel = 'noopener'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+}
+
 export async function downloadAttachment(emailId: string, attachmentId: string): Promise<void> {
   const url = attachmentUrl(emailId, attachmentId, true)
   if (isTauriRuntime()) {

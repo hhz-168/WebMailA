@@ -12,20 +12,21 @@
     Server,
     X
   } from '@lucide/svelte'
-  import type { AppInfo, Attachment } from '@/lib/types'
+  import type { AppInfo, Attachment, UploadInfo } from '@/lib/types'
   import { attachmentExt, formatFileSize, isEditableOffice } from '@/lib/format'
-  import { copyText, downloadAttachment, officeEditorUrl, openExternal } from '@/lib/api'
+  import { copyText, downloadAttachment, downloadUpload, officeEditorUrl, officeUploadEditorUrl, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
 
   interface Props {
-    emailId: string
-    attachment: Attachment
+    emailId?: string | null
+    uploadId?: string | null
+    attachment: Attachment | UploadInfo
     mode: 'edit' | 'view'
     appInfo: AppInfo
     onClose: () => void
   }
 
-  let { emailId, attachment, mode, appInfo, onClose }: Props = $props()
+  let { emailId = null, uploadId = null, attachment, mode, appInfo, onClose }: Props = $props()
 
   const enabled = $derived(appInfo.onlyofficeEnabled)
   const ext = $derived(attachmentExt(attachment.name))
@@ -36,12 +37,15 @@
   let editOverride = $state(false)
 
   const activeMode = $derived<'edit' | 'view'>(editOverride ? 'edit' : mode)
-  const editorUrl = $derived(officeEditorUrl(emailId, attachment.id, activeMode))
+  const editorUrl = $derived(
+    uploadId ? officeUploadEditorUrl(uploadId, activeMode) : officeEditorUrl(emailId ?? '', attachment.id, activeMode)
+  )
   const canSwitchToEdit = $derived(enabled && activeMode === 'view' && isEditableOffice(attachment.name))
 
   // Reset the local mode override whenever a different attachment (or requested mode) opens.
   $effect(() => {
     void emailId
+    void uploadId
     void attachment.id
     void mode
     editOverride = false
@@ -62,6 +66,7 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
       event.preventDefault()
+      event.stopPropagation()
       onClose()
     }
   }
@@ -71,7 +76,11 @@
   }
 
   async function handleDownload() {
-    await downloadAttachment(emailId, attachment.id)
+    if (uploadId) {
+      await downloadUpload(uploadId, attachment.name)
+      return
+    }
+    if (emailId) await downloadAttachment(emailId, attachment.id)
   }
 
   async function copyCommand() {
