@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CheckCircle2, CircleAlert, Command, Menu, Search, X } from '@lucide/svelte'
+  import { CheckCircle2, CircleAlert, Command, Menu, Search, Settings, X } from '@lucide/svelte'
   import BrandMark from './BrandMark.svelte'
   import Avatar from './Avatar.svelte'
   import type { AppInfo, Contact } from '@/lib/types'
@@ -12,6 +12,7 @@
     connection?: 'online' | 'offline'
     onOpenPalette: () => void
     onOpenSidebar: () => void
+    onOpenSettings: () => void
     onSearchFocus?: () => void
   }
 
@@ -21,7 +22,8 @@
     searchQuery = $bindable(''),
     connection = 'online',
     onOpenPalette,
-    onOpenSidebar
+    onOpenSidebar,
+    onOpenSettings
   }: Props = $props()
 
   let inputEl: HTMLInputElement | undefined = $state()
@@ -104,14 +106,34 @@
         <span class="office-dot"></span>
         OnlyOffice {appInfo.onlyofficeEnabled ? '已連線' : '未設定'}
       </span>
+      <button
+        type="button"
+        class="status-pill mail-pill"
+        class:is-on={appInfo.imapConfigured}
+        title={appInfo.imapConfigured
+          ? 'IMAP 收信與 SMTP 寄信已設定，點擊開啟帳號設定'
+          : '尚未設定 IMAP／SMTP 伺服器，點擊開啟帳號設定'}
+        onclick={onOpenSettings}
+      >
+        <span class="office-dot"></span>
+        {appInfo.imapConfigured ? 'IMAP 已連線' : 'IMAP 未設定'}
+      </button>
     </div>
-    <div class="account" title={`${account.name} · ${account.email}`}>
+    <button
+      type="button"
+      class="account"
+      title={`${account.name} · ${account.email} — 點擊開啟帳號與伺服器設定`}
+      onclick={onOpenSettings}
+    >
       <Avatar name={account.name} email={account.email} size={36} />
       <div class="account-text">
         <span class="account-name">{account.name}</span>
         <span class="account-mail">{account.email}</span>
       </div>
-    </div>
+      <span class="account-gear" aria-hidden="true">
+        <Settings size={15} strokeWidth={2} />
+      </span>
+    </button>
   </div>
 </header>
 
@@ -344,12 +366,65 @@
     box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.18);
   }
 
+  .mail-pill {
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease),
+      border-color 0.15s var(--ease);
+  }
+
+  .mail-pill:hover {
+    border-color: rgba(30, 91, 72, 0.22);
+    background: var(--forest-soft);
+    color: var(--forest);
+  }
+
+  .mail-pill.is-on {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .mail-pill.is-on .office-dot {
+    background: #2a8a68;
+    box-shadow: 0 0 0 3px rgba(42, 138, 104, 0.18);
+  }
+
   .account {
     display: flex;
     align-items: center;
     gap: 9px;
-    padding-left: 12px;
+    padding: 4px 6px 4px 12px;
+    margin: -4px 0;
     border-left: 1px solid var(--line);
+    border-radius: 0 12px 12px 0;
+    text-align: left;
+    transition: background-color 0.15s var(--ease);
+  }
+
+  .account:hover {
+    background: rgba(20, 33, 26, 0.045);
+  }
+
+  .account-gear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    flex: none;
+    border-radius: 8px;
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.05);
+    transition:
+      color 0.15s var(--ease),
+      background-color 0.15s var(--ease);
+  }
+
+  .account:hover .account-gear {
+    color: var(--forest);
+    background: var(--forest-soft);
   }
 
   .account-text {
@@ -377,7 +452,7 @@
     .brand-sub {
       display: none;
     }
-    .status-pill:not(.office-pill) {
+    .status-pill:not(.office-pill):not(.mail-pill) {
       display: none;
     }
     .account-text {
@@ -415,6 +490,13 @@
 
   @media (max-width: 720px) {
     .account {
+      padding-left: 8px;
+      gap: 6px;
+    }
+    .account-text {
+      display: none;
+    }
+    .mail-pill {
       display: none;
     }
     .search-palette {

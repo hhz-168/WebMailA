@@ -174,7 +174,11 @@
         replyToEmailId: replyToEmailId ?? null,
         draftId: draftId ?? null
       })
-      pushToast('郵件已寄出', 'success', `「${subject.trim() || '（無主旨）'}」已存成 Markdown 並加入已寄出`)
+      if (result.smtpConfigured && result.delivered) {
+        pushToast('郵件已透過 SMTP 寄出', 'success', `「${subject.trim() || '（無主旨）'}」已送出，副本存成 Markdown 並加入已寄出`)
+      } else {
+        pushToast('郵件已存到「已寄出」', 'info', `「${subject.trim() || '（無主旨）'}」目前為純本機模式；可在設定頁填入 SMTP 後真正寄出`)
+      }
       sending = false
       onSent(result, mode)
     } catch (err) {

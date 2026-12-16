@@ -9,6 +9,7 @@
   import ComposeDrawer from './components/ComposeDrawer.svelte'
   import OnlyOfficeModal from './components/OnlyOfficeModal.svelte'
   import CommandPalette from './components/CommandPalette.svelte'
+  import SettingsModal from './components/SettingsModal.svelte'
   import ToastHost from './components/ToastHost.svelte'
   import BrandMark from './components/BrandMark.svelte'
   import type {
@@ -20,7 +21,9 @@
     Contact,
     Email,
     LayoutMode,
+    SettingsPublic,
     SortMode,
+    SyncReport,
     ThreadDetail,
     ThreadSummary,
     ThreadView
@@ -94,6 +97,7 @@
 
   let sidebarOpen = $state(false)
   let paletteOpen = $state(false)
+  let settingsOpen = $state(false)
   let shortcutsOpen = $state(false)
   let compose = $state<ComposeState | null>(null)
   let office = $state<OfficeState | null>(null)
@@ -548,6 +552,32 @@
     }
   }
 
+  // ---------- Account / IMAP / SMTP settings ----------
+  async function handleSettingsSaved(settings: SettingsPublic) {
+    if (!boot) return
+    boot = {
+      ...boot,
+      account: {
+        name: settings.name || boot.account.name,
+        email: settings.email || boot.account.email
+      },
+      app: {
+        ...boot.app,
+        imapConfigured: settings.imapConfigured,
+        smtpConfigured: settings.smtpConfigured
+      }
+    }
+    try {
+      boot = await api.bootstrap()
+    } catch {
+      // keep the optimistic update when the backend hiccups
+    }
+  }
+
+  async function handleMailSynced(_report: SyncReport) {
+    await refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })
+  }
+
   // ---------- Composer ----------
   function formatRecipient(c: Contact): string {
     return c.name ? `${c.name} <${c.email}>` : c.email
@@ -743,6 +773,7 @@
       paletteOpen = !paletteOpen
       return
     }
+    if (settingsOpen) return
     if (compose || office || paletteOpen) return
     if (event.key === 'Escape' && sidebarOpen) {
       sidebarOpen = false
@@ -873,6 +904,7 @@
           {connection}
           onOpenPalette={() => (paletteOpen = true)}
           onOpenSidebar={() => (sidebarOpen = !sidebarOpen)}
+          onOpenSettings={() => (settingsOpen = true)}
         />
 
         <CommandBar
@@ -995,10 +1027,22 @@
       onToggleView={toggleLayout}
       onMarkAllRead={() => void markAllRead()}
       onRefresh={() => void manualRefresh()}
+      onOpenSettings={() => {
+        paletteOpen = false
+        settingsOpen = true
+      }}
       onShowShortcuts={() => {
         paletteOpen = false
         shortcutsOpen = true
       }}
+    />
+  {/if}
+
+  {#if settingsOpen}
+    <SettingsModal
+      onClose={() => (settingsOpen = false)}
+      onSaved={handleSettingsSaved}
+      onSynced={handleMailSynced}
     />
   {/if}
 

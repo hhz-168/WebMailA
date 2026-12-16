@@ -244,6 +244,7 @@ impl SeedCtx {
             attachments,
             category: spec.category.to_string(),
             cover: spec.cover.map(|c| c.to_string()),
+            message_id: None,
             body_md: spec.body,
         });
     }

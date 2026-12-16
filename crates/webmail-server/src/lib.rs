@@ -5,16 +5,18 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use webmail_core::mailio;
 use webmail_core::media::render_media;
 use webmail_core::model::{Bootstrap, ThreadDetail, ThreadSummary};
 use webmail_core::office::{OfficeError, OnlyOfficeConfig};
+use webmail_core::settings::{PublicSettings, SettingsUpdate};
 use webmail_core::store::StoreError;
 use webmail_core::{BulkRequest, DraftRequest, SendRequest, Store, ThreadQuery};
 
@@ -84,6 +86,9 @@ fn api_router() -> Router<AppState> {
         .route("/emails/bulk", post(bulk))
         .route("/emails/send", post(send_mail))
         .route("/emails/draft", post(save_draft))
+        .route("/settings", get(get_settings).put(update_settings))
+        .route("/settings/test", post(test_settings))
+        .route("/sync", post(sync_mailbox))
         .route("/emails/{id}/markdown", get(email_markdown))
         .route("/emails/{email_id}/attachments/{attachment_id}", get(attachment))
         .route("/media/{key}", get(media))
@@ -146,8 +151,33 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
 }
 
 async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) -> Response {
-    match state.store.send(req) {
-        Ok(email) => (StatusCode::CREATED, Json(email)).into_response(),
+    let prepared = match state.store.prepare_send(req) {
+        Ok(prepared) => prepared,
+        Err(err) => return store_error_response(err),
+    };
+    let settings = state.store.settings();
+    let smtp_configured = settings.smtp_configured();
+    let delivered = if smtp_configured {
+        let email = prepared.email.clone();
+        let in_reply_to = prepared.in_reply_to.clone();
+        let task_settings = settings.clone();
+        match tokio::task::spawn_blocking(move || mailio::send_via_smtp(&task_settings, &email, in_reply_to.as_deref())).await {
+            Ok(Ok(())) => true,
+            Ok(Err(message)) => return error_json(StatusCode::BAD_GATEWAY, message),
+            Err(err) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("寄送工作失敗：{err}")),
+        }
+    } else {
+        false
+    };
+    match state.store.finalize_send(prepared) {
+        Ok(email) => {
+            let mut value = serde_json::to_value(&email).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("delivered".to_string(), Value::Bool(delivered));
+                obj.insert("smtpConfigured".to_string(), Value::Bool(smtp_configured));
+            }
+            (StatusCode::CREATED, Json(value)).into_response()
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -156,6 +186,101 @@ async fn save_draft(State(state): State<AppState>, Json(req): Json<DraftRequest>
     match state.store.save_draft(req) {
         Ok(email) => Json(email).into_response(),
         Err(err) => store_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account settings (IMAP / SMTP)
+// ---------------------------------------------------------------------------
+async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
+    Json(state.store.public_settings())
+}
+
+async fn update_settings(State(state): State<AppState>, Json(req): Json<SettingsUpdate>) -> Response {
+    match state.store.update_settings(&req) {
+        Ok(settings) => Json(settings).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+#[derive(Serialize)]
+struct ProtocolCheck {
+    ok: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    skipped: bool,
+    message: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl ProtocolCheck {
+    fn ok(message: String) -> Self {
+        Self { ok: true, skipped: false, message }
+    }
+    fn failed(message: impl Into<String>) -> Self {
+        Self { ok: false, skipped: false, message: message.into() }
+    }
+    fn skipped(message: impl Into<String>) -> Self {
+        Self { ok: false, skipped: true, message: message.into() }
+    }
+}
+
+async fn test_settings(State(state): State<AppState>, Json(req): Json<SettingsUpdate>) -> Response {
+    let settings = match state.store.merge_settings_update(&req) {
+        Ok(settings) => settings,
+        Err(err) => return store_error_response(err),
+    };
+
+    let imap_settings = settings.clone();
+    let imap_task = tokio::task::spawn_blocking(move || {
+        if !imap_settings.imap_configured() {
+            ProtocolCheck::skipped("尚未填寫 IMAP 伺服器，略過收信測試")
+        } else if imap_settings.password.is_empty() {
+            ProtocolCheck::failed("尚未輸入信箱密碼（或應用程式密碼）")
+        } else {
+            match mailio::test_imap(&imap_settings) {
+                Ok(message) => ProtocolCheck::ok(message),
+                Err(message) => ProtocolCheck::failed(message),
+            }
+        }
+    });
+
+    let smtp_settings = settings.clone();
+    let smtp_task = tokio::task::spawn_blocking(move || {
+        if !smtp_settings.smtp_configured() {
+            ProtocolCheck::skipped("尚未填寫 SMTP 伺服器，略過寄信測試")
+        } else if smtp_settings.password.is_empty() {
+            ProtocolCheck::failed("尚未輸入信箱密碼（或應用程式密碼）")
+        } else {
+            match mailio::test_smtp(&smtp_settings) {
+                Ok(message) => ProtocolCheck::ok(message),
+                Err(message) => ProtocolCheck::failed(message),
+            }
+        }
+    });
+
+    let (imap, smtp) = tokio::join!(imap_task, smtp_task);
+    let imap = imap.unwrap_or_else(|err| ProtocolCheck::failed(format!("IMAP 測試執行失敗：{err}")));
+    let smtp = smtp.unwrap_or_else(|err| ProtocolCheck::failed(format!("SMTP 測試執行失敗：{err}")));
+    Json(json!({ "imap": imap, "smtp": smtp })).into_response()
+}
+
+async fn sync_mailbox(State(state): State<AppState>) -> Response {
+    let settings = state.store.settings();
+    if !settings.imap_configured() {
+        return error_json(StatusCode::BAD_REQUEST, "尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫");
+    }
+    if settings.password.is_empty() {
+        return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫");
+    }
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || mailio::sync_mailbox(&store, &settings)).await;
+    match result {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(message)) => error_json(StatusCode::BAD_GATEWAY, message),
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("同步工作失敗：{err}")),
     }
 }
 

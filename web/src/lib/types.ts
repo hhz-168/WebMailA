@@ -84,7 +84,64 @@ export interface AppInfo {
   vaultDir: string
   onlyofficeEnabled: boolean
   onlyofficePublicUrl: string | null
+  imapConfigured: boolean
+  smtpConfigured: boolean
   demo: boolean
+}
+
+export type MailSecurity = 'tls' | 'starttls' | 'none'
+
+export interface SettingsPublic {
+  name: string
+  email: string
+  username: string
+  hasPassword: boolean
+  imapHost: string
+  imapPort: number
+  imapSecurity: MailSecurity | string
+  imapFolder: string
+  syncLimit: number
+  smtpHost: string
+  smtpPort: number
+  smtpSecurity: MailSecurity | string
+  imapConfigured: boolean
+  smtpConfigured: boolean
+}
+
+export interface SettingsUpdate {
+  name: string
+  email: string
+  username: string
+  password: string
+  imapHost: string
+  imapPort: number
+  imapSecurity: string
+  imapFolder: string
+  syncLimit: number
+  smtpHost: string
+  smtpPort: number
+  smtpSecurity: string
+}
+
+export interface ProtocolCheck {
+  ok: boolean
+  skipped?: boolean
+  message: string
+}
+
+export interface SettingsTestResult {
+  imap: ProtocolCheck
+  smtp: ProtocolCheck
+}
+
+export interface SyncReport {
+  folder: string
+  totalInMailbox: number
+  fetched: number
+  added: number
+  updated: number
+  skipped: number
+  errors: string[]
 }
 
 export interface Bootstrap {

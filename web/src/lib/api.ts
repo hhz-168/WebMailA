@@ -4,6 +4,10 @@ import type {
   BulkResult,
   DraftRequest,
   SendRequest,
+  SettingsPublic,
+  SettingsTestResult,
+  SettingsUpdate,
+  SyncReport,
   ThreadDetail,
   ThreadQueryParams,
   ThreadSummary
@@ -200,11 +204,27 @@ export const api = {
     })
   },
 
-  send(req: SendRequest): Promise<{ id: string; threadId: string }> {
+  send(req: SendRequest): Promise<{ id: string; threadId: string; delivered?: boolean; smtpConfigured?: boolean }> {
     return request('/api/emails/send', { method: 'POST', body: JSON.stringify(req) })
   },
 
   saveDraft(req: DraftRequest): Promise<{ id: string; threadId: string }> {
     return request('/api/emails/draft', { method: 'POST', body: JSON.stringify(req) })
+  },
+
+  getSettings(): Promise<SettingsPublic> {
+    return request<SettingsPublic>('/api/settings')
+  },
+
+  saveSettings(req: SettingsUpdate): Promise<SettingsPublic> {
+    return request<SettingsPublic>('/api/settings', { method: 'PUT', body: JSON.stringify(req) })
+  },
+
+  testSettings(req: SettingsUpdate): Promise<SettingsTestResult> {
+    return request<SettingsTestResult>('/api/settings/test', { method: 'POST', body: JSON.stringify(req) })
+  },
+
+  sync(): Promise<SyncReport> {
+    return request<SyncReport>('/api/sync', { method: 'POST' })
   }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Command, LayoutGrid, List, MailOpen, RefreshCw, Search, SquarePen, UserRound } from '@lucide/svelte'
+  import { Command, LayoutGrid, List, MailOpen, RefreshCw, Search, Settings, SquarePen, UserRound } from '@lucide/svelte'
   import type { Component } from 'svelte'
   import type { Contact } from '@/lib/types'
   import Avatar from './Avatar.svelte'
@@ -12,10 +12,11 @@
     onToggleView: () => void
     onMarkAllRead: () => void
     onRefresh: () => void
+    onOpenSettings: () => void
     onShowShortcuts: () => void
   }
 
-  let { contacts, view, onClose, onCompose, onToggleView, onMarkAllRead, onRefresh, onShowShortcuts }: Props = $props()
+  let { contacts, view, onClose, onCompose, onToggleView, onMarkAllRead, onRefresh, onOpenSettings, onShowShortcuts }: Props = $props()
 
   interface PaletteItem {
     id: string
@@ -71,6 +72,14 @@
       icon: RefreshCw,
       hint: 'R',
       run: onRefresh
+    },
+    {
+      id: 'settings',
+      group: '指令',
+      title: '帳號與郵件伺服器設定',
+      subtitle: '設定 IMAP 收信、SMTP 寄信、密碼與顯示名稱',
+      icon: Settings,
+      run: onOpenSettings
     },
     {
       id: 'shortcuts',

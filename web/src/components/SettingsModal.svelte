@@ -1,0 +1,1385 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import {
+    AtSign,
+    CheckCircle2,
+    CircleAlert,
+    Eye,
+    EyeOff,
+    Inbox,
+    KeyRound,
+    Mail,
+    RefreshCw,
+    RotateCw,
+    Save,
+    Send,
+    Server,
+    Settings,
+    X
+  } from '@lucide/svelte'
+  import type { ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport } from '@/lib/types'
+  import { api } from '@/lib/api'
+  import { pushToast } from '@/lib/toast.svelte'
+
+  interface Props {
+    onClose: () => void
+    onSaved: (settings: SettingsPublic) => Promise<void> | void
+    onSynced: (report: SyncReport) => Promise<void> | void
+  }
+
+  let { onClose, onSaved, onSynced }: Props = $props()
+
+  interface Preset {
+    id: string
+    label: string
+    imapHost: string
+    imapPort: number
+    imapSecurity: string
+    smtpHost: string
+    smtpPort: number
+    smtpSecurity: string
+    hint?: string
+  }
+
+  const PRESETS: Preset[] = [
+    {
+      id: 'gmail',
+      label: 'Gmail',
+      imapHost: 'imap.gmail.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 465,
+      smtpSecurity: 'tls',
+      hint: 'Gmail 需先開啟兩步驟驗證，並在 Google 帳號產生「應用程式密碼」填入下方密碼欄。'
+    },
+    {
+      id: 'outlook',
+      label: 'Outlook',
+      imapHost: 'outlook.office365.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp.office365.com',
+      smtpPort: 587,
+      smtpSecurity: 'starttls',
+      hint: 'Microsoft 365 / Outlook.com 帳號；若組織停用基本驗證，請改用該服務提供的應用程式密碼。'
+    },
+    {
+      id: 'icloud',
+      label: 'iCloud',
+      imapHost: 'imap.mail.me.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp.mail.me.com',
+      smtpPort: 587,
+      smtpSecurity: 'starttls',
+      hint: 'iCloud 信箱需在 Apple ID 管理頁產生「App 專用密碼」。'
+    },
+    {
+      id: 'yahoo',
+      label: 'Yahoo',
+      imapHost: 'imap.mail.yahoo.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp.mail.yahoo.com',
+      smtpPort: 465,
+      smtpSecurity: 'tls',
+      hint: 'Yahoo 信箱需使用帳號設定中產生的應用程式密碼。'
+    },
+    {
+      id: 'qq',
+      label: 'QQ 信箱',
+      imapHost: 'imap.qq.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp.qq.com',
+      smtpPort: 465,
+      smtpSecurity: 'tls',
+      hint: '請先到 QQ 信箱「設定 → 帳戶」開啟 IMAP/SMTP 服務，並使用取得的授權碼作為密碼。'
+    },
+    {
+      id: '163',
+      label: '163 信箱',
+      imapHost: 'imap.163.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp.163.com',
+      smtpPort: 465,
+      smtpSecurity: 'tls',
+      hint: '請先開啟 IMAP/SMTP 服務，並使用「授權碼」作為密碼。'
+    }
+  ]
+
+  const SECURITY_OPTIONS = [
+    { value: 'tls', label: 'SSL/TLS（隱式加密）' },
+    { value: 'starttls', label: 'STARTTLS（連線後升級）' },
+    { value: 'none', label: '無加密（僅限內網）' }
+  ]
+
+  let loading = $state(true)
+  let loadError = $state('')
+  let errorMessage = $state('')
+  let saving = $state(false)
+  let testing = $state(false)
+  let syncing = $state(false)
+  let showPassword = $state(false)
+  let hasPassword = $state(false)
+  let testResult = $state<{ imap: ProtocolCheck; smtp: ProtocolCheck } | null>(null)
+  let syncResult = $state<SyncReport | null>(null)
+  let justSaved = $state(false)
+
+  let form = $state<SettingsUpdate>({
+    name: '',
+    email: '',
+    username: '',
+    password: '',
+    imapHost: '',
+    imapPort: 993,
+    imapSecurity: 'tls',
+    imapFolder: 'INBOX',
+    syncLimit: 100,
+    smtpHost: '',
+    smtpPort: 465,
+    smtpSecurity: 'tls'
+  })
+
+  const busy = $derived(saving || testing || syncing)
+
+  const imapReady = $derived(form.imapHost.trim().length > 0)
+  const smtpReady = $derived(form.smtpHost.trim().length > 0)
+  const activePreset = $derived(
+    PRESETS.find(
+      (p) =>
+        p.imapHost === form.imapHost.trim() &&
+        p.smtpHost === form.smtpHost.trim() &&
+        p.imapPort === Number(form.imapPort) &&
+        p.smtpPort === Number(form.smtpPort)
+    ) ?? null
+  )
+
+  const testRows = $derived(
+    testResult
+      ? [
+          { key: 'imap', label: 'IMAP 收信連線', icon: Inbox, res: testResult.imap },
+          { key: 'smtp', label: 'SMTP 寄信連線', icon: Send, res: testResult.smtp }
+        ]
+      : []
+  )
+
+  onMount(() => {
+    void loadSettings()
+  })
+
+  function hydrate(s: SettingsPublic) {
+    hasPassword = s.hasPassword
+    form = {
+      name: s.name ?? '',
+      email: s.email ?? '',
+      username: s.username ?? '',
+      password: '',
+      imapHost: s.imapHost ?? '',
+      imapPort: Number(s.imapPort) || 993,
+      imapSecurity: s.imapSecurity || 'tls',
+      imapFolder: s.imapFolder || 'INBOX',
+      syncLimit: Number(s.syncLimit) || 100,
+      smtpHost: s.smtpHost ?? '',
+      smtpPort: Number(s.smtpPort) || 465,
+      smtpSecurity: s.smtpSecurity || 'tls'
+    }
+  }
+
+  async function loadSettings() {
+    loading = true
+    loadError = ''
+    try {
+      const settings = await api.getSettings()
+      hydrate(settings)
+    } catch (err) {
+      loadError = (err as Error).message || '無法載入帳號設定'
+    } finally {
+      loading = false
+    }
+  }
+
+  function buildPayload(): SettingsUpdate {
+    return {
+      name: form.name.trim(),
+      email: form.email.trim(),
+      username: form.username.trim(),
+      password: form.password,
+      imapHost: form.imapHost.trim(),
+      imapPort: Number(form.imapPort) || 0,
+      imapSecurity: form.imapSecurity,
+      imapFolder: form.imapFolder.trim() || 'INBOX',
+      syncLimit: Math.min(1000, Math.max(1, Number(form.syncLimit) || 100)),
+      smtpHost: form.smtpHost.trim(),
+      smtpPort: Number(form.smtpPort) || 0,
+      smtpSecurity: form.smtpSecurity
+    }
+  }
+
+  function applyPreset(preset: Preset) {
+    form.imapHost = preset.imapHost
+    form.imapPort = preset.imapPort
+    form.imapSecurity = preset.imapSecurity
+    form.smtpHost = preset.smtpHost
+    form.smtpPort = preset.smtpPort
+    form.smtpSecurity = preset.smtpSecurity
+    testResult = null
+    errorMessage = ''
+    justSaved = false
+  }
+
+  function markDirty() {
+    justSaved = false
+    errorMessage = ''
+    testResult = null
+  }
+
+  async function handleTest() {
+    if (busy) return
+    testing = true
+    errorMessage = ''
+    testResult = null
+    justSaved = false
+    try {
+      testResult = await api.testSettings(buildPayload())
+    } catch (err) {
+      errorMessage = (err as Error).message || '連線測試失敗'
+    } finally {
+      testing = false
+    }
+  }
+
+  async function handleSave(options?: { silent?: boolean }): Promise<SettingsPublic | null> {
+    if (saving || testing || syncing) return null
+    saving = true
+    errorMessage = ''
+    try {
+      const saved = await api.saveSettings(buildPayload())
+      hydrate(saved)
+      justSaved = true
+      await onSaved(saved)
+      if (!options?.silent) {
+        pushToast('帳號設定已儲存', 'success', imapReady && smtpReady ? 'IMAP 與 SMTP 設定已寫入 data/settings.json' : '已更新帳號顯示資訊')
+      }
+      return saved
+    } catch (err) {
+      errorMessage = (err as Error).message || '儲存設定失敗'
+      return null
+    } finally {
+      saving = false
+    }
+  }
+
+  async function handleSync() {
+    if (busy) return
+    syncing = true
+    errorMessage = ''
+    syncResult = null
+    try {
+      const saved = await api.saveSettings(buildPayload())
+      hydrate(saved)
+      justSaved = true
+      await onSaved(saved)
+      const report = await api.sync()
+      syncResult = report
+      await onSynced(report)
+      const addedText = report.added > 0 ? `新增 ${report.added} 封郵件` : '沒有新郵件'
+      pushToast(`同步完成：${addedText}`, 'success', `${report.folder} 共 ${report.totalInMailbox} 封，檢查 ${report.fetched} 封，略過 ${report.skipped} 封已存在郵件`)
+    } catch (err) {
+      errorMessage = (err as Error).message || '同步郵件失敗'
+      pushToast('同步郵件失敗', 'error', errorMessage)
+    } finally {
+      syncing = false
+    }
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (!busy) onClose()
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleKeydown} />
+
+<div
+  class="settings-scrim"
+  role="presentation"
+  onclick={(e) => {
+    if (e.target === e.currentTarget && !busy) onClose()
+  }}
+>
+  <section class="settings-panel" role="dialog" aria-modal="true" aria-label="帳號與 IMAP/SMTP 設定">
+    <header class="settings-head">
+      <div class="head-left">
+        <span class="head-icon"><Settings size={17} strokeWidth={2.1} /></span>
+        <div class="head-text">
+          <h2>帳號與郵件伺服器</h2>
+          <span>IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼只存在本機</span>
+        </div>
+      </div>
+      <button type="button" class="head-close" onclick={() => !busy && onClose()} disabled={busy} aria-label="關閉設定">
+        <X size={18} />
+      </button>
+    </header>
+
+    <div class="settings-body scroll-area">
+      {#if loading}
+        <div class="state-box" role="status">
+          <RotateCw size={20} class="spinning" />
+          <span>正在載入帳號設定…</span>
+        </div>
+      {:else if loadError}
+        <div class="state-box error" role="alert">
+          <CircleAlert size={20} />
+          <div>
+            <strong>無法載入設定</strong>
+            <p>{loadError}</p>
+            <button type="button" class="btn btn-soft" onclick={() => void loadSettings()}>
+              <RefreshCw size={14} />
+              重試
+            </button>
+          </div>
+        </div>
+      {:else}
+        <div class="status-strip">
+          <div class="status-chip" class:ready={imapReady}>
+            <span class="status-icon"><Inbox size={15} /></span>
+            <div class="status-text">
+              <strong>IMAP 收信</strong>
+              <span>{imapReady ? `${form.imapHost.trim()}:${form.imapPort}` : '尚未設定伺服器'}</span>
+            </div>
+            <span class="badge" class:on={imapReady}>{imapReady ? '已設定' : '未設定'}</span>
+          </div>
+          <div class="status-chip" class:ready={smtpReady}>
+            <span class="status-icon"><Send size={15} /></span>
+            <div class="status-text">
+              <strong>SMTP 寄信</strong>
+              <span>{smtpReady ? `${form.smtpHost.trim()}:${form.smtpPort}` : '尚未設定伺服器'}</span>
+            </div>
+            <span class="badge" class:on={smtpReady}>{smtpReady ? '已設定' : '未設定'}</span>
+          </div>
+          <div class="status-chip" class:ready={hasPassword || form.password.length > 0}>
+            <span class="status-icon"><KeyRound size={15} /></span>
+            <div class="status-text">
+              <strong>信箱密碼</strong>
+              <span>{form.password ? '將使用新輸入的密碼' : hasPassword ? '已安全儲存在本機' : '尚未設定'}</span>
+            </div>
+            <span class="badge" class:on={hasPassword || form.password.length > 0}>
+              {hasPassword || form.password.length > 0 ? '可用' : '未設定'}
+            </span>
+          </div>
+        </div>
+
+        {#if errorMessage}
+          <div class="alert-banner" role="alert">
+            <CircleAlert size={16} />
+            <span>{errorMessage}</span>
+          </div>
+        {/if}
+
+        {#if justSaved && !errorMessage}
+          <div class="saved-banner" role="status">
+            <CheckCircle2 size={16} />
+            <span>設定已儲存。可以按「測試連線」確認伺服器，或直接「立即同步收信」。</span>
+          </div>
+        {/if}
+
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Mail size={16} /></span>
+            <div>
+              <h3>帳號資訊</h3>
+              <p>顯示名稱與寄件地址會用在新寄出的郵件與介面右上角。</p>
+            </div>
+          </div>
+          <div class="grid">
+            <label class="field">
+              <span class="label">顯示名稱</span>
+              <input
+                type="text"
+                bind:value={form.name}
+                oninput={markDirty}
+                placeholder="例如 Alex Lin"
+                autocomplete="name"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">電子郵件地址 <em>*</em></span>
+              <input
+                type="email"
+                bind:value={form.email}
+                oninput={markDirty}
+                placeholder="you@example.com"
+                autocomplete="email"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">登入帳號（選填）</span>
+              <input
+                type="text"
+                bind:value={form.username}
+                oninput={markDirty}
+                placeholder="留空則使用上面的 Email"
+                autocomplete="username"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">密碼 / 應用程式密碼</span>
+              <div class="password-wrap">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  bind:value={form.password}
+                  oninput={markDirty}
+                  placeholder={hasPassword ? '已儲存，留空表示不變更' : '輸入信箱密碼或授權碼'}
+                  autocomplete="current-password"
+                  spellcheck="false"
+                />
+                <button
+                  type="button"
+                  class="eye-btn"
+                  onclick={() => (showPassword = !showPassword)}
+                  aria-label={showPassword ? '隱藏密碼' : '顯示密碼'}
+                  title={showPassword ? '隱藏密碼' : '顯示密碼'}
+                >
+                  {#if showPassword}<EyeOff size={16} />{:else}<Eye size={16} />{/if}
+                </button>
+              </div>
+            </label>
+          </div>
+          <p class="card-note">
+            <AtSign size={13} />
+            密碼只寫入本機的 <code>data/settings.json</code>（Unix 權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。
+          </p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon ember"><Server size={16} /></span>
+            <div>
+              <h3>快速填入常用信箱</h3>
+              <p>選擇服務商會自動帶入 IMAP / SMTP 伺服器與連接埠，仍可手動修改。</p>
+            </div>
+          </div>
+          <div class="preset-row">
+            {#each PRESETS as preset (preset.id)}
+              <button
+                type="button"
+                class="preset-chip"
+                class:active={activePreset?.id === preset.id}
+                onclick={() => applyPreset(preset)}
+              >
+                {preset.label}
+              </button>
+            {/each}
+          </div>
+          {#if activePreset?.hint}
+            <p class="preset-hint"><CircleAlert size={13} />{activePreset.hint}</p>
+          {/if}
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Inbox size={16} /></span>
+            <div>
+              <h3>IMAP 收信</h3>
+              <p>從伺服器下載最新郵件，解析後存成 YAML front matter + Markdown 的 <code>.md</code> 檔。</p>
+            </div>
+          </div>
+          <div class="grid">
+            <label class="field wide">
+              <span class="label">IMAP 伺服器</span>
+              <input
+                type="text"
+                bind:value={form.imapHost}
+                oninput={markDirty}
+                placeholder="例如 imap.gmail.com"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">連接埠</span>
+              <input type="number" min="1" max="65535" bind:value={form.imapPort} oninput={markDirty} placeholder="993" />
+            </label>
+            <label class="field">
+              <span class="label">加密方式</span>
+              <select bind:value={form.imapSecurity} onchange={markDirty}>
+                {#each SECURITY_OPTIONS as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="field">
+              <span class="label">收件匣資料夾</span>
+              <input
+                type="text"
+                bind:value={form.imapFolder}
+                oninput={markDirty}
+                placeholder="INBOX"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">每次同步最新封數</span>
+              <input type="number" min="1" max="1000" bind:value={form.syncLimit} oninput={markDirty} placeholder="100" />
+            </label>
+          </div>
+          <p class="card-note">
+            <Inbox size={13} />
+            使用 <code>BODY.PEEK[]</code> 下載，不會改動伺服器上的已讀狀態；已同步過的郵件以 Message-ID 去重，不會重複建立 Markdown 檔。
+          </p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon ember"><Send size={16} /></span>
+            <div>
+              <h3>SMTP 寄信</h3>
+              <p>撰寫視窗按下傳送時會真正透過 SMTP 寄出，成功後再把副本存進「已寄出」的 Markdown 檔。</p>
+            </div>
+          </div>
+          <div class="grid">
+            <label class="field wide">
+              <span class="label">SMTP 伺服器</span>
+              <input
+                type="text"
+                bind:value={form.smtpHost}
+                oninput={markDirty}
+                placeholder="例如 smtp.gmail.com"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">連接埠</span>
+              <input type="number" min="1" max="65535" bind:value={form.smtpPort} oninput={markDirty} placeholder="465" />
+            </label>
+            <label class="field">
+              <span class="label">加密方式</span>
+              <select bind:value={form.smtpSecurity} onchange={markDirty}>
+                {#each SECURITY_OPTIONS as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+          <p class="card-note">
+            <Send size={13} />
+            一般建議：<code>SSL/TLS</code> 用 465 埠、<code>STARTTLS</code> 用 587 埠。若未設定 SMTP，傳送仍會把郵件存到「已寄出」資料夾（純本機模式）。
+          </p>
+        </section>
+
+        {#if testRows.length > 0}
+          <section class="result-card" aria-live="polite">
+            <h3>連線測試結果</h3>
+            <div class="result-list">
+              {#each testRows as row (row.key)}
+                {@const Icon = row.icon}
+                <div class="result-row" class:ok={row.res.ok} class:skipped={row.res.skipped}>
+                  <span class="result-icon"><Icon size={15} /></span>
+                  <div class="result-text">
+                    <strong>{row.label}</strong>
+                    <span>{row.res.message}</span>
+                  </div>
+                  {#if row.res.ok}
+                    <CheckCircle2 size={18} class="result-mark ok" />
+                  {:else if row.res.skipped}
+                    <span class="skip-tag">略過</span>
+                  {:else}
+                    <CircleAlert size={18} class="result-mark bad" />
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
+
+        {#if syncResult}
+          <section class="result-card sync-result" aria-live="polite">
+            <h3>同步結果 · {syncResult.folder}</h3>
+            <div class="sync-stats">
+              <div><span>信箱總數</span><strong>{syncResult.totalInMailbox}</strong></div>
+              <div><span>下載解析</span><strong>{syncResult.fetched}</strong></div>
+              <div class="accent"><span>新增郵件</span><strong>+{syncResult.added}</strong></div>
+              <div><span>更新狀態</span><strong>{syncResult.updated}</strong></div>
+              <div><span>已存在略過</span><strong>{syncResult.skipped}</strong></div>
+            </div>
+            {#if syncResult.errors.length > 0}
+              <ul class="sync-errors">
+                {#each syncResult.errors.slice(0, 5) as msg, i (i)}
+                  <li>{msg}</li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        {/if}
+      {/if}
+    </div>
+
+    <footer class="settings-foot">
+      <div class="foot-left">
+        <button
+          type="button"
+          class="btn btn-ember"
+          onclick={() => void handleSync()}
+          disabled={loading || busy || !imapReady}
+          title={imapReady ? '儲存設定並立即從 IMAP 收信' : '請先填寫 IMAP 伺服器'}
+        >
+          {#if syncing}
+            <RotateCw size={15} class="spinning" />
+            正在同步收信…
+          {:else}
+            <RefreshCw size={15} />
+            立即同步收信
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline"
+          onclick={() => void handleTest()}
+          disabled={loading || busy}
+        >
+          {#if testing}
+            <RotateCw size={15} class="spinning" />
+            測試中…
+          {:else}
+            <Server size={15} />
+            測試連線
+          {/if}
+        </button>
+      </div>
+      <div class="foot-right">
+        <button type="button" class="btn btn-soft" onclick={() => !busy && onClose()} disabled={busy}>關閉</button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          onclick={() => void handleSave()}
+          disabled={loading || busy || Boolean(loadError)}
+        >
+          {#if saving}
+            <RotateCw size={15} class="spinning" />
+            儲存中…
+          {:else}
+            <Save size={15} />
+            儲存設定
+          {/if}
+        </button>
+      </div>
+    </footer>
+  </section>
+</div>
+
+<style>
+  .settings-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 22px;
+    background: rgba(11, 24, 18, 0.42);
+    backdrop-filter: blur(5px);
+    animation: fade-in 0.18s var(--ease);
+  }
+
+  .settings-panel {
+    width: min(800px, calc(100vw - 28px));
+    max-height: calc(100vh - 40px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 24px;
+    background: var(--surface);
+    border: 1px solid rgba(20, 33, 26, 0.12);
+    box-shadow:
+      0 52px 110px -34px rgba(7, 21, 15, 0.66),
+      0 0 0 1px rgba(255, 255, 255, 0.42) inset;
+    animation: settings-in 0.28s var(--ease-out);
+  }
+
+  @keyframes settings-in {
+    from {
+      opacity: 0;
+      transform: translateY(18px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .settings-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 16px 16px 20px;
+    color: #f8f2e7;
+    background:
+      radial-gradient(300px 120px at 8% 0%, rgba(72, 152, 126, 0.52), transparent 72%),
+      radial-gradient(260px 130px at 96% 110%, rgba(242, 107, 58, 0.28), transparent 70%),
+      linear-gradient(120deg, #1b3d30 0%, #11251c 100%);
+  }
+
+  .head-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .head-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    flex: none;
+    border-radius: 12px;
+    color: #fff7ec;
+    background: rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  }
+
+  .head-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .head-text h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 20px;
+    font-weight: 620;
+    letter-spacing: -0.015em;
+    line-height: 1.1;
+  }
+
+  .head-text span {
+    font-size: 11.5px;
+    font-weight: 550;
+    color: rgba(248, 242, 231, 0.62);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .head-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 11px;
+    color: rgba(248, 242, 231, 0.78);
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease);
+  }
+
+  .head-close:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14);
+    color: #fff;
+  }
+
+  .settings-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 18px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+
+  .state-box {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    min-height: 200px;
+    color: var(--muted);
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .state-box.error {
+    flex-direction: column;
+    text-align: center;
+    color: var(--rose);
+  }
+
+  .state-box p {
+    margin: 4px 0 12px;
+    color: var(--ink-3);
+    font-size: 12.5px;
+  }
+
+  .status-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .status-chip {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 11px;
+    border-radius: 14px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-xs);
+    min-width: 0;
+  }
+
+  .status-chip.ready {
+    border-color: rgba(30, 91, 72, 0.22);
+    background: linear-gradient(180deg, #ffffff 0%, #f4faf6 100%);
+  }
+
+  .status-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    flex: none;
+    border-radius: 10px;
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.055);
+  }
+
+  .status-chip.ready .status-icon {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .status-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .status-text strong {
+    font-size: 12px;
+    font-weight: 750;
+    color: var(--ink);
+  }
+
+  .status-text span {
+    font-size: 10.5px;
+    font-weight: 550;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .badge {
+    flex: none;
+    padding: 3px 7px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 750;
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.07);
+  }
+
+  .badge.on {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .alert-banner,
+  .saved-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 13px;
+    border-radius: 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.5;
+  }
+
+  .alert-banner {
+    color: #9d3547;
+    background: rgba(180, 72, 90, 0.1);
+    border: 1px solid rgba(180, 72, 90, 0.18);
+  }
+
+  .saved-banner {
+    color: var(--forest);
+    background: var(--forest-soft);
+    border: 1px solid rgba(30, 91, 72, 0.16);
+  }
+
+  .alert-banner :global(svg),
+  .saved-banner :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+
+  .card {
+    padding: 15px 16px 14px;
+    border-radius: 18px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .card-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    flex: none;
+    border-radius: 11px;
+  }
+
+  .card-icon.forest {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .card-icon.ember {
+    color: var(--ember-deep);
+    background: var(--ember-soft);
+  }
+
+  .card-head h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 760;
+    color: var(--ink);
+    letter-spacing: -0.005em;
+  }
+
+  .card-head p {
+    margin: 3px 0 0;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 11px 12px;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .field.wide {
+    grid-column: 1 / -1;
+  }
+
+  .label {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink-2);
+    letter-spacing: 0.005em;
+  }
+
+  .label em {
+    font-style: normal;
+    color: var(--ember-deep);
+  }
+
+  .field input,
+  .field select {
+    width: 100%;
+    height: 39px;
+    padding: 0 11px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: rgba(20, 33, 26, 0.032);
+    font-size: 13px;
+    font-weight: 550;
+    color: var(--ink);
+    outline: none;
+    transition:
+      border-color 0.16s var(--ease),
+      background-color 0.16s var(--ease),
+      box-shadow 0.16s var(--ease);
+  }
+
+  .field select {
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236f7c73' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 11px center;
+    padding-right: 30px;
+    cursor: pointer;
+  }
+
+  .field input::placeholder {
+    color: var(--faint);
+    font-weight: 500;
+  }
+
+  .field input:focus,
+  .field select:focus {
+    background-color: var(--card-strong);
+    border-color: rgba(30, 91, 72, 0.38);
+    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.09);
+  }
+
+  .password-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .password-wrap input {
+    padding-right: 40px;
+  }
+
+  .eye-btn {
+    position: absolute;
+    right: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 29px;
+    height: 29px;
+    border-radius: 8px;
+    color: var(--muted);
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease);
+  }
+
+  .eye-btn:hover {
+    color: var(--ink);
+    background: rgba(20, 33, 26, 0.07);
+  }
+
+  .card-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 11px 0 0;
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+
+  .card-note :global(svg) {
+    flex: none;
+    margin-top: 2px;
+    color: var(--forest);
+    opacity: 0.8;
+  }
+
+  .card-note code {
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-2);
+    background: rgba(20, 33, 26, 0.06);
+  }
+
+  .preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+
+  .preset-chip {
+    height: 31px;
+    padding: 0 13px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink-2);
+    background: rgba(20, 33, 26, 0.055);
+    border: 1px solid transparent;
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease),
+      border-color 0.15s var(--ease);
+  }
+
+  .preset-chip:hover {
+    background: rgba(20, 33, 26, 0.09);
+    color: var(--ink);
+  }
+
+  .preset-chip.active {
+    color: var(--forest);
+    background: var(--forest-soft);
+    border-color: rgba(30, 91, 72, 0.24);
+  }
+
+  .preset-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 10px 0 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: #8a5a17;
+    background: rgba(196, 149, 43, 0.12);
+  }
+
+  .preset-hint :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+
+  .result-card {
+    padding: 13px 15px;
+    border-radius: 16px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .result-card h3 {
+    margin: 0 0 9px;
+    font-size: 12.5px;
+    font-weight: 760;
+    color: var(--ink-2);
+  }
+
+  .result-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .result-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 10px;
+    border-radius: 12px;
+    background: rgba(180, 72, 90, 0.07);
+    border: 1px solid rgba(180, 72, 90, 0.14);
+  }
+
+  .result-row.ok {
+    background: var(--forest-soft);
+    border-color: rgba(30, 91, 72, 0.16);
+  }
+
+  .result-row.skipped {
+    background: rgba(20, 33, 26, 0.045);
+    border-color: var(--line);
+  }
+
+  .result-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    flex: none;
+    border-radius: 9px;
+    color: var(--rose);
+    background: rgba(255, 255, 255, 0.6);
+  }
+
+  .result-row.ok .result-icon {
+    color: var(--forest);
+  }
+
+  .result-row.skipped .result-icon {
+    color: var(--muted);
+  }
+
+  .result-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .result-text strong {
+    font-size: 12px;
+    font-weight: 750;
+    color: var(--ink);
+  }
+
+  .result-text span {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--ink-3);
+    word-break: break-word;
+  }
+
+  .result-mark {
+    flex: none;
+  }
+
+  .result-mark.ok {
+    color: var(--forest);
+  }
+
+  .result-mark.bad {
+    color: var(--rose);
+  }
+
+  .skip-tag {
+    flex: none;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.07);
+  }
+
+  .sync-stats {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .sync-stats > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 9px 10px;
+    border-radius: 11px;
+    background: rgba(20, 33, 26, 0.04);
+  }
+
+  .sync-stats span {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .sync-stats strong {
+    font-size: 17px;
+    font-weight: 760;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+  }
+
+  .sync-stats .accent {
+    background: var(--ember-soft);
+  }
+
+  .sync-stats .accent strong {
+    color: var(--ember-deep);
+  }
+
+  .sync-errors {
+    margin: 9px 0 0;
+    padding-left: 18px;
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: #9d3547;
+  }
+
+  .settings-foot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    border-top: 1px solid var(--line);
+    background: rgba(252, 250, 246, 0.92);
+    backdrop-filter: blur(14px);
+  }
+
+  .foot-left,
+  .foot-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .spinning {
+    animation: spin 0.9s linear infinite;
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (max-width: 720px) {
+    .settings-scrim {
+      padding: 0;
+      align-items: flex-end;
+    }
+
+    .settings-panel {
+      width: 100%;
+      max-height: calc(100vh - 24px);
+      border-radius: 22px 22px 0 0;
+    }
+
+    .status-strip {
+      grid-template-columns: 1fr;
+    }
+
+    .grid {
+      grid-template-columns: 1fr;
+    }
+
+    .sync-stats {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .head-text span {
+      display: none;
+    }
+
+    .settings-foot {
+      justify-content: stretch;
+    }
+
+    .foot-left,
+    .foot-right {
+      width: 100%;
+    }
+
+    .foot-left :global(.btn),
+    .foot-right :global(.btn) {
+      flex: 1;
+    }
+  }
+</style>

@@ -158,6 +158,9 @@ pub fn render_email_markdown(email: &Email) -> String {
         Some(cover) => out.push_str(&format!("cover: {}\n", yaml_string(cover))),
         None => out.push_str("cover: null\n"),
     }
+    if let Some(message_id) = &email.message_id {
+        out.push_str(&format!("message_id: {}\n", yaml_string(message_id)));
+    }
     out.push_str(&format!("snippet: {}\n", yaml_string(&email.snippet)));
     out.push_str("attachments:\n");
     if email.attachments.is_empty() {

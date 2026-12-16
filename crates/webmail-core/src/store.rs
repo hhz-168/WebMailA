@@ -1,9 +1,12 @@
+use crate::mailio::IncomingMessage;
 use crate::markdown::{make_snippet, render_email_markdown};
 use crate::model::*;
 use crate::office::{self, EditorSession, OfficeError, OnlyOfficeConfig, RefClaims};
 use crate::seed::build_seed;
+use crate::settings::{AccountSettings, PublicSettings, SettingsUpdate};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,11 +60,29 @@ struct PersistedState {
     emails: Vec<Email>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
+/// Outgoing message resolved from a compose request, ready to be delivered through SMTP
+/// and then committed to the Sent folder.
+pub struct PreparedSend {
+    pub email: Email,
+    pub draft_id: Option<String>,
+    pub in_reply_to: Option<String>,
+}
+
 pub struct Store {
     data_dir: PathBuf,
     vault_dir: PathBuf,
     index_path: PathBuf,
+    settings_path: PathBuf,
     state: RwLock<PersistedState>,
+    settings: RwLock<AccountSettings>,
     onlyoffice: Option<OnlyOfficeConfig>,
     demo: bool,
 }
@@ -76,12 +97,20 @@ impl Store {
         }
         fs::create_dir_all(vault_dir.join("attachments"))?;
         let index_path = data_dir.join("index.json");
+        let settings_path = data_dir.join("settings.json");
+        let loaded_settings = fs::read(&settings_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<AccountSettings>(&raw).ok())
+            .map(|s| s.normalized())
+            .unwrap_or_default();
 
         let store = Self {
             data_dir,
             vault_dir,
             index_path,
+            settings_path,
             state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![] }),
+            settings: RwLock::new(loaded_settings),
             onlyoffice,
             demo,
         };
@@ -146,6 +175,48 @@ impl Store {
 
     pub fn onlyoffice_enabled(&self) -> bool {
         self.onlyoffice.is_some()
+    }
+
+    // ------------------------------------------------------------------
+    // Account settings (IMAP / SMTP)
+    // ------------------------------------------------------------------
+    pub fn settings(&self) -> AccountSettings {
+        self.settings.read().unwrap().clone()
+    }
+
+    pub fn public_settings(&self) -> PublicSettings {
+        PublicSettings::from(&*self.settings.read().unwrap())
+    }
+
+    pub fn account_contact(&self) -> Contact {
+        let s = self.settings.read().unwrap();
+        Contact::new(s.display_name(), s.email.clone())
+    }
+
+    fn is_own_email(&self, email: &str) -> bool {
+        let own = self.settings.read().unwrap().email.clone();
+        !own.is_empty() && email.eq_ignore_ascii_case(&own)
+    }
+
+    /// Merge a settings form submission with the stored secret and validate the result.
+    pub fn merge_settings_update(&self, update: &SettingsUpdate) -> Result<AccountSettings, StoreError> {
+        let current = self.settings.read().unwrap();
+        let next = current.apply_update(update);
+        next.validate().map_err(StoreError::Invalid)?;
+        Ok(next)
+    }
+
+    pub fn update_settings(&self, update: &SettingsUpdate) -> Result<PublicSettings, StoreError> {
+        let next = self.merge_settings_update(update)?;
+        let bytes = serde_json::to_vec_pretty(&next)?;
+        fs::write(&self.settings_path, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.settings_path, fs::Permissions::from_mode(0o600));
+        }
+        *self.settings.write().unwrap() = next.clone();
+        Ok(PublicSettings::from(&next))
     }
 
     // ------------------------------------------------------------------
@@ -260,7 +331,7 @@ impl Store {
             contacts.extend(email.to.iter().cloned());
             contacts.extend(email.cc.iter().cloned());
             for c in contacts {
-                if c.email.is_empty() || c.is_me() {
+                if c.email.is_empty() || self.is_own_email(&c.email) {
                     continue;
                 }
                 let key = c.email.to_lowercase();
@@ -273,7 +344,7 @@ impl Store {
         let contacts: Vec<Contact> = contacts.into_iter().map(|(_, c)| c).collect();
 
         Bootstrap {
-            account: Contact::new(ACCOUNT_NAME, ACCOUNT_EMAIL),
+            account: self.account_contact(),
             folders,
             labels,
             contacts,
@@ -282,6 +353,8 @@ impl Store {
                 vault_dir: self.vault_dir.to_string_lossy().to_string(),
                 onlyoffice_enabled: self.onlyoffice.is_some(),
                 onlyoffice_public_url: self.onlyoffice.as_ref().map(|c| c.public_url.clone()),
+                imap_configured: self.settings.read().unwrap().imap_configured(),
+                smtp_configured: self.settings.read().unwrap().smtp_configured(),
                 demo: self.demo,
             },
         }
@@ -370,7 +443,7 @@ impl Store {
                 let mut participants = Vec::new();
                 for e in &matching {
                     for c in std::iter::once(&e.from).chain(e.to.iter()) {
-                        if c.email.is_empty() || c.is_me() {
+                        if c.email.is_empty() || self.is_own_email(&c.email) {
                             continue;
                         }
                         if seen_people.insert(c.email.to_lowercase()) {
@@ -598,7 +671,7 @@ impl Store {
             id,
             thread_id,
             folder: "drafts".to_string(),
-            from: Contact::new(ACCOUNT_NAME, ACCOUNT_EMAIL),
+            from: self.account_contact(),
             to,
             cc,
             bcc,
@@ -612,6 +685,7 @@ impl Store {
             attachments: vec![],
             category: "primary".to_string(),
             cover: None,
+            message_id: Some(new_message_id(&self.settings.read().unwrap().email)),
             body_md: body,
         };
 
@@ -628,7 +702,14 @@ impl Store {
     }
 
     pub fn send(&self, req: SendRequest) -> Result<Email, StoreError> {
-        let mut state = self.state.write().unwrap();
+        let prepared = self.prepare_send(req)?;
+        self.finalize_send(prepared)
+    }
+
+    /// Resolve a compose request into a complete outgoing email without touching the vault.
+    /// The API handler delivers it through SMTP first, then commits it to the Sent folder.
+    pub fn prepare_send(&self, req: SendRequest) -> Result<PreparedSend, StoreError> {
+        let state = self.state.read().unwrap();
 
         let draft_idx = req
             .draft_id
@@ -713,11 +794,13 @@ impl Store {
 
         let labels = draft.as_ref().map(|d| d.labels.clone()).unwrap_or_default();
         let id = new_id("m");
+        let account_email = self.settings.read().unwrap().email.clone();
+        let account = self.account_contact();
         let email = Email {
             id,
             thread_id,
             folder: "sent".to_string(),
-            from: Contact::new(ACCOUNT_NAME, ACCOUNT_EMAIL),
+            from: account,
             to,
             cc,
             bcc,
@@ -731,17 +814,124 @@ impl Store {
             attachments: vec![],
             category: "primary".to_string(),
             cover: None,
+            message_id: Some(new_message_id(&account_email)),
             body_md: body,
         };
+        let in_reply_to = target.as_ref().and_then(|t| t.message_id.clone());
+        let draft_id = draft_idx.map(|i| state.emails[i].id.clone());
+        Ok(PreparedSend { email, draft_id, in_reply_to })
+    }
 
-        if let Some(idx) = draft_idx {
-            let old = state.emails.remove(idx);
-            self.remove_email_files(&old);
+    /// Persist a prepared outgoing message into the Sent folder and remove its draft.
+    pub fn finalize_send(&self, prepared: PreparedSend) -> Result<Email, StoreError> {
+        let mut state = self.state.write().unwrap();
+        if let Some(draft_id) = &prepared.draft_id {
+            if let Some(idx) = state.emails.iter().position(|e| e.id == *draft_id && e.folder == "drafts") {
+                let old = state.emails.remove(idx);
+                self.remove_email_files(&old);
+            }
         }
+        let email = prepared.email;
         state.emails.push(email.clone());
         self.write_md(&email)?;
         self.persist_locked(&state)?;
         Ok(email)
+    }
+
+    // ------------------------------------------------------------------
+    // IMAP import
+    // ------------------------------------------------------------------
+    /// Merge messages fetched from IMAP into the Markdown vault. Messages are deduplicated
+    /// by Message-ID (or content hash) and grouped into threads by References / subject.
+    pub fn import_incoming(&self, messages: Vec<IncomingMessage>) -> Result<ImportReport, StoreError> {
+        let mut report = ImportReport::default();
+        if messages.is_empty() {
+            return Ok(report);
+        }
+        let mut state = self.state.write().unwrap();
+        let mut changed = false;
+
+        for msg in messages {
+            let id = format!("m-{}", short_hash(&msg.dedupe_key));
+            if let Some(existing) = state.emails.iter_mut().find(|e| e.id == id) {
+                let mut touched = false;
+                if existing.read != msg.read {
+                    existing.read = msg.read;
+                    touched = true;
+                }
+                if existing.starred != msg.starred {
+                    existing.starred = msg.starred;
+                    touched = true;
+                }
+                if touched {
+                    self.write_md(existing)?;
+                    changed = true;
+                    report.updated += 1;
+                } else {
+                    report.skipped += 1;
+                }
+                continue;
+            }
+
+            let thread_id = resolve_import_thread_id(&state.emails, &msg);
+            let body = msg.body_md.trim().to_string();
+            let snippet = if body.is_empty() { "（無內文）".to_string() } else { make_snippet(&body) };
+            let from = if msg.from.email.trim().is_empty() {
+                Contact::new("未知寄件人", "unknown@localhost")
+            } else {
+                msg.from.clone()
+            };
+            let mut email = Email {
+                id: id.clone(),
+                thread_id,
+                folder: "inbox".to_string(),
+                from,
+                to: msg.to.clone(),
+                cc: msg.cc.clone(),
+                bcc: vec![],
+                subject: msg.subject.clone(),
+                snippet,
+                date: msg.date,
+                read: msg.read,
+                starred: msg.starred,
+                important: false,
+                labels: vec![],
+                attachments: vec![],
+                category: "primary".to_string(),
+                cover: None,
+                message_id: msg.message_id.clone(),
+                body_md: body,
+            };
+
+            for (idx, incoming_att) in msg.attachments.iter().enumerate() {
+                let att_id = format!("att-{}", short_hash(&format!("{}:{}:{}", email.id, idx, incoming_att.name)));
+                let (kind, office) = attachment_kind(&incoming_att.mime, &incoming_att.name);
+                let attachment = Attachment {
+                    id: att_id,
+                    name: incoming_att.name.clone(),
+                    mime: incoming_att.mime.clone(),
+                    size: incoming_att.bytes.len() as u64,
+                    kind,
+                    office,
+                };
+                let path = self.attachment_path(&email, &attachment);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, &incoming_att.bytes)?;
+                email.attachments.push(attachment);
+            }
+
+            self.write_md(&email)?;
+            state.emails.push(email);
+            report.added += 1;
+            changed = true;
+        }
+
+        if changed {
+            self.persist_locked(&state)?;
+        }
+        Ok(report)
     }
 
     // ------------------------------------------------------------------
@@ -773,8 +963,16 @@ impl Store {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let stamp = format!("{}-{}", meta.len(), mtime);
-        let (user_name, user_email) = office::default_user();
-        let session = office::build_editor_session(cfg, &email.id, &attachment, &stamp, mode, user_name, user_email)?;
+        let settings = self.settings.read().unwrap().clone();
+        let session = office::build_editor_session(
+            cfg,
+            &email.id,
+            &attachment,
+            &stamp,
+            mode,
+            &settings.display_name(),
+            &settings.email,
+        )?;
         Ok(session)
     }
 
@@ -835,6 +1033,72 @@ impl Store {
 fn new_id(prefix: &str) -> String {
     let raw = Uuid::new_v4().simple().to_string();
     format!("{}-{}", prefix, &raw[..10])
+}
+
+fn short_hash(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(&hasher.finalize()[..8])
+}
+
+fn new_message_id(account_email: &str) -> String {
+    let domain = account_email.rsplit_once('@').map(|(_, d)| d.trim()).filter(|d| !d.is_empty()).unwrap_or("webmaila.local");
+    format!("{}@{}", Uuid::new_v4().simple(), domain)
+}
+
+fn resolve_import_thread_id(existing: &[Email], msg: &IncomingMessage) -> String {
+    let parent_ids: Vec<&str> = msg
+        .in_reply_to
+        .iter()
+        .chain(msg.references.iter())
+        .map(String::as_str)
+        .collect();
+    if !parent_ids.is_empty() {
+        if let Some(parent) = existing.iter().find(|e| {
+            e.message_id
+                .as_deref()
+                .map(|mid| parent_ids.iter().any(|pid| mid.eq_ignore_ascii_case(pid)))
+                .unwrap_or(false)
+        }) {
+            return parent.thread_id.clone();
+        }
+    }
+    let base = normalize_subject(&msg.subject).to_lowercase();
+    if !base.is_empty() {
+        if let Some(same) = existing.iter().find(|e| e.base_subject().to_lowercase() == base) {
+            return same.thread_id.clone();
+        }
+        return format!("t-{}", short_hash(&format!("subject:{base}")));
+    }
+    format!("t-{}", short_hash(&format!("thread:{}", msg.dedupe_key)))
+}
+
+fn attachment_kind(mime: &str, name: &str) -> (String, bool) {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.trim().to_ascii_lowercase()).unwrap_or_default();
+    let office = matches!(
+        ext.as_str(),
+        "docx" | "doc" | "odt" | "rtf" | "xlsx" | "xls" | "ods" | "pptx" | "ppt" | "odp" | "csv"
+    );
+    let kind = match ext.as_str() {
+        "docx" | "doc" | "odt" | "rtf" => "doc",
+        "xlsx" | "xls" | "ods" => "sheet",
+        "pptx" | "ppt" | "odp" => "slide",
+        "pdf" => "pdf",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => "image",
+        "txt" | "md" | "log" => "text",
+        "csv" => "csv",
+        "zip" | "rar" | "7z" | "gz" | "tar" => "archive",
+        _ => {
+            if mime.starts_with("image/") {
+                "image"
+            } else if mime == "application/pdf" {
+                "pdf"
+            } else {
+                "other"
+            }
+        }
+    };
+    (kind.to_string(), office)
 }
 
 fn folder_matches(email: &Email, folder: &str) -> bool {

@@ -91,6 +91,9 @@ pub struct Email {
     /// Media artwork key shown on grid cards and inside the message body.
     #[serde(default)]
     pub cover: Option<String>,
+    /// RFC 5322 Message-ID header (for mail synced from an IMAP server).
+    #[serde(default)]
+    pub message_id: Option<String>,
     #[serde(default)]
     pub body_md: String,
 }
@@ -198,6 +201,10 @@ pub struct AppInfo {
     pub vault_dir: String,
     pub onlyoffice_enabled: bool,
     pub onlyoffice_public_url: Option<String>,
+    /// True when an IMAP server is configured for inbox sync.
+    pub imap_configured: bool,
+    /// True when an SMTP server is configured for outgoing mail.
+    pub smtp_configured: bool,
     /// True while the vault is filled with the bundled demo mailbox.
     pub demo: bool,
 }

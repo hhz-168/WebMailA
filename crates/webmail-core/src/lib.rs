@@ -3,12 +3,15 @@
 //! This crate is shared by the standalone Axum web server (Docker / browser) and the
 //! Tauri desktop shell, so both targets behave identically.
 
+pub mod mailio;
 pub mod markdown;
 pub mod media;
 pub mod model;
 pub mod office;
 pub mod seed;
+pub mod settings;
 pub mod store;
 
 pub use model::{BulkResult, DraftRequest, SendRequest};
+pub use settings::{AccountSettings, PublicSettings, SettingsUpdate};
 pub use store::{BulkRequest, Store, StoreError, ThreadQuery};
