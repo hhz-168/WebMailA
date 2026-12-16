@@ -1,0 +1,9 @@
+token,value,role
+color.ink,#132019,Primary text
+color.forest,#1E5B48,Brand primary
+color.ivory,#F6F3EC,Canvas
+color.ember,#F26B3A,Accent
+color.sand,#E9E3D7,Border
+radius.card,20px,Card
+radius.control,12px,Control
+space.unit,8px,Spacing base

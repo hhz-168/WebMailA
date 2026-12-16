@@ -1,0 +1,427 @@
+<script lang="ts">
+  import { CheckCircle2, CircleAlert, Command, Menu, Search, X } from '@lucide/svelte'
+  import BrandMark from './BrandMark.svelte'
+  import Avatar from './Avatar.svelte'
+  import type { AppInfo, Contact } from '@/lib/types'
+  import { MOD_KEY } from '@/lib/format'
+
+  interface Props {
+    account: Contact
+    appInfo: AppInfo
+    searchQuery?: string
+    connection?: 'online' | 'offline'
+    onOpenPalette: () => void
+    onOpenSidebar: () => void
+    onSearchFocus?: () => void
+  }
+
+  let {
+    account,
+    appInfo,
+    searchQuery = $bindable(''),
+    connection = 'online',
+    onOpenPalette,
+    onOpenSidebar
+  }: Props = $props()
+
+  let inputEl: HTMLInputElement | undefined = $state()
+
+  export function focusSearch() {
+    inputEl?.focus()
+    inputEl?.select()
+  }
+</script>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <button class="icon-btn topbar-menu" onclick={onOpenSidebar} aria-label="開啟導覽選單">
+      <Menu size={20} />
+    </button>
+    <div class="brand" title="WebMailA — Markdown 郵件客戶端">
+      <BrandMark size={36} />
+      <div class="brand-text">
+        <span class="brand-name">WebMail<span class="brand-a">A</span></span>
+        <span class="brand-sub">Markdown 郵件工作台</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="search-shell">
+    <label class="search-box">
+      <Search size={17} strokeWidth={2} class="search-icon" aria-hidden="true" />
+      <input
+        bind:this={inputEl}
+        type="text"
+        bind:value={searchQuery}
+        placeholder="搜尋郵件、寄件人、標籤…  試試 is:unread from:maya"
+        aria-label="搜尋郵件"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      {#if searchQuery}
+        <button
+          type="button"
+          class="search-clear"
+          onclick={() => {
+            searchQuery = ''
+            inputEl?.focus()
+          }}
+          aria-label="清除搜尋"
+          title="清除搜尋"
+        >
+          <X size={14} strokeWidth={2.4} />
+        </button>
+      {:else}
+        <span class="search-hint" aria-hidden="true">
+          <span class="search-op">from:</span> <span class="search-op">is:unread</span> <span class="search-op">has:附件</span>
+        </span>
+      {/if}
+      <button type="button" class="search-palette" onclick={onOpenPalette} title={`命令面板（${MOD_KEY} K）`}>
+        <Command size={11} strokeWidth={2.4} />
+        <span>{MOD_KEY === '⌘' ? 'K' : 'Ctrl K'}</span>
+      </button>
+    </label>
+  </div>
+
+  <div class="topbar-right">
+    <div class="status-group">
+      <span class="status-pill" class:offline={connection === 'offline'} title={appInfo.vaultDir}>
+        {#if connection === 'offline'}
+          <CircleAlert size={13} />
+          後端離線
+        {:else}
+          <CheckCircle2 size={13} />
+          Markdown 已同步
+        {/if}
+      </span>
+      <span
+        class="status-pill office-pill"
+        class:is-on={appInfo.onlyofficeEnabled}
+        title={appInfo.onlyofficeEnabled
+          ? `OnlyOffice Document Server：${appInfo.onlyofficePublicUrl ?? ''}`
+          : '尚未設定 OnlyOffice；可使用 docker compose 一鍵啟用'}
+      >
+        <span class="office-dot"></span>
+        OnlyOffice {appInfo.onlyofficeEnabled ? '已連線' : '未設定'}
+      </span>
+    </div>
+    <div class="account" title={`${account.name} · ${account.email}`}>
+      <Avatar name={account.name} email={account.email} size={36} />
+      <div class="account-text">
+        <span class="account-name">{account.name}</span>
+        <span class="account-mail">{account.email}</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<style>
+  .topbar {
+    position: relative;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    height: var(--topbar-h);
+    padding: 0 20px 0 18px;
+    background: rgba(252, 250, 246, 0.9);
+    backdrop-filter: blur(18px) saturate(1.1);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+    min-width: 214px;
+  }
+
+  .topbar-menu {
+    display: none;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    user-select: none;
+  }
+
+  .brand-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.05;
+  }
+
+  .brand-name {
+    font-family: var(--font-display);
+    font-size: 21px;
+    font-weight: 640;
+    letter-spacing: -0.025em;
+    color: var(--ink);
+    font-optical-sizing: auto;
+  }
+
+  .brand-a {
+    color: var(--ember);
+    font-style: italic;
+    margin-left: 1px;
+  }
+
+  .brand-sub {
+    margin-top: 4px;
+    font-size: 10.5px;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+
+  .search-shell {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    min-width: 0;
+  }
+
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    max-width: 690px;
+    height: 42px;
+    padding: 0 7px 0 14px;
+    border-radius: 14px;
+    background: rgba(20, 33, 26, 0.05);
+    border: 1px solid transparent;
+    cursor: text;
+    transition:
+      background-color 0.18s var(--ease),
+      border-color 0.18s var(--ease),
+      box-shadow 0.18s var(--ease);
+  }
+
+  .search-box:focus-within {
+    background: var(--card);
+    border-color: rgba(30, 91, 72, 0.34);
+    box-shadow:
+      0 0 0 4px rgba(30, 91, 72, 0.08),
+      var(--shadow-xs);
+  }
+
+  .search-icon {
+    flex: none;
+    color: var(--muted);
+  }
+
+  .search-box input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: 13.5px;
+    font-weight: 550;
+    color: var(--ink);
+  }
+
+  .search-box input::placeholder {
+    color: var(--faint);
+    font-weight: 500;
+  }
+
+  .search-hint {
+    display: flex;
+    gap: 4px;
+    flex: none;
+    pointer-events: none;
+    padding-right: 2px;
+  }
+
+  .search-op {
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.05);
+    border: 1px solid var(--line-soft);
+  }
+
+  .search-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    border-radius: 8px;
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.07);
+  }
+
+  .search-clear:hover {
+    color: var(--ink);
+    background: rgba(20, 33, 26, 0.12);
+  }
+
+  .search-palette {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 9px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.62);
+    border: 1px solid var(--line);
+    transition:
+      color 0.15s var(--ease),
+      background-color 0.15s var(--ease);
+  }
+
+  .search-palette:hover {
+    color: var(--forest);
+    background: var(--card);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex: none;
+  }
+
+  .status-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 650;
+    color: var(--forest);
+    background: var(--forest-soft);
+    white-space: nowrap;
+  }
+
+  .status-pill.offline {
+    color: var(--rose);
+    background: rgba(180, 72, 90, 0.1);
+  }
+
+  .office-pill {
+    color: var(--muted);
+    background: rgba(20, 33, 26, 0.055);
+  }
+
+  .office-pill.is-on {
+    color: var(--ember-deep);
+    background: var(--ember-soft);
+  }
+
+  .office-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--faint);
+  }
+
+  .office-pill.is-on .office-dot {
+    background: var(--ember);
+    box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.18);
+  }
+
+  .account {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding-left: 12px;
+    border-left: 1px solid var(--line);
+  }
+
+  .account-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.2;
+  }
+
+  .account-name {
+    font-size: 12.5px;
+    font-weight: 750;
+    color: var(--ink);
+  }
+
+  .account-mail {
+    font-size: 10.5px;
+    color: var(--muted);
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 1280px) {
+    .brand-sub {
+      display: none;
+    }
+    .status-pill:not(.office-pill) {
+      display: none;
+    }
+    .account-text {
+      display: none;
+    }
+    .account {
+      padding-left: 10px;
+    }
+  }
+
+  @media (max-width: 1040px) {
+    .search-hint {
+      display: none;
+    }
+    .topbar {
+      gap: 12px;
+      padding: 0 14px;
+    }
+    .topbar-left {
+      min-width: 0;
+    }
+    .brand-text {
+      display: none;
+    }
+    .office-pill {
+      display: none;
+    }
+  }
+
+  @media (max-width: 980px) {
+    .topbar-menu {
+      display: inline-flex;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .account {
+      display: none;
+    }
+    .search-palette {
+      display: none;
+    }
+    .topbar {
+      height: 60px;
+    }
+  }
+</style>

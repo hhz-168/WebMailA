@@ -1,0 +1,279 @@
+import type { Contact, Email, ThreadSummary } from './types'
+
+const WEEKDAYS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六']
+
+export const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+export const MOD_KEY = IS_MAC ? '⌘' : 'Ctrl'
+
+export function parseDate(value: string | Date): Date {
+  return value instanceof Date ? value : new Date(value)
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n)
+}
+
+export function sameLocalDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+}
+
+/** Compact timestamp shown on list rows and grid cards (Hotmail style, localized to zh-TW). */
+export function formatListTime(value: string, now: Date = new Date()): string {
+  const d = parseDate(value)
+  if (Number.isNaN(d.getTime())) return ''
+  if (sameLocalDay(d, now)) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (sameLocalDay(d, yesterday)) return '昨天'
+  const diffDays = (now.getTime() - d.getTime()) / 86_400_000
+  if (diffDays >= 0 && diffDays < 7) return WEEKDAYS[d.getDay()]
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+}
+
+/** Full localized date-time used in reading pane and tooltips. */
+export function formatFullDate(value: string): string {
+  const d = parseDate(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]} ${time}`
+}
+
+export function formatShortDate(value: string): string {
+  const d = parseDate(value)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+export function formatRelative(value: string, now: Date = new Date()): string {
+  const d = parseDate(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const diff = now.getTime() - d.getTime()
+  if (diff < 0) return formatShortDate(value)
+  const mins = Math.floor(diff / 60_000)
+  if (mins < 1) return '剛剛'
+  if (mins < 60) return `${mins} 分鐘前`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24 && sameLocalDay(d, now)) return `${hours} 小時前`
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (sameLocalDay(d, yesterday)) return `昨天 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  return formatListTime(value, now)
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function contactName(c: Contact | null | undefined): string {
+  if (!c) return '未知寄件人'
+  return (c.name || '').trim() || c.email || '未知寄件人'
+}
+
+export function contactEmail(c: Contact | null | undefined): string {
+  return c?.email?.trim() ?? ''
+}
+
+export function contactLabel(c: Contact | null | undefined): string {
+  if (!c) return ''
+  if (c.name && c.email) return `${c.name} <${c.email}>`
+  return c.name || c.email
+}
+
+export function firstName(c: Contact | null | undefined): string {
+  const n = contactName(c)
+  const parts = n.split(/\s+/)
+  if (parts.length > 1 && /^[\x00-\x7F]+$/.test(parts[0])) return parts[0]
+  return n
+}
+
+export function initials(name: string, email = ''): string {
+  const source = (name || email || '?').trim()
+  if (!source) return '?'
+  if (/[\u3400-\u9FFF\uF900-\uFAFF]/.test(source)) {
+    const chars = Array.from(source.replace(/\s+/g, ''))
+    return chars.slice(0, chars.length > 1 ? 2 : 1).join('')
+  }
+  const words = source.split(/[\s._-]+/).filter(Boolean)
+  if (words.length >= 2) {
+    const first = Array.from(words[0])[0] ?? ''
+    const last = Array.from(words[words.length - 1])[0] ?? ''
+    return (first + last).toUpperCase()
+  }
+  return Array.from(source).slice(0, 2).join('').toUpperCase()
+}
+
+const AVATAR_PALETTES: Array<{ bg: string; fg: string; ring: string }> = [
+  { bg: '#DCE9E1', fg: '#1E5B48', ring: '#B9D4C5' },
+  { bg: '#FBE3D4', fg: '#B0431D', ring: '#F3C7AD' },
+  { bg: '#F2E8CC', fg: '#7A5B12', ring: '#E6D29D' },
+  { bg: '#DFE8F3', fg: '#2E5C8A', ring: '#BED2E7' },
+  { bg: '#EAE1F3', fg: '#5E4084', ring: '#D2C0E5' },
+  { bg: '#E4EAD9', fg: '#4B6430', ring: '#CBD8B5' },
+  { bg: '#F5DFE2', fg: '#8E3A4A', ring: '#E7C1C7' },
+  { bg: '#E1ECEC', fg: '#256063', ring: '#BFDBDB' }
+]
+
+export function hashString(input: string): number {
+  let h = 2166136261
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+export function avatarPalette(seed: string): { bg: string; fg: string; ring: string } {
+  return AVATAR_PALETTES[hashString(seed.toLowerCase()) % AVATAR_PALETTES.length]
+}
+
+export const FOLDER_META: Record<string, { label: string; description: string }> = {
+  inbox: { label: '收件匣', description: '所有新進郵件都在這裡' },
+  starred: { label: '已加星號', description: '你標記為重要的對話' },
+  sent: { label: '已寄出', description: '你寄出的郵件' },
+  drafts: { label: '草稿', description: '尚未寄出的草稿' },
+  archive: { label: '封存', description: '已處理、留待日後查閱' },
+  junk: { label: '垃圾郵件', description: '被過濾的郵件' },
+  trash: { label: '垃圾桶', description: '已刪除的郵件' },
+  all: { label: '所有郵件', description: '收件匣、封存與已寄出' }
+}
+
+export function folderLabel(id: string): string {
+  return FOLDER_META[id]?.label ?? id
+}
+
+export const CATEGORY_META: Record<string, { label: string; tone: string }> = {
+  primary: { label: '主要', tone: 'primary' },
+  updates: { label: '通知', tone: 'updates' },
+  social: { label: '社交', tone: 'social' }
+}
+
+export function categoryLabel(id: string): string {
+  return CATEGORY_META[id]?.label ?? '主要'
+}
+
+export function attachmentExt(name: string): string {
+  const i = name.lastIndexOf('.')
+  if (i <= 0 || i === name.length - 1) return 'FILE'
+  return name.slice(i + 1).toUpperCase().slice(0, 5)
+}
+
+export function attachmentKindLabel(kind: string): string {
+  switch (kind) {
+    case 'doc':
+      return '文件'
+    case 'sheet':
+      return '試算表'
+    case 'slide':
+      return '簡報'
+    case 'pdf':
+      return 'PDF'
+    case 'image':
+      return '圖片'
+    case 'csv':
+      return 'CSV'
+    case 'archive':
+      return '封存檔'
+    case 'text':
+      return '文字'
+    default:
+      return '檔案'
+  }
+}
+
+/** Only formats OnlyOffice can actually save back should be labeled as editable. */
+export function isEditableOffice(name: string): boolean {
+  const ext = (name.split('.').pop() ?? '').toLowerCase()
+  return ['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'csv'].includes(ext)
+}
+
+export function replySubject(subject: string): string {
+  const trimmed = (subject || '').trim()
+  if (/^(re|回覆)\s*[:：]/i.test(trimmed)) return trimmed
+  return `Re: ${trimmed || '（無主旨）'}`
+}
+
+export function forwardSubject(subject: string): string {
+  const trimmed = (subject || '').trim()
+  if (/^(fwd|fw|轉寄)\s*[:：]/i.test(trimmed)) return trimmed
+  return `Fwd: ${trimmed || '（無主旨）'}`
+}
+
+export function quoteMarkdown(body: string): string {
+  return body
+    .split(/\r?\n/)
+    .map((line) => (line.trim().length > 0 ? `> ${line}` : '>'))
+    .join('\n')
+}
+
+export function buildReplyBody(source: Email): string {
+  const when = formatFullDate(source.date)
+  return `\n\n---\n\n在 ${when}，${contactLabel(source.from)} 寫道：\n\n${quoteMarkdown(source.bodyMd)}\n`
+}
+
+export function buildForwardBody(source: Email): string {
+  const when = formatFullDate(source.date)
+  const to = source.to.map(contactLabel).join('、') || '（無）'
+  return `\n\n---\n\n**轉寄的郵件**\n\n- **寄件人：** ${contactLabel(source.from)}\n- **日期：** ${when}\n- **主旨：** ${source.subject}\n- **收件人：** ${to}\n\n${quoteMarkdown(source.bodyMd)}\n`
+}
+
+export function collectReplyRecipients(source: Email, all: 'all' | 'sender'): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (c: Contact) => {
+    const email = c.email?.trim()
+    if (!email) return
+    const key = email.toLowerCase()
+    if (key === 'alex.lin@webmaila.app' || seen.has(key)) return
+    seen.add(key)
+    out.push(c.name ? `${c.name} <${email}>` : email)
+  }
+  if (source.from.email.toLowerCase() !== 'alex.lin@webmaila.app') push(source.from)
+  if (all === 'all') {
+    source.to.forEach(push)
+    source.cc.forEach(push)
+  }
+  if (out.length === 0) source.to.forEach(push)
+  return out
+}
+
+export function previewText(text: string, max = 160): string {
+  const clean = text
+    .replace(/[#>*_`~\-\[\]()!]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean
+}
+
+export function threadSearchTokens(q: string): string[] {
+  return q
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+}
+
+export function highlightParts(text: string, q: string): Array<{ text: string; hit: boolean }> {
+  const tokens = threadSearchTokens(q).filter((t) => !t.includes(':') && t.length > 1)
+  if (!text || tokens.length === 0) return [{ text, hit: false }]
+  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const re = new RegExp(`(${escaped.join('|')})`, 'gi')
+  const parts = text.split(re)
+  return parts.filter((p) => p.length > 0).map((p) => ({ text: p, hit: tokens.some((t) => t.toLowerCase() === p.toLowerCase()) }))
+}
+
+export function summaryIsUnread(t: ThreadSummary): boolean {
+  return t.unread || t.unreadCount > 0
+}
+
+export const KEYBOARD_HINTS: Array<{ keys: string; label: string }> = [
+  { keys: 'J / K', label: '下一封 / 上一封' },
+  { keys: 'Enter', label: '開啟並標示已讀' },
+  { keys: 'E', label: '封存' },
+  { keys: '#', label: '移至垃圾桶' },
+  { keys: 'R', label: '回覆' },
+  { keys: 'S', label: '加星號' },
+  { keys: 'C', label: '撰寫新郵件' },
+  { keys: '⌘K', label: '命令面板' },
+  { keys: '?', label: '快捷鍵說明' }
+]

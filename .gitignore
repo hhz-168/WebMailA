@@ -1,0 +1,26 @@
+# Dependencies & builds
+node_modules/
+web/node_modules/
+web/dist/
+web/.vite/
+target/
+src-tauri/target/
+src-tauri/gen/schemas/
+*.tsbuildinfo
+
+# Runtime data & secrets
+data/
+.env
+.env.*
+!.env.example
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.log
+*.pdb
+*.exe
+
+# Incremental artifacts
+*.swp
+*~

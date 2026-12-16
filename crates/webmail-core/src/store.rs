@@ -1,0 +1,1321 @@
+use crate::markdown::{make_snippet, render_email_markdown};
+use crate::model::*;
+use crate::office::{self, EditorSession, OfficeError, OnlyOfficeConfig, RefClaims};
+use crate::seed::build_seed;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use thiserror::Error;
+use uuid::Uuid;
+
+const INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("找不到郵件")]
+    EmailNotFound,
+    #[error("找不到附件")]
+    AttachmentNotFound,
+    #[error("找不到討論串")]
+    ThreadNotFound,
+    #[error("輸入無效：{0}")]
+    Invalid(String),
+    #[error("OnlyOffice：{0}")]
+    Office(#[from] OfficeError),
+    #[error("檔案錯誤：{0}")]
+    Io(#[from] std::io::Error),
+    #[error("資料錯誤：{0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQuery {
+    pub folder: Option<String>,
+    pub label: Option<String>,
+    pub q: Option<String>,
+    pub view: Option<String>,
+    pub sort: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkRequest {
+    pub ids: Vec<String>,
+    pub action: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedState {
+    version: u32,
+    seeded_at: DateTime<Utc>,
+    emails: Vec<Email>,
+}
+
+pub struct Store {
+    data_dir: PathBuf,
+    vault_dir: PathBuf,
+    index_path: PathBuf,
+    state: RwLock<PersistedState>,
+    onlyoffice: Option<OnlyOfficeConfig>,
+    demo: bool,
+}
+
+impl Store {
+    /// Open (or create + seed) the Markdown mail vault inside `data_dir`.
+    pub fn open(data_dir: impl AsRef<Path>, onlyoffice: Option<OnlyOfficeConfig>, demo: bool) -> Result<Self, StoreError> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let vault_dir = data_dir.join("vault");
+        for folder in ["inbox", "sent", "drafts", "archive", "junk", "trash"] {
+            fs::create_dir_all(vault_dir.join("mail").join(folder))?;
+        }
+        fs::create_dir_all(vault_dir.join("attachments"))?;
+        let index_path = data_dir.join("index.json");
+
+        let store = Self {
+            data_dir,
+            vault_dir,
+            index_path,
+            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![] }),
+            onlyoffice,
+            demo,
+        };
+
+        if store.index_path.exists() {
+            let raw = fs::read(&store.index_path)?;
+            let persisted: PersistedState = serde_json::from_slice(&raw)?;
+            *store.state.write().unwrap() = persisted;
+            store.heal_markdown_files()?;
+        } else {
+            store.seed_initial()?;
+        }
+        Ok(store)
+    }
+
+    fn seed_initial(&self) -> Result<(), StoreError> {
+        let now = Utc::now();
+        let output = build_seed(now);
+        for file in &output.files {
+            let abs = self.vault_dir.join(&file.rel_path);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&abs, &file.bytes)?;
+        }
+        for email in &output.emails {
+            self.write_md(email)?;
+        }
+        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails };
+        self.persist(&persisted)?;
+        *self.state.write().unwrap() = persisted;
+        Ok(())
+    }
+
+    /// Make sure every catalogued email still has its `.md` file on disk.
+    fn heal_markdown_files(&self) -> Result<(), StoreError> {
+        let state = self.state.read().unwrap();
+        let mut missing = Vec::new();
+        for email in &state.emails {
+            if !self.md_path(email).exists() {
+                missing.push(email.clone());
+            }
+        }
+        drop(state);
+        for email in missing {
+            self.write_md(&email)?;
+        }
+        Ok(())
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn vault_dir(&self) -> &Path {
+        &self.vault_dir
+    }
+
+    pub fn onlyoffice(&self) -> Option<OnlyOfficeConfig> {
+        self.onlyoffice.clone()
+    }
+
+    pub fn onlyoffice_enabled(&self) -> bool {
+        self.onlyoffice.is_some()
+    }
+
+    // ------------------------------------------------------------------
+    // Markdown vault helpers
+    // ------------------------------------------------------------------
+    fn md_rel_path(email: &Email) -> String {
+        format!("mail/{}/{}.md", email.folder, email.id)
+    }
+
+    fn md_path(&self, email: &Email) -> PathBuf {
+        self.vault_dir.join(Self::md_rel_path(email))
+    }
+
+    fn write_md(&self, email: &Email) -> Result<(), StoreError> {
+        let path = self.md_path(email);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, render_email_markdown(email))?;
+        Ok(())
+    }
+
+    fn attachment_path(&self, email: &Email, attachment: &Attachment) -> PathBuf {
+        let ext = attachment
+            .name
+            .rsplit_once('.')
+            .map(|(_, e)| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "bin".to_string());
+        self.vault_dir
+            .join("attachments")
+            .join(&email.id)
+            .join(format!("{}.{}", attachment.id, ext))
+    }
+
+    fn persist(&self, state: &PersistedState) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(state)?;
+        fs::write(&self.index_path, bytes)?;
+        Ok(())
+    }
+
+    fn persist_locked(&self, state: &PersistedState) -> Result<(), StoreError> {
+        self.persist(state)
+    }
+
+    fn remove_email_files(&self, email: &Email) {
+        let md = self.md_path(email);
+        let _ = fs::remove_file(md);
+        let dir = self.vault_dir.join("attachments").join(&email.id);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    fn move_email(&self, email: &mut Email, new_folder: &str) -> Result<(), StoreError> {
+        let old_path = self.md_path(email);
+        let changed = email.folder != new_folder;
+        email.folder = new_folder.to_string();
+        if changed && old_path.exists() {
+            let _ = fs::remove_file(old_path);
+        }
+        self.write_md(email)
+    }
+
+    // ------------------------------------------------------------------
+    // Bootstrap & catalog
+    // ------------------------------------------------------------------
+    pub fn bootstrap(&self) -> Bootstrap {
+        let state = self.state.read().unwrap();
+        let emails = &state.emails;
+
+        let folder_info = |id: &str, pred: &dyn Fn(&Email) -> bool| -> FolderInfo {
+            let matching: Vec<&Email> = emails.iter().filter(|e| pred(e)).collect();
+            FolderInfo {
+                id: id.to_string(),
+                unread: matching.iter().filter(|e| !e.read).count() as u64,
+                total: matching.len() as u64,
+            }
+        };
+
+        let visible = |e: &Email| e.folder != "trash" && e.folder != "junk";
+        let mut folders = Vec::new();
+        folders.push(folder_info("inbox", &|e| e.folder == "inbox"));
+        folders.push(folder_info("starred", &|e| e.starred && visible(e)));
+        folders.push(folder_info("sent", &|e| e.folder == "sent"));
+        folders.push(folder_info("drafts", &|e| e.folder == "drafts"));
+        folders.push(folder_info("archive", &|e| e.folder == "archive"));
+        folders.push(folder_info("junk", &|e| e.folder == "junk"));
+        folders.push(folder_info("trash", &|e| e.folder == "trash"));
+
+        let labels: Vec<LabelInfo> = LABELS
+            .iter()
+            .map(|(id, name, color)| {
+                let matching: Vec<&Email> = emails
+                    .iter()
+                    .filter(|e| visible(e) && e.labels.iter().any(|l| l == id))
+                    .collect();
+                LabelInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    color: color.to_string(),
+                    total: matching.len() as u64,
+                    unread: matching.iter().filter(|e| !e.read).count() as u64,
+                }
+            })
+            .collect();
+
+        // Contacts ranked by how often they appear in visible mail.
+        let mut counts: HashMap<String, (usize, Contact)> = HashMap::new();
+        for email in emails.iter().filter(|e| visible(e)) {
+            let mut contacts = vec![email.from.clone()];
+            contacts.extend(email.to.iter().cloned());
+            contacts.extend(email.cc.iter().cloned());
+            for c in contacts {
+                if c.email.is_empty() || c.is_me() {
+                    continue;
+                }
+                let key = c.email.to_lowercase();
+                let entry = counts.entry(key).or_insert((0, c));
+                entry.0 += 1;
+            }
+        }
+        let mut contacts: Vec<(usize, Contact)> = counts.into_values().collect();
+        contacts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
+        let contacts: Vec<Contact> = contacts.into_iter().map(|(_, c)| c).collect();
+
+        Bootstrap {
+            account: Contact::new(ACCOUNT_NAME, ACCOUNT_EMAIL),
+            folders,
+            labels,
+            contacts,
+            app: AppInfo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                vault_dir: self.vault_dir.to_string_lossy().to_string(),
+                onlyoffice_enabled: self.onlyoffice.is_some(),
+                onlyoffice_public_url: self.onlyoffice.as_ref().map(|c| c.public_url.clone()),
+                demo: self.demo,
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Thread listing & search
+    // ------------------------------------------------------------------
+    pub fn list_threads(&self, query: &ThreadQuery) -> Vec<ThreadSummary> {
+        let state = self.state.read().unwrap();
+        let emails = &state.emails;
+        let folder = query.folder.as_deref().unwrap_or("inbox");
+        let label_filter = query.label.as_deref().filter(|s| !s.is_empty());
+        let view = query.view.as_deref().unwrap_or("all");
+        let search = ParsedSearch::parse(query.q.as_deref().unwrap_or(""));
+
+        let mut all_by_thread: HashMap<&str, Vec<&Email>> = HashMap::new();
+        for email in emails {
+            all_by_thread.entry(email.thread_id.as_str()).or_default().push(email);
+        }
+
+        let mut groups: HashMap<&str, Vec<&Email>> = HashMap::new();
+        for email in emails {
+            if !folder_matches(email, folder) {
+                continue;
+            }
+            if let Some(label) = label_filter {
+                if !email.labels.iter().any(|l| l == label) {
+                    continue;
+                }
+            }
+            match view {
+                "unread" if email.read => continue,
+                "starred" if !email.starred => continue,
+                "attachments" if email.attachments.is_empty() => continue,
+                _ => {}
+            }
+            if !search.matches(email) {
+                continue;
+            }
+            groups.entry(email.thread_id.as_str()).or_default().push(email);
+        }
+
+        let mut threads: Vec<ThreadSummary> = groups
+            .into_iter()
+            .filter_map(|(thread_id, matching)| {
+                let all_msgs = all_by_thread.get(thread_id)?;
+                let display = matching.iter().max_by(|a, b| a.date.cmp(&b.date))?;
+                let latest_date = display.date;
+                let message_count = all_msgs.len();
+                let unread_count = matching.iter().filter(|e| !e.read).count();
+                let starred = all_msgs.iter().any(|e| e.starred);
+                let important = all_msgs.iter().any(|e| e.important);
+                let has_attachments = all_msgs.iter().any(|e| !e.attachments.is_empty());
+                let attachments: Vec<Attachment> = {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for att in all_msgs.iter().flat_map(|e| e.attachments.iter()) {
+                        if seen.insert(att.id.clone()) {
+                            out.push(att.clone());
+                        }
+                    }
+                    out
+                };
+
+                // Unique labels, ordered by the catalog.
+                let mut label_set: HashSet<&str> = HashSet::new();
+                for e in &matching {
+                    for l in &e.labels {
+                        label_set.insert(l.as_str());
+                    }
+                }
+                let mut labels: Vec<String> = LABELS
+                    .iter()
+                    .filter(|(id, _, _)| label_set.contains(id))
+                    .map(|(id, _, _)| id.to_string())
+                    .collect();
+                for l in &label_set {
+                    if !labels.iter().any(|x| x == l) {
+                        labels.push(l.to_string());
+                    }
+                }
+
+                // Participants: unique senders + recipients, excluding the account owner.
+                let mut seen_people = HashSet::new();
+                let mut participants = Vec::new();
+                for e in &matching {
+                    for c in std::iter::once(&e.from).chain(e.to.iter()) {
+                        if c.email.is_empty() || c.is_me() {
+                            continue;
+                        }
+                        if seen_people.insert(c.email.to_lowercase()) {
+                            participants.push(c.clone());
+                        }
+                        if participants.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if participants.is_empty() {
+                    participants.push(display.from.clone());
+                }
+
+                let subject = {
+                    let base = display.base_subject();
+                    if base.is_empty() {
+                        "（無主旨）".to_string()
+                    } else {
+                        base
+                    }
+                };
+
+                let mut email_ids: Vec<String> = all_msgs.iter().map(|e| e.id.clone()).collect();
+                email_ids.sort();
+                email_ids.dedup();
+
+                Some(ThreadSummary {
+                    id: thread_id.to_string(),
+                    subject,
+                    latest_date,
+                    latest_email_id: display.id.clone(),
+                    latest_folder: display.folder.clone(),
+                    from: display.from.clone(),
+                    to: display.to.clone(),
+                    participants,
+                    snippet: display.snippet.clone(),
+                    message_count,
+                    unread_count,
+                    starred,
+                    important,
+                    has_attachments,
+                    labels,
+                    attachments,
+                    cover: display.cover.clone().or_else(|| matching.iter().rev().find_map(|e| e.cover.clone())),
+                    category: display.category.clone(),
+                    email_ids,
+                    draft: display.folder == "drafts",
+                    unread: matching.iter().any(|e| !e.read),
+                })
+            })
+            .collect();
+
+        match query.sort.as_deref().unwrap_or("newest") {
+            "oldest" => threads.sort_by(|a, b| a.latest_date.cmp(&b.latest_date)),
+            "sender" => threads.sort_by(|a, b| {
+                a.from
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.from.name.to_lowercase())
+                    .then_with(|| b.latest_date.cmp(&a.latest_date))
+            }),
+            "unread" => threads.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| b.latest_date.cmp(&a.latest_date))),
+            _ => threads.sort_by(|a, b| b.latest_date.cmp(&a.latest_date)),
+        }
+        threads
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<ThreadDetail, StoreError> {
+        let state = self.state.read().unwrap();
+        let mut messages: Vec<Email> = state.emails.iter().filter(|e| e.thread_id == thread_id).cloned().collect();
+        if messages.is_empty() {
+            return Err(StoreError::ThreadNotFound);
+        }
+        messages.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
+        let subject = messages
+            .last()
+            .map(|e| e.base_subject())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "（無主旨）".to_string());
+        Ok(ThreadDetail {
+            id: thread_id.to_string(),
+            subject,
+            messages,
+        })
+    }
+
+    pub fn email_markdown(&self, email_id: &str) -> Result<String, StoreError> {
+        let state = self.state.read().unwrap();
+        let email = state.emails.iter().find(|e| e.id == email_id).ok_or(StoreError::EmailNotFound)?;
+        Ok(render_email_markdown(email))
+    }
+
+    // ------------------------------------------------------------------
+    // Mutations
+    // ------------------------------------------------------------------
+    pub fn bulk(&self, req: BulkRequest) -> Result<BulkResult, StoreError> {
+        let ids: HashSet<&str> = req.ids.iter().map(|s| s.as_str()).collect();
+        let mut state = self.state.write().unwrap();
+        let mut updated = 0usize;
+        let mut deleted: Vec<String> = Vec::new();
+        let mut to_delete: HashSet<String> = HashSet::new();
+
+        for email in state.emails.iter_mut() {
+            if !ids.contains(email.id.as_str()) {
+                continue;
+            }
+            match req.action.as_str() {
+                "markRead" => {
+                    email.read = true;
+                    self.write_md(email)?;
+                    updated += 1;
+                }
+                "markUnread" => {
+                    email.read = false;
+                    self.write_md(email)?;
+                    updated += 1;
+                }
+                "star" => {
+                    email.starred = true;
+                    self.write_md(email)?;
+                    updated += 1;
+                }
+                "unstar" => {
+                    email.starred = false;
+                    self.write_md(email)?;
+                    updated += 1;
+                }
+                "important" => {
+                    email.important = true;
+                    self.write_md(email)?;
+                    updated += 1;
+                }
+                "unimportant" => {
+                    email.important = false;
+                    self.write_md(email)?;
+                    updated += 1;
+                }
+                "addLabel" => {
+                    if let Some(label) = req.label.as_deref() {
+                        if LABELS.iter().any(|(id, _, _)| *id == label) && !email.labels.iter().any(|l| l == label) {
+                            email.labels.push(label.to_string());
+                            self.write_md(email)?;
+                            updated += 1;
+                        }
+                    }
+                }
+                "removeLabel" => {
+                    if let Some(label) = req.label.as_deref() {
+                        let before = email.labels.len();
+                        email.labels.retain(|l| l != label);
+                        if email.labels.len() != before {
+                            self.write_md(email)?;
+                            updated += 1;
+                        }
+                    }
+                }
+                "archive" => {
+                    self.move_email(email, "archive")?;
+                    updated += 1;
+                }
+                "trash" => {
+                    if email.folder != "trash" {
+                        self.move_email(email, "trash")?;
+                        updated += 1;
+                    }
+                }
+                "junk" => {
+                    self.move_email(email, "junk")?;
+                    updated += 1;
+                }
+                "inbox" | "restore" => {
+                    self.move_email(email, "inbox")?;
+                    updated += 1;
+                }
+                "delete" => {
+                    if email.folder == "drafts" || email.folder == "trash" {
+                        self.remove_email_files(email);
+                        to_delete.insert(email.id.clone());
+                        deleted.push(email.id.clone());
+                    } else {
+                        self.move_email(email, "trash")?;
+                        updated += 1;
+                    }
+                }
+                _ => return Err(StoreError::Invalid(format!("不支援的操作：{}", req.action))),
+            }
+        }
+        if !to_delete.is_empty() {
+            state.emails.retain(|e| !to_delete.contains(&e.id));
+        }
+        if updated > 0 || !deleted.is_empty() {
+            self.persist_locked(&state)?;
+        }
+        Ok(BulkResult { updated, deleted })
+    }
+
+    pub fn save_draft(&self, req: DraftRequest) -> Result<Email, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let existing_idx = req
+            .id
+            .as_deref()
+            .and_then(|id| state.emails.iter().position(|e| e.id == id && e.folder == "drafts"));
+
+        let (id, thread_id, labels, date_created) = if let Some(idx) = existing_idx {
+            let e = &state.emails[idx];
+            (e.id.clone(), e.thread_id.clone(), e.labels.clone(), e.date)
+        } else {
+            let id = new_id("m");
+            let thread = req
+                .reply_to_thread_id
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| new_id("t"));
+            (id, thread, Vec::new(), Utc::now())
+        };
+        let _ = date_created;
+
+        let to = parse_recipients_lenient(&req.to, &state.emails);
+        let cc = parse_recipients_lenient(&req.cc, &state.emails);
+        let bcc = parse_recipients_lenient(&req.bcc, &state.emails);
+        let body = req.body_md.trim().to_string();
+        let snippet = if body.is_empty() { "尚未填寫內容".to_string() } else { make_snippet(&body) };
+        let email = Email {
+            id,
+            thread_id,
+            folder: "drafts".to_string(),
+            from: Contact::new(ACCOUNT_NAME, ACCOUNT_EMAIL),
+            to,
+            cc,
+            bcc,
+            subject: req.subject.trim().to_string(),
+            snippet,
+            date: Utc::now(),
+            read: true,
+            starred: false,
+            important: false,
+            labels,
+            attachments: vec![],
+            category: "primary".to_string(),
+            cover: None,
+            body_md: body,
+        };
+
+        if let Some(idx) = existing_idx {
+            let old_path = self.md_path(&state.emails[idx]);
+            let _ = fs::remove_file(old_path);
+            state.emails[idx] = email.clone();
+        } else {
+            state.emails.push(email.clone());
+        }
+        self.write_md(&email)?;
+        self.persist_locked(&state)?;
+        Ok(email)
+    }
+
+    pub fn send(&self, req: SendRequest) -> Result<Email, StoreError> {
+        let mut state = self.state.write().unwrap();
+
+        let draft_idx = req
+            .draft_id
+            .as_deref()
+            .and_then(|id| state.emails.iter().position(|e| e.id == id && e.folder == "drafts"));
+        let draft = draft_idx.map(|i| state.emails[i].clone());
+        let target = req
+            .reply_to_email_id
+            .as_deref()
+            .and_then(|id| state.emails.iter().find(|e| e.id == id).cloned());
+
+        // Recipients: request values first, then draft values for fields left blank.
+        let mut to_raw = req.to.clone();
+        if to_raw.iter().all(|s| s.trim().is_empty()) {
+            if let Some(d) = &draft {
+                to_raw = d.to.iter().map(|c| c.formatted()).collect();
+            }
+        }
+        if to_raw.iter().all(|s| s.trim().is_empty()) {
+            if let Some(t) = &target {
+                to_raw = vec![t.from.formatted()];
+            }
+        }
+        let to = parse_recipients_strict(&to_raw, &state.emails);
+        if to.is_empty() {
+            return Err(StoreError::Invalid("請至少填寫一位有效的收件人".to_string()));
+        }
+        let mut cc_raw = req.cc.clone();
+        if cc_raw.iter().all(|s| s.trim().is_empty()) {
+            if let Some(d) = &draft {
+                cc_raw = d.cc.iter().map(|c| c.formatted()).collect();
+            }
+        }
+        let mut bcc_raw = req.bcc.clone();
+        if bcc_raw.iter().all(|s| s.trim().is_empty()) {
+            if let Some(d) = &draft {
+                bcc_raw = d.bcc.iter().map(|c| c.formatted()).collect();
+            }
+        }
+        let cc = parse_recipients_strict(&cc_raw, &state.emails);
+        let bcc = parse_recipients_strict(&bcc_raw, &state.emails);
+
+        let is_reply = req.reply_to_thread_id.is_some() || req.reply_to_email_id.is_some();
+        let thread_id = req
+            .reply_to_thread_id
+            .clone()
+            .filter(|t| !t.is_empty())
+            .or_else(|| target.as_ref().map(|t| t.thread_id.clone()))
+            .or_else(|| draft.as_ref().map(|d| d.thread_id.clone()))
+            .unwrap_or_else(|| new_id("t"));
+
+        // Subject: request value, then draft/target subject.
+        let mut subject = req.subject.trim().to_string();
+        if subject.is_empty() {
+            if let Some(d) = &draft {
+                subject = d.subject.clone();
+            }
+        }
+        if subject.is_empty() {
+            if let Some(t) = &target {
+                subject = t.subject.clone();
+            }
+        }
+        if subject.is_empty() {
+            subject = "（無主旨）".to_string();
+        }
+        if is_reply {
+            let lower = subject.to_lowercase();
+            if !(lower.starts_with("re:") || lower.starts_with("re：") || lower.starts_with("回覆:") || lower.starts_with("回覆：")) {
+                subject = format!("Re: {}", normalize_subject(&subject));
+            }
+        }
+
+        let body = if req.body_md.trim().is_empty() {
+            draft.as_ref().map(|d| d.body_md.clone()).unwrap_or_default().trim().to_string()
+        } else {
+            req.body_md.trim().to_string()
+        };
+        if body.is_empty() {
+            return Err(StoreError::Invalid("請輸入郵件內容".to_string()));
+        }
+
+        let labels = draft.as_ref().map(|d| d.labels.clone()).unwrap_or_default();
+        let id = new_id("m");
+        let email = Email {
+            id,
+            thread_id,
+            folder: "sent".to_string(),
+            from: Contact::new(ACCOUNT_NAME, ACCOUNT_EMAIL),
+            to,
+            cc,
+            bcc,
+            subject,
+            snippet: make_snippet(&body),
+            date: Utc::now(),
+            read: true,
+            starred: false,
+            important: false,
+            labels,
+            attachments: vec![],
+            category: "primary".to_string(),
+            cover: None,
+            body_md: body,
+        };
+
+        if let Some(idx) = draft_idx {
+            let old = state.emails.remove(idx);
+            self.remove_email_files(&old);
+        }
+        state.emails.push(email.clone());
+        self.write_md(&email)?;
+        self.persist_locked(&state)?;
+        Ok(email)
+    }
+
+    // ------------------------------------------------------------------
+    // Attachments & OnlyOffice
+    // ------------------------------------------------------------------
+    pub fn attachment(&self, email_id: &str, attachment_id: &str) -> Result<(Email, Attachment, PathBuf), StoreError> {
+        let state = self.state.read().unwrap();
+        let email = state.emails.iter().find(|e| e.id == email_id).ok_or(StoreError::EmailNotFound)?;
+        let attachment = email
+            .attachments
+            .iter()
+            .find(|a| a.id == attachment_id)
+            .ok_or(StoreError::AttachmentNotFound)?;
+        let path = self.attachment_path(email, attachment);
+        if !path.exists() {
+            return Err(StoreError::AttachmentNotFound);
+        }
+        Ok((email.clone(), attachment.clone(), path))
+    }
+
+    pub fn create_editor_session(&self, email_id: &str, attachment_id: &str, mode: Option<&str>) -> Result<EditorSession, StoreError> {
+        let cfg = self.onlyoffice.as_ref().ok_or(OfficeError::Disabled)?;
+        let (email, attachment, path) = self.attachment(email_id, attachment_id)?;
+        let meta = fs::metadata(&path)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let stamp = format!("{}-{}", meta.len(), mtime);
+        let (user_name, user_email) = office::default_user();
+        let session = office::build_editor_session(cfg, &email.id, &attachment, &stamp, mode, user_name, user_email)?;
+        Ok(session)
+    }
+
+    /// Resolve the signed download reference Document Server uses to fetch a file.
+    pub fn office_download(&self, token: &str) -> Result<(Attachment, Vec<u8>), StoreError> {
+        let cfg = self.onlyoffice.as_ref().ok_or(OfficeError::Disabled)?;
+        let claims = cfg.verify_ref(token, "download")?;
+        let (_, attachment, path) = self.attachment(&claims.email_id, &claims.attachment_id)?;
+        let bytes = fs::read(path)?;
+        Ok((attachment, bytes))
+    }
+
+    pub fn verify_callback_ref(&self, token: &str) -> Result<RefClaims, StoreError> {
+        let cfg = self.onlyoffice.as_ref().ok_or(OfficeError::Disabled)?;
+        Ok(cfg.verify_ref(token, "callback")?)
+    }
+
+    pub fn verify_callback_token(&self, token: &str) -> Result<serde_json::Value, StoreError> {
+        let cfg = self.onlyoffice.as_ref().ok_or(OfficeError::Disabled)?;
+        Ok(cfg.verify_callback_token(token)?)
+    }
+
+    /// Persist edited bytes returned by OnlyOffice and refresh size + Markdown front matter.
+    pub fn store_office_result(&self, claims: &RefClaims, bytes: &[u8]) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        let email = state
+            .emails
+            .iter_mut()
+            .find(|e| e.id == claims.email_id)
+            .ok_or(StoreError::EmailNotFound)?;
+        let att = email
+            .attachments
+            .iter()
+            .find(|a| a.id == claims.attachment_id)
+            .cloned()
+            .ok_or(StoreError::AttachmentNotFound)?;
+        let path = self.attachment_path(email, &att);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, bytes)?;
+        if let Some(a) = email.attachments.iter_mut().find(|a| a.id == claims.attachment_id) {
+            a.size = bytes.len() as u64;
+        }
+        self.write_md(email)?;
+        self.persist_locked(&state)?;
+        Ok(())
+    }
+
+    pub fn demo_mode(&self) -> bool {
+        self.demo
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+fn new_id(prefix: &str) -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    format!("{}-{}", prefix, &raw[..10])
+}
+
+fn folder_matches(email: &Email, folder: &str) -> bool {
+    match folder {
+        "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash" => email.folder == folder,
+        "starred" => email.starred && email.folder != "trash" && email.folder != "junk",
+        "all" => email.folder != "trash" && email.folder != "junk",
+        _ => email.folder == folder,
+    }
+}
+
+struct ParsedSearch {
+    terms: Vec<String>,
+    from: Option<String>,
+    label: Option<String>,
+    unread: bool,
+    starred: bool,
+    attachment: bool,
+}
+
+impl ParsedSearch {
+    fn parse(raw: &str) -> Self {
+        let mut parsed = ParsedSearch { terms: Vec::new(), from: None, label: None, unread: false, starred: false, attachment: false };
+        for token in raw.split_whitespace() {
+            let lower = token.to_lowercase();
+            if lower == "is:unread" || lower == "is:未讀" {
+                parsed.unread = true;
+            } else if lower == "is:starred" || lower == "is:星號" {
+                parsed.starred = true;
+            } else if lower == "has:attachment" || lower == "has:附件" {
+                parsed.attachment = true;
+            } else if let Some(v) = lower.strip_prefix("from:") {
+                if !v.is_empty() {
+                    parsed.from = Some(v.to_string());
+                }
+            } else if let Some(v) = lower.strip_prefix("label:") {
+                if !v.is_empty() {
+                    parsed.label = Some(v.to_string());
+                }
+            } else if lower.starts_with("is:") || lower.starts_with("has:") {
+                // Unknown operator: ignore instead of making the search impossible.
+            } else if !lower.is_empty() {
+                parsed.terms.push(lower);
+            }
+        }
+        parsed
+    }
+
+    fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.from.is_none() && self.label.is_none() && !self.unread && !self.starred && !self.attachment
+    }
+
+    fn matches(&self, email: &Email) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if self.unread && email.read {
+            return false;
+        }
+        if self.starred && !email.starred {
+            return false;
+        }
+        if self.attachment && email.attachments.is_empty() {
+            return false;
+        }
+        if let Some(from) = &self.from {
+            let hay = format!("{} {}", email.from.name, email.from.email).to_lowercase();
+            if !hay.contains(from) {
+                return false;
+            }
+        }
+        if let Some(label) = &self.label {
+            if !email.labels.iter().any(|l| l.to_lowercase().contains(label)) {
+                return false;
+            }
+        }
+        if !self.terms.is_empty() {
+            let mut hay = String::new();
+            hay.push_str(&email.subject);
+            hay.push(' ');
+            hay.push_str(&email.body_md);
+            hay.push(' ');
+            hay.push_str(&email.from.name);
+            hay.push(' ');
+            hay.push_str(&email.from.email);
+            for c in email.to.iter().chain(email.cc.iter()) {
+                hay.push(' ');
+                hay.push_str(&c.name);
+                hay.push(' ');
+                hay.push_str(&c.email);
+            }
+            for a in &email.attachments {
+                hay.push(' ');
+                hay.push_str(&a.name);
+            }
+            for l in &email.labels {
+                hay.push(' ');
+                hay.push_str(l);
+            }
+            let hay = hay.to_lowercase();
+            if !self.terms.iter().all(|t| hay.contains(t)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Split `Name <email>` / `email` / bare text into (name, email).
+fn split_recipient(raw: &str) -> (String, String) {
+    let s = raw.trim();
+    if let Some(lt) = s.rfind('<') {
+        if let Some(gt_rel) = s[lt..].find('>') {
+            let name = s[..lt].trim().trim_matches('"').trim().to_string();
+            let email = s[lt + 1..lt + gt_rel].trim().to_string();
+            return (name, email);
+        }
+    }
+    if s.contains('@') && !s.chars().any(|c| c.is_whitespace()) {
+        (String::new(), s.to_string())
+    } else {
+        (s.to_string(), String::new())
+    }
+}
+
+fn lookup_name(email: &str, emails: &[Email]) -> Option<String> {
+    let needle = email.to_lowercase();
+    for e in emails {
+        for c in std::iter::once(&e.from).chain(e.to.iter()).chain(e.cc.iter()) {
+            if c.email.to_lowercase() == needle && !c.name.trim().is_empty() {
+                return Some(c.name.clone());
+            }
+        }
+    }
+    None
+}
+
+fn contact_from_raw(raw: &str, emails: &[Email], strict: bool) -> Option<Contact> {
+    let (name, email) = split_recipient(raw);
+    if email.is_empty() {
+        return if strict { None } else { Some(Contact::new(name, "")) };
+    }
+    let valid = email.contains('@') && !email.contains(char::is_whitespace);
+    if !valid {
+        return if strict { None } else { Some(Contact::new(format!("{} {}", name, email).trim(), "")) };
+    }
+    let final_name = if name.is_empty() {
+        lookup_name(&email, emails).unwrap_or_default()
+    } else {
+        name
+    };
+    Some(Contact::new(final_name, email))
+}
+
+fn parse_recipients_strict(list: &[String], emails: &[Email]) -> Vec<Contact> {
+    let mut out: Vec<Contact> = Vec::new();
+    for raw in list {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Some(c) = contact_from_raw(raw, emails, true) {
+            if !out.iter().any(|x| x.email.eq_ignore_ascii_case(&c.email)) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn parse_recipients_lenient(list: &[String], emails: &[Email]) -> Vec<Contact> {
+    let mut out: Vec<Contact> = Vec::new();
+    for raw in list {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Some(c) = contact_from_raw(raw, emails, false) {
+            if !out.iter().any(|x| x.email.eq_ignore_ascii_case(&c.email) && x.name == c.name) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), None, true).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn seeds_markdown_vault_and_expected_volume() {
+        let (dir, store) = test_store();
+        let boot = store.bootstrap();
+        let inbox = boot.folders.iter().find(|f| f.id == "inbox").unwrap();
+        assert!(inbox.total >= 45, "inbox should contain enough threads for virtual scrolling, got {}", inbox.total);
+        let state = store.state.read().unwrap();
+        assert!(state.emails.len() >= 80, "expected rich seed, got {}", state.emails.len());
+        // Every email has a real .md file with front matter and body.
+        let mut md_count = 0;
+        for email in &state.emails {
+            let path = store.md_path(email);
+            assert!(path.exists(), "missing markdown file for {}", email.id);
+            let content = fs::read_to_string(&path).unwrap();
+            assert!(content.starts_with("---\n"));
+            assert!(content.contains(&format!("id: \"{}\"", email.id)));
+            if !email.body_md.trim().is_empty() {
+                assert!(content.contains(email.body_md.lines().next().unwrap_or("")));
+            }
+            md_count += 1;
+        }
+        assert_eq!(md_count, state.emails.len());
+        // Attachments are copied to the vault.
+        let with_att = state.emails.iter().find(|e| !e.attachments.is_empty()).unwrap();
+        let att = &with_att.attachments[0];
+        let path = store.attachment_path(with_att, att);
+        assert!(path.exists());
+        assert!(fs::metadata(path).unwrap().len() > 0);
+        // Reopen reads the persisted catalog without reseeding.
+        let seeded_at = state.seeded_at;
+        drop(state);
+        let reopened = Store::open(dir.path(), None, true).unwrap();
+        assert_eq!(reopened.bootstrap().folders.iter().find(|f| f.id == "inbox").unwrap().total, inbox.total);
+        assert_eq!(reopened.state.read().unwrap().seeded_at, seeded_at);
+    }
+
+    #[test]
+    fn thread_listing_is_sorted_grouped_and_searchable() {
+        let (_dir, store) = test_store();
+        let inbox = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
+        assert!(inbox.len() >= 40);
+        assert!(inbox.windows(2).all(|w| w[0].latest_date >= w[1].latest_date));
+        assert_eq!(inbox[0].id, "t-q4-review");
+        assert!(inbox[0].unread && inbox[0].starred && inbox[0].has_attachments);
+        assert!(inbox[0].email_ids.len() >= 2);
+
+        let unread = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), view: Some("unread".into()), ..Default::default() });
+        assert!(!unread.is_empty());
+        assert!(unread.iter().all(|t| t.unread_count > 0));
+
+        let attach = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), view: Some("attachments".into()), ..Default::default() });
+        assert!(attach.iter().all(|t| t.has_attachments));
+
+        let labelled = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), label: Some("travel".into()), ..Default::default() });
+        assert!(labelled.iter().any(|t| t.id == "t-kyoto"));
+        assert!(labelled.iter().all(|t| t.labels.iter().any(|l| l == "travel")));
+
+        let search = store.list_threads(&ThreadQuery { folder: Some("all".into()), q: Some("from:maya 設計系統".into()), ..Default::default() });
+        assert!(search.iter().all(|t| t.from.email.contains("northstar.studio") || t.participants.iter().any(|p| p.email.contains("northstar.studio"))));
+        assert!(search.iter().any(|t| t.id == "t-q4-review"));
+
+        let q_unread = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), q: Some("is:unread has:attachment".into()), ..Default::default() });
+        assert!(q_unread.iter().all(|t| t.unread_count > 0 && t.has_attachments));
+
+        // Reply across folders stays in one thread; Sent view lists the same thread via the sent message.
+        let sent = store.list_threads(&ThreadQuery { folder: Some("sent".into()), ..Default::default() });
+        assert!(sent.iter().any(|t| t.id == "t-deploy"));
+        let thread = store.get_thread("t-deploy").unwrap();
+        assert!(thread.messages.len() >= 3);
+        assert!(thread.messages.windows(2).all(|w| w[0].date <= w[1].date));
+        // Inbox display uses the latest INBOX message, not the user's sent reply.
+        let inbox_deploy = inbox.iter().find(|t| t.id == "t-deploy").unwrap();
+        assert!(inbox_deploy.from.email.contains("lucas"));
+        let sent_deploy = sent.iter().find(|t| t.id == "t-deploy").unwrap();
+        assert!(sent_deploy.from.is_me());
+    }
+
+    #[test]
+    fn bulk_actions_update_markdown_and_move_files() {
+        let (dir, store) = test_store();
+        let thread = store.get_thread("t-q4-review").unwrap();
+        let ids: Vec<String> = thread.messages.iter().map(|e| e.id.clone()).collect();
+        let res = store.bulk(BulkRequest { ids: ids.clone(), action: "markRead".into(), label: None }).unwrap();
+        assert_eq!(res.updated, ids.len());
+        assert!(store.get_thread("t-q4-review").unwrap().messages.iter().all(|e| e.read));
+        let inbox = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
+        assert!(inbox.iter().all(|t| t.unread_count == 0 || t.id != "t-q4-review"));
+
+        // Star + label
+        store.bulk(BulkRequest { ids: ids.clone(), action: "unstar".into(), label: None }).unwrap();
+        assert!(!store.get_thread("t-q4-review").unwrap().messages.iter().any(|e| e.starred));
+        store.bulk(BulkRequest { ids: ids.clone(), action: "star".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: ids.clone(), action: "addLabel".into(), label: Some("travel".into()) }).unwrap();
+        let t = store.get_thread("t-q4-review").unwrap();
+        assert!(t.messages.iter().all(|e| e.starred && e.labels.iter().any(|l| l == "travel")));
+
+        // Archive moves the markdown file
+        store.bulk(BulkRequest { ids: ids.clone(), action: "archive".into(), label: None }).unwrap();
+        let archived = store.get_thread("t-q4-review").unwrap();
+        assert!(archived.messages.iter().all(|e| e.folder == "archive"));
+        for e in &archived.messages {
+            assert!(dir.path().join("vault").join("mail/archive").join(format!("{}.md", e.id)).exists());
+            assert!(!dir.path().join("vault").join("mail/inbox").join(format!("{}.md", e.id)).exists());
+        }
+
+        // Trash then permanent delete
+        store.bulk(BulkRequest { ids: ids.clone(), action: "trash".into(), label: None }).unwrap();
+        let trash = store.list_threads(&ThreadQuery { folder: Some("trash".into()), ..Default::default() });
+        assert!(trash.iter().any(|t| t.id == "t-q4-review"));
+        let del = store.bulk(BulkRequest { ids: ids.clone(), action: "delete".into(), label: None }).unwrap();
+        assert_eq!(del.deleted.len(), ids.len());
+        assert!(store.get_thread("t-q4-review").is_err());
+        // Index was persisted.
+        let reopened = Store::open(dir.path(), None, true).unwrap();
+        assert!(reopened.get_thread("t-q4-review").is_err());
+    }
+
+    #[test]
+    fn send_creates_sent_markdown_and_joins_reply_thread() {
+        let (dir, store) = test_store();
+        let reply = store
+            .send(SendRequest {
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: String::new(),
+                body_md: "謝謝，我週四會開場。\n\nAlex".into(),
+                reply_to_thread_id: Some("t-q4-review".into()),
+                reply_to_email_id: Some("m-q4-2".into()),
+                draft_id: None,
+            })
+            .unwrap();
+        assert_eq!(reply.thread_id, "t-q4-review");
+        assert_eq!(reply.subject, "Re: Q4 設計衝刺回顧與下一步");
+        assert!(reply.to.iter().any(|c| c.email == "maya@northstar.studio" && c.name == "Maya Chen"));
+        assert_eq!(reply.folder, "sent");
+        assert!(dir.path().join("vault/mail/sent").join(format!("{}.md", reply.id)).exists());
+        let thread = store.get_thread("t-q4-review").unwrap();
+        assert_eq!(thread.messages.last().unwrap().id, reply.id);
+
+        let new_mail = store
+            .send(SendRequest {
+                to: vec!["new.person@example.com".into(), "Maya Chen <maya@northstar.studio>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Hello".into(),
+                body_md: "Body".into(),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: None,
+            })
+            .unwrap();
+        assert_ne!(new_mail.thread_id, "t-q4-review");
+        assert_eq!(new_mail.to.len(), 2);
+        assert_eq!(new_mail.to[1].name, "Maya Chen");
+
+        let invalid = store.send(SendRequest {
+            to: vec!["not-an-email".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "x".into(),
+            body_md: "y".into(),
+            reply_to_thread_id: None,
+            reply_to_email_id: None,
+            draft_id: None,
+        });
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn drafts_can_be_saved_sent_and_discarded() {
+        let (dir, store) = test_store();
+        let draft = store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec!["Jonas Weber <jonas@northlight.studio>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "合約問題".into(),
+                body_md: "Jonas，想請教幾個問題。".into(),
+                reply_to_thread_id: None,
+            })
+            .unwrap();
+        assert_eq!(draft.folder, "drafts");
+        assert!(store.list_threads(&ThreadQuery { folder: Some("drafts".into()), ..Default::default() }).iter().any(|t| t.id == draft.thread_id));
+        // Update the same draft
+        let updated = store
+            .save_draft(DraftRequest {
+                id: Some(draft.id.clone()),
+                to: vec!["Jonas Weber <jonas@northlight.studio>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "合約問題（更新）".into(),
+                body_md: "補上第三個問題。".into(),
+                reply_to_thread_id: None,
+            })
+            .unwrap();
+        assert_eq!(updated.id, draft.id);
+        assert_eq!(updated.subject, "合約問題（更新）");
+        // Send from draft removes the draft
+        let sent = store
+            .send(SendRequest {
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: String::new(),
+                body_md: String::new(),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: Some(updated.id.clone()),
+            })
+            .unwrap();
+        assert_eq!(sent.subject, "合約問題（更新）");
+        assert!(store.get_thread(&updated.thread_id).unwrap().messages.iter().all(|m| m.id != updated.id));
+        assert!(!dir.path().join("vault/mail/drafts").join(format!("{}.md", updated.id)).exists());
+        // Discard another draft permanently
+        let draft2 = store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: "暫存".into(),
+                body_md: "".into(),
+                reply_to_thread_id: None,
+            })
+            .unwrap();
+        let res = store.bulk(BulkRequest { ids: vec![draft2.id.clone()], action: "delete".into(), label: None }).unwrap();
+        assert_eq!(res.deleted, vec![draft2.id.clone()]);
+        assert!(store.list_threads(&ThreadQuery { folder: Some("drafts".into()), ..Default::default() }).iter().all(|t| t.id != draft2.thread_id));
+    }
+
+    // ------------------------------------------------------------------
+    // OnlyOffice flow using a local fake Document Server
+    // ------------------------------------------------------------------
+    #[tokio::test]
+    async fn onlyoffice_session_download_callback_roundtrip() {
+        use crate::office::OnlyOfficeConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = OnlyOfficeConfig {
+            public_url: "http://localhost:8082".into(),
+            backend_url: "http://webmail.test".into(),
+            jwt_secret: "secret-for-tests".into(),
+        };
+        let store = Store::open(dir.path(), Some(cfg.clone()), true).unwrap();
+        let session = store.create_editor_session("m-q4-2", "att-q4-2-1", None).unwrap();
+        assert!(session.can_edit);
+        assert_eq!(session.doc_type, "slide");
+        let dl_url = session.config["document"]["url"].as_str().unwrap().to_string();
+        let token = dl_url.split("token=").nth(1).unwrap();
+        let (att, bytes) = store.office_download(token).unwrap();
+        assert_eq!(att.name, "Q4_設計回顧.pptx");
+        assert!(bytes.len() > 1000);
+        assert!(store.office_download(&format!("{token}x")).is_err());
+
+        let cb_url = session.config["editorConfig"]["callbackUrl"].as_str().unwrap().to_string();
+        let cb_ref = cb_url.split("token=").nth(1).unwrap();
+        let claims = store.verify_callback_ref(cb_ref).unwrap();
+        assert_eq!(claims.email_id, "m-q4-2");
+
+        // Simulate Document Server callback token and edited bytes
+        let new_bytes = b"PK\x03\x04-edited-document-bytes".to_vec();
+        let mut callback = serde_json::json!({"key": session.config["document"]["key"], "status": 2, "url": "http://onlyoffice.test/cache/edited.pptx"});
+        let cb_token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &callback,
+            &jsonwebtoken::EncodingKey::from_secret(cfg.jwt_secret.as_bytes()),
+        )
+        .unwrap();
+        callback["token"] = serde_json::Value::String(cb_token.clone());
+        let verified = store.verify_callback_token(&cb_token).unwrap();
+        assert_eq!(verified["status"], 2);
+        assert!(store.verify_callback_token("bogus").is_err());
+        store.store_office_result(&claims, &new_bytes).unwrap();
+        let (_, _, path) = store.attachment("m-q4-2", "att-q4-2-1").unwrap();
+        assert_eq!(fs::read(path).unwrap(), new_bytes);
+        // Size updated in catalog + markdown, and the next session gets a fresh key.
+        let thread = store.get_thread("t-q4-review").unwrap();
+        let msg = thread.messages.iter().find(|m| m.id == "m-q4-2").unwrap();
+        assert_eq!(msg.attachments[0].size, new_bytes.len() as u64);
+        let md = fs::read_to_string(store.md_path(msg)).unwrap();
+        assert!(md.contains(&format!("size: {}", new_bytes.len())));
+        let session2 = store.create_editor_session("m-q4-2", "att-q4-2-1", None).unwrap();
+        assert_ne!(session2.config["document"]["key"], session.config["document"]["key"]);
+
+        // Disabled installations return a clear error.
+        let disabled = Store::open(tempfile::tempdir().unwrap().path(), None, true).unwrap();
+        assert!(matches!(disabled.create_editor_session("m-q4-2", "att-q4-2-1", None), Err(StoreError::Office(OfficeError::Disabled))));
+    }
+}

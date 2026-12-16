@@ -1,0 +1,21 @@
+[package]
+name = "webmaila-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebMailA desktop shell — Tauri v2 hosting the shared Rust backend"
+authors = ["WebMailA"]
+
+[lib]
+name = "webmaila_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = [] }
+tokio = { workspace = true }
+webmail-server = { path = "../crates/webmail-server" }

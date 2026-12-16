@@ -1,0 +1,599 @@
+<script lang="ts">
+  import {
+    Check,
+    Copy,
+    Download,
+    ExternalLink,
+    FileSpreadsheet,
+    FileText,
+    Presentation,
+    RotateCw,
+    Server,
+    X
+  } from '@lucide/svelte'
+  import type { AppInfo, Attachment } from '@/lib/types'
+  import { attachmentExt, formatFileSize } from '@/lib/format'
+  import { copyText, downloadAttachment, officeEditorUrl, openExternal } from '@/lib/api'
+  import { pushToast } from '@/lib/toast.svelte'
+
+  interface Props {
+    emailId: string
+    attachment: Attachment
+    mode: 'edit' | 'view'
+    appInfo: AppInfo
+    onClose: () => void
+  }
+
+  let { emailId, attachment, mode, appInfo, onClose }: Props = $props()
+
+  const enabled = $derived(appInfo.onlyofficeEnabled)
+  const editorUrl = $derived(officeEditorUrl(emailId, attachment.id, mode))
+  const ext = $derived(attachmentExt(attachment.name))
+
+  let frameKey = $state(0)
+  let frameLoading = $state(true)
+  let copied = $state(false)
+
+  function reload() {
+    frameLoading = true
+    frameKey += 1
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      onClose()
+    }
+  }
+
+  async function openInNewTab() {
+    await openExternal(editorUrl)
+  }
+
+  async function handleDownload() {
+    await downloadAttachment(emailId, attachment.id)
+  }
+
+  async function copyCommand() {
+    const ok = await copyText('docker compose up -d --build')
+    if (ok) {
+      copied = true
+      pushToast('已複製啟動指令', 'success')
+      setTimeout(() => (copied = false), 1600)
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleKeydown} />
+
+<div
+  class="office-scrim"
+  role="presentation"
+  onclick={(e) => {
+    if (e.target === e.currentTarget) onClose()
+  }}
+>
+  <section class="office-modal" role="dialog" aria-modal="true" aria-label={`OnlyOffice：${attachment.name}`}>
+    <header class="office-head">
+      <div class="office-file">
+        <span class="office-file-icon">
+          {#if attachment.kind === 'slide'}
+            <Presentation size={19} strokeWidth={1.9} />
+          {:else if attachment.kind === 'sheet' || attachment.kind === 'csv'}
+            <FileSpreadsheet size={19} strokeWidth={1.9} />
+          {:else}
+            <FileText size={19} strokeWidth={1.9} />
+          {/if}
+        </span>
+        <div class="office-file-text">
+          <h2>{attachment.name}</h2>
+          <span>
+            {ext} · {formatFileSize(attachment.size)}
+            {#if enabled}
+              · <strong class:editing={mode === 'edit'}>{mode === 'edit' ? 'OnlyOffice 編輯中，儲存會自動寫回附件' : 'OnlyOffice 唯讀檢視'}</strong>
+            {/if}
+          </span>
+        </div>
+      </div>
+      <div class="office-head-actions">
+        {#if enabled}
+          <button type="button" class="office-action-btn" onclick={reload} title="重新載入編輯器" aria-label="重新載入編輯器">
+            <RotateCw size={15} />
+          </button>
+          <button type="button" class="office-action-btn" onclick={() => void openInNewTab()} title="在瀏覽器新分頁開啟" aria-label="在新分頁開啟">
+            <ExternalLink size={15} />
+          </button>
+        {/if}
+        <button type="button" class="office-action-btn" onclick={() => void handleDownload()} title="下載附件" aria-label="下載附件">
+          <Download size={15} />
+        </button>
+        <span class="head-sep"></span>
+        <button type="button" class="office-close-btn" onclick={onClose} title="關閉（Esc）" aria-label="關閉 OnlyOffice">
+          <X size={18} />
+        </button>
+      </div>
+    </header>
+
+    {#if enabled}
+      <div class="office-body">
+        {#if frameLoading}
+          <div class="office-loading">
+            <span class="loader-ring"></span>
+            <strong>正在啟動 OnlyOffice 文件引擎…</strong>
+            <span>第一次開啟文件時，Document Server 需要幾秒鐘載入字型與編輯器。</span>
+          </div>
+        {/if}
+        {#key frameKey}
+          <iframe
+            src={editorUrl}
+            title={`OnlyOffice — ${attachment.name}`}
+            class="office-frame"
+            allow="clipboard-read; clipboard-write; fullscreen; autoplay"
+            onload={() => (frameLoading = false)}
+          ></iframe>
+        {/key}
+      </div>
+      <footer class="office-foot">
+        <span class="foot-live"><span class="live-dot"></span> Document Server：{appInfo.onlyofficePublicUrl || '—'}</span>
+        <span class="foot-note">OnlyOffice 透過簽章回呼把編輯結果存回郵件庫中的原始附件，Markdown 記錄也會同步更新。</span>
+      </footer>
+    {:else}
+      <div class="office-setup">
+        <div class="setup-art" aria-hidden="true">
+          <span class="setup-ring"></span>
+          <span class="setup-icon"><Server size={28} strokeWidth={1.7} /></span>
+          <span class="setup-badge">.docx</span>
+        </div>
+        <h3>OnlyOffice 尚未連線</h3>
+        <p>
+          這個 WebMailA 後端還沒有設定 OnlyOffice Document Server，所以附件目前只能下載。<br />
+          用專案內附的 Docker Compose 就能一鍵啟動 WebMailA + OnlyOffice：
+        </p>
+        <div class="setup-code">
+          <code>docker compose up -d --build</code>
+          <button type="button" onclick={() => void copyCommand()} title="複製指令">
+            {#if copied}<Check size={14} strokeWidth={2.5} />{:else}<Copy size={14} />{/if}
+            {copied ? '已複製' : '複製'}
+          </button>
+        </div>
+        <div class="setup-env">
+          <div><span>WEBMAIL_ONLYOFFICE_PUBLIC_URL</span><code>http://localhost:8082</code></div>
+          <div><span>WEBMAIL_ONLYOFFICE_JWT_SECRET</span><code>與 OnlyOffice 的 JWT_SECRET 相同</code></div>
+          <div><span>WEBMAIL_BACKEND_URL</span><code>http://webmaila:8080</code></div>
+        </div>
+        <div class="setup-actions">
+          <button type="button" class="btn btn-primary" onclick={() => void handleDownload()}>
+            <Download size={15} />
+            先下載附件
+          </button>
+          <button type="button" class="btn btn-soft" onclick={onClose}>關閉</button>
+        </div>
+      </div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .office-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 22px;
+    background: rgba(8, 19, 14, 0.58);
+    backdrop-filter: blur(8px);
+    animation: fade-in 0.2s var(--ease);
+  }
+
+  .office-modal {
+    display: flex;
+    flex-direction: column;
+    width: min(1320px, 96vw);
+    height: min(88vh, 900px);
+    border-radius: 22px;
+    overflow: hidden;
+    background: var(--card-strong);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 50px 110px -34px rgba(0, 0, 0, 0.7);
+    animation: pop-in 0.26s var(--ease-out);
+  }
+
+  .office-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    height: 60px;
+    padding: 0 12px 0 16px;
+    color: #f8f2e7;
+    background:
+      radial-gradient(320px 120px at 8% 0%, rgba(72, 152, 126, 0.45), transparent 70%),
+      linear-gradient(120deg, #1a3b2e 0%, #10231b 100%);
+  }
+
+  .office-file {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+
+  .office-file-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    flex: none;
+    border-radius: 11px;
+    color: #ffd9c4;
+    background: rgba(242, 107, 58, 0.2);
+    box-shadow: inset 0 0 0 1px rgba(242, 107, 58, 0.25);
+  }
+
+  .office-file-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.3;
+  }
+
+  .office-file-text h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 750;
+    letter-spacing: -0.005em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .office-file-text span {
+    font-size: 11px;
+    font-weight: 550;
+    color: rgba(248, 242, 231, 0.55);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .office-file-text strong {
+    font-weight: 650;
+    color: rgba(248, 242, 231, 0.82);
+  }
+
+  .office-file-text strong.editing {
+    color: #ffbe9c;
+  }
+
+  .office-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+
+  .office-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    color: rgba(248, 242, 231, 0.76);
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease);
+  }
+
+  .office-action-btn:hover {
+    background: rgba(255, 255, 255, 0.13);
+    color: #fff;
+  }
+
+  .head-sep {
+    width: 1px;
+    height: 20px;
+    margin: 0 4px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .office-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    color: rgba(248, 242, 231, 0.86);
+    background: rgba(255, 255, 255, 0.09);
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease);
+  }
+
+  .office-close-btn:hover {
+    background: rgba(242, 107, 58, 0.86);
+    color: #fff;
+  }
+
+  .office-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: #f4f5f7;
+  }
+
+  .office-frame {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: #fff;
+  }
+
+  .office-loading {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 24px;
+    text-align: center;
+    background:
+      radial-gradient(420px 280px at 50% 36%, rgba(30, 91, 72, 0.08), transparent 70%),
+      #faf9f6;
+  }
+
+  .loader-ring {
+    width: 34px;
+    height: 34px;
+    margin-bottom: 6px;
+    border-radius: 50%;
+    border: 3px solid rgba(30, 91, 72, 0.16);
+    border-top-color: var(--forest);
+    animation: spin 0.85s linear infinite;
+  }
+
+  .office-loading strong {
+    font-size: 14px;
+    font-weight: 750;
+    color: var(--ink);
+  }
+
+  .office-loading span:last-child {
+    max-width: 360px;
+    font-size: 12px;
+    line-height: 1.65;
+    color: var(--muted);
+  }
+
+  .office-foot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    height: 42px;
+    padding: 0 18px;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .foot-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+    font-weight: 650;
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--forest-bright);
+    box-shadow: 0 0 0 3px rgba(42, 122, 98, 0.14);
+  }
+
+  .foot-note {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 550;
+  }
+
+  /* ---------- Setup panel when OnlyOffice is disabled ---------- */
+  .office-setup {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 30px 36px 38px;
+    background:
+      radial-gradient(520px 320px at 50% 12%, rgba(30, 91, 72, 0.08), transparent 70%),
+      var(--card-strong);
+  }
+
+  .setup-art {
+    position: relative;
+    width: 112px;
+    height: 112px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 12px;
+  }
+
+  .setup-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 1.5px dashed rgba(30, 91, 72, 0.25);
+  }
+
+  .setup-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 72px;
+    height: 72px;
+    border-radius: 22px;
+    color: var(--forest);
+    background: linear-gradient(160deg, #fffdf8, #ece4d5);
+    box-shadow:
+      0 18px 34px -20px rgba(20, 40, 30, 0.45),
+      inset 0 0 0 1px rgba(20, 33, 26, 0.07);
+  }
+
+  .setup-badge {
+    position: absolute;
+    right: 6px;
+    top: 10px;
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 7px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 800;
+    color: #fff;
+    background: var(--ember);
+    box-shadow: 0 6px 12px -6px rgba(242, 107, 58, 0.6);
+    transform: rotate(5deg);
+  }
+
+  .office-setup h3 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 24px;
+    font-weight: 640;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .office-setup p {
+    max-width: 520px;
+    margin: 10px 0 0;
+    font-size: 13px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+
+  .setup-code {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 18px;
+    padding: 8px 8px 8px 16px;
+    border-radius: 13px;
+    background: linear-gradient(160deg, #162a22, #0d1c16);
+    box-shadow: 0 18px 34px -22px rgba(9, 25, 18, 0.75);
+  }
+
+  .setup-code code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: #e8f0e7;
+    white-space: nowrap;
+  }
+
+  .setup-code button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 29px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #fff7ea;
+    background: rgba(242, 107, 58, 0.85);
+    transition: filter 0.15s var(--ease);
+  }
+
+  .setup-code button:hover {
+    filter: brightness(1.08);
+  }
+
+  .setup-env {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 14px;
+    max-width: 560px;
+    width: 100%;
+    text-align: left;
+    font-size: 11.5px;
+  }
+
+  .setup-env > div {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(20, 33, 26, 0.035);
+  }
+
+  .setup-env span {
+    flex: none;
+    width: 230px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 650;
+    color: var(--forest);
+    overflow-wrap: anywhere;
+  }
+
+  .setup-env code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-3);
+    overflow-wrap: anywhere;
+  }
+
+  .setup-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 20px;
+  }
+
+  @media (max-width: 720px) {
+    .office-scrim {
+      padding: 0;
+    }
+    .office-modal {
+      width: 100vw;
+      height: 100dvh;
+      border-radius: 0;
+    }
+    .office-file-text span,
+    .foot-note {
+      display: none;
+    }
+    .setup-env > div {
+      flex-direction: column;
+      gap: 2px;
+    }
+    .setup-env span {
+      width: auto;
+    }
+  }
+</style>

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "WebMailA 桌面版主視窗的最小權限：只需要 Tauri 核心 API，後端以內嵌 Axum 服務執行。",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

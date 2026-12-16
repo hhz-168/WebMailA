@@ -1,0 +1,14 @@
+//! WebMailA core: domain model, Markdown mail vault, demo seed, media art and OnlyOffice signing.
+//!
+//! This crate is shared by the standalone Axum web server (Docker / browser) and the
+//! Tauri desktop shell, so both targets behave identically.
+
+pub mod markdown;
+pub mod media;
+pub mod model;
+pub mod office;
+pub mod seed;
+pub mod store;
+
+pub use model::{BulkResult, DraftRequest, SendRequest};
+pub use store::{BulkRequest, Store, StoreError, ThreadQuery};

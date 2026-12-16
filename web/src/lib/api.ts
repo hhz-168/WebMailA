@@ -1,0 +1,210 @@
+import type {
+  Bootstrap,
+  BulkAction,
+  BulkResult,
+  DraftRequest,
+  SendRequest,
+  ThreadDetail,
+  ThreadQueryParams,
+  ThreadSummary
+} from './types'
+
+let apiBase = ''
+let tauri = false
+
+export function isTauriRuntime(): boolean {
+  if (tauri) return true
+  if (typeof window === 'undefined') return false
+  return '__TAURI_INTERNALS__' in window || '__TAURI__' in window
+}
+
+/**
+ * Must be awaited before the Svelte app mounts. On desktop it asks the Rust shell for the
+ * ephemeral loopback port of the embedded Axum backend; in the browser the base stays empty
+ * so requests use the Vite proxy (dev) or the same origin (Docker / production).
+ */
+export async function initApiBase(): Promise<string> {
+  if (!isTauriRuntime()) {
+    const envBase = (import.meta.env.VITE_API_BASE as string | undefined) ?? ''
+    apiBase = envBase.replace(/\/+$/, '')
+    return apiBase
+  }
+  const { invoke } = await import('@tauri-apps/api/core')
+  const base = await invoke<string>('api_base')
+  apiBase = (base ?? '').replace(/\/+$/, '')
+  return apiBase
+}
+
+export function getApiBase(): string {
+  return apiBase
+}
+
+export function apiUrl(path: string): string {
+  const p = path.startsWith('/') ? path : `/${path}`
+  return `${apiBase}${p}`
+}
+
+export async function openExternal(url: string): Promise<void> {
+  if (!url) return
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('open_external', { url })
+      return
+    } catch (err) {
+      console.error('[webmaila] open_external failed', err)
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // fall through to legacy path
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(apiUrl(path), {
+      ...init,
+      headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {})
+      }
+    })
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err
+    throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+  }
+  if (!res.ok) {
+    let message = `請求失敗（HTTP ${res.status}）`
+    try {
+      const data = (await res.json()) as { error?: string }
+      if (data?.error) message = data.error
+    } catch {
+      // response was not JSON; keep generic message
+    }
+    throw new ApiError(message, res.status)
+  }
+  if (res.status === 204) return undefined as T
+  return (await res.json()) as T
+}
+
+export function attachmentUrl(emailId: string, attachmentId: string, download = false): string {
+  const path = `/api/emails/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}${download ? '?download=1' : ''}`
+  return apiUrl(path)
+}
+
+export function mediaUrl(key: string, w?: number, h?: number): string {
+  const baseKey = key.split('.').slice(0, -1).join('.') || key
+  const params = new URLSearchParams()
+  if (w) params.set('w', String(w))
+  if (h) params.set('h', String(h))
+  const qs = params.toString()
+  return apiUrl(`/api/media/${encodeURIComponent(baseKey)}${qs ? `?${qs}` : ''}`)
+}
+
+export function officeEditorUrl(emailId: string, attachmentId: string, mode: 'edit' | 'view'): string {
+  const params = new URLSearchParams({ emailId, attachmentId, mode })
+  return apiUrl(`/api/office/editor?${params.toString()}`)
+}
+
+export async function downloadAttachment(emailId: string, attachmentId: string): Promise<void> {
+  const url = attachmentUrl(emailId, attachmentId, true)
+  if (isTauriRuntime()) {
+    await openExternal(url)
+    return
+  }
+  const a = document.createElement('a')
+  a.href = url
+  a.rel = 'noopener'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+}
+
+export const api = {
+  bootstrap(): Promise<Bootstrap> {
+    return request<Bootstrap>('/api/bootstrap')
+  },
+
+  listThreads(params: ThreadQueryParams, signal?: AbortSignal): Promise<ThreadSummary[]> {
+    const qs = new URLSearchParams()
+    qs.set('folder', params.folder)
+    if (params.label) qs.set('label', params.label)
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    if (params.view && params.view !== 'all') qs.set('view', params.view)
+    if (params.sort) qs.set('sort', params.sort)
+    return request<ThreadSummary[]>(`/api/threads?${qs.toString()}`, { signal })
+  },
+
+  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
+    return request<ThreadDetail>(`/api/threads/${encodeURIComponent(threadId)}`, { signal })
+  },
+
+  async emailMarkdown(emailId: string): Promise<string> {
+    let res: Response
+    try {
+      res = await fetch(apiUrl(`/api/emails/${encodeURIComponent(emailId)}/markdown`))
+    } catch {
+      throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+    }
+    if (!res.ok) {
+      let message = `無法取得 Markdown（HTTP ${res.status}）`
+      try {
+        const data = (await res.json()) as { error?: string }
+        if (data?.error) message = data.error
+      } catch {
+        // ignore
+      }
+      throw new ApiError(message, res.status)
+    }
+    return res.text()
+  },
+
+  bulk(ids: string[], action: BulkAction, label?: string): Promise<BulkResult> {
+    return request<BulkResult>('/api/emails/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action, label: label ?? null })
+    })
+  },
+
+  send(req: SendRequest): Promise<{ id: string; threadId: string }> {
+    return request('/api/emails/send', { method: 'POST', body: JSON.stringify(req) })
+  },
+
+  saveDraft(req: DraftRequest): Promise<{ id: string; threadId: string }> {
+    return request('/api/emails/draft', { method: 'POST', body: JSON.stringify(req) })
+  }
+}

@@ -1,0 +1,689 @@
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use webmail_core::media::render_media;
+use webmail_core::model::{Bootstrap, ThreadDetail, ThreadSummary};
+use webmail_core::office::{OfficeError, OnlyOfficeConfig};
+use webmail_core::store::StoreError;
+use webmail_core::{BulkRequest, DraftRequest, SendRequest, Store, ThreadQuery};
+
+mod office_page;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub http: reqwest::Client,
+}
+
+impl AppState {
+    pub fn new(store: Arc<Store>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { store, http }
+    }
+}
+
+/// Build the full application router. When `static_dir` contains `index.html`, unknown
+/// non-API paths fall back to the SPA entry point. Without it (embedded desktop backend),
+/// the root returns a short JSON service notice.
+pub fn build_router(store: Arc<Store>, static_dir: Option<PathBuf>) -> Router {
+    let state = AppState::new(store);
+    let api = api_router().fallback(api_not_found);
+    let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
+
+    match static_dir {
+        Some(dir) if dir.join("index.html").is_file() => app
+            .fallback_service(ServeDir::new(dir.clone()).not_found_service(ServeFile::new(dir.join("index.html"))))
+            .with_state(state),
+        Some(dir) => {
+            let message = format!(
+                "WebMailA API 已啟動，但找不到前端靜態檔：{}。請先執行 pnpm --dir web build，或設定正確的 WEBMAIL_STATIC_DIR。",
+                dir.display()
+            );
+            app.fallback(move || {
+                let message = message.clone();
+                async move { (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": message }))) }
+            })
+            .with_state(state)
+        }
+        None => app.fallback(root_notice).with_state(state),
+    }
+}
+
+async fn root_notice() -> Json<Value> {
+    Json(json!({
+        "service": "WebMailA API",
+        "version": env!("CARGO_PKG_VERSION"),
+        "hint": "API 位於 /api；桌面版的前端由 Tauri 提供，Web 版請設定 WEBMAIL_STATIC_DIR 指向建置後的 dist。"
+    }))
+}
+
+async fn api_not_found() -> Response {
+    error_json(StatusCode::NOT_FOUND, "找不到 API 路徑")
+}
+
+fn api_router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/bootstrap", get(bootstrap))
+        .route("/threads", get(list_threads))
+        .route("/threads/{id}", get(get_thread))
+        .route("/emails/bulk", post(bulk))
+        .route("/emails/send", post(send_mail))
+        .route("/emails/draft", post(save_draft))
+        .route("/emails/{id}/markdown", get(email_markdown))
+        .route("/emails/{email_id}/attachments/{attachment_id}", get(attachment))
+        .route("/media/{key}", get(media))
+        .route("/office/editor", get(office_editor))
+        .route("/office/download", get(office_download))
+        .route("/office/callback", post(office_callback))
+}
+
+fn error_json(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn store_error_response(err: StoreError) -> Response {
+    match err {
+        StoreError::EmailNotFound | StoreError::ThreadNotFound | StoreError::AttachmentNotFound => {
+            error_json(StatusCode::NOT_FOUND, err.to_string())
+        }
+        StoreError::Invalid(_) => error_json(StatusCode::BAD_REQUEST, err.to_string()),
+        StoreError::Office(office_err) => match office_err {
+            OfficeError::Disabled => error_json(StatusCode::SERVICE_UNAVAILABLE, office_err.to_string()),
+            OfficeError::Unsupported | OfficeError::InvalidToken => error_json(StatusCode::BAD_REQUEST, office_err.to_string()),
+            OfficeError::Signing(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, office_err.to_string()),
+        },
+        other => error_json(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core API
+// ---------------------------------------------------------------------------
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "onlyoffice": state.store.onlyoffice_enabled(),
+        "vault": state.store.vault_dir().to_string_lossy(),
+    }))
+}
+
+async fn bootstrap(State(state): State<AppState>) -> Json<Bootstrap> {
+    Json(state.store.bootstrap())
+}
+
+async fn list_threads(State(state): State<AppState>, Query(query): Query<ThreadQuery>) -> Json<Vec<ThreadSummary>> {
+    Json(state.store.list_threads(&query))
+}
+
+async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.get_thread(&id) {
+        Ok(detail) => Json::<ThreadDetail>(detail).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Response {
+    match state.store.bulk(req) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) -> Response {
+    match state.store.send(req) {
+        Ok(email) => (StatusCode::CREATED, Json(email)).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn save_draft(State(state): State<AppState>, Json(req): Json<DraftRequest>) -> Response {
+    match state.store.save_draft(req) {
+        Ok(email) => Json(email).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn email_markdown(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.email_markdown(&id) {
+        Ok(md) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(md))
+            .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應")),
+        Err(err) => store_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct MediaParams {
+    w: Option<u32>,
+    h: Option<u32>,
+}
+
+async fn media(Path(key): Path<String>, Query(params): Query<MediaParams>) -> Response {
+    let base = key.split('.').next().unwrap_or(&key);
+    let svg = render_media(base, params.w, params.h);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from(svg))
+        .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法產生圖片"))
+}
+
+#[derive(Deserialize)]
+struct AttachmentParams {
+    download: Option<String>,
+}
+
+async fn attachment(
+    State(state): State<AppState>,
+    Path((email_id, attachment_id)): Path<(String, String)>,
+    Query(params): Query<AttachmentParams>,
+) -> Response {
+    match state.store.attachment(&email_id, &attachment_id) {
+        Ok((_, att, path)) => match std::fs::read(&path) {
+            Ok(bytes) => {
+                let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
+                let disposition = if !force_download && att.kind == "image" { "inline" } else { "attachment" };
+                attachment_response(&att.name, &att.mime, bytes, disposition)
+            }
+            Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取附件失敗：{err}")),
+        },
+        Err(err) => store_error_response(err),
+    }
+}
+
+fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: &str) -> Response {
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>()).unwrap_or_default();
+    let ext = if ext.is_empty() { "bin".to_string() } else { ext.to_ascii_lowercase() };
+    let encoded = utf8_percent_encode(filename, NON_ALPHANUMERIC).to_string();
+    let cd = format!("{disposition}; filename=\"attachment.{ext}\"; filename*=UTF-8''{encoded}");
+    let content_type = HeaderValue::from_str(mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let content_disposition = HeaderValue::from_str(&cd).unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, content_disposition)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應"));
+    resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// OnlyOffice
+// ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct EditorQuery {
+    #[serde(rename = "emailId")]
+    email_id: String,
+    #[serde(rename = "attachmentId")]
+    attachment_id: String,
+    mode: Option<String>,
+}
+
+async fn office_editor(State(state): State<AppState>, Query(query): Query<EditorQuery>) -> Response {
+    let mode = query.mode.as_deref().filter(|m| *m == "edit" || *m == "view");
+    match state.store.create_editor_session(&query.email_id, &query.attachment_id, mode) {
+        Ok(session) => Html(office_page::editor_html(&session)).into_response(),
+        Err(StoreError::Office(OfficeError::Disabled)) => {
+            let hint = "WEBMAIL_ONLYOFFICE_PUBLIC_URL=http://localhost:8082\nWEBMAIL_ONLYOFFICE_JWT_SECRET=請換成一組足夠長的隨機字串\nWEBMAIL_BACKEND_URL=http://webmail:8080\n\n# 最簡單的方式：使用專案內附的 Docker Compose\ndocker compose up -d --build\n# 開啟 http://localhost:8080";
+            let body = office_page::error_page(
+                "這個站台尚未啟用 OnlyOffice",
+                "Office 附件的線上編輯需要 OnlyOffice Document Server。請在後端設定下列環境變數後重新啟動，或直接下載附件用本機程式開啟。",
+                Some(hint),
+                "WebMailA · OnlyOffice 整合未啟用",
+            );
+            (StatusCode::OK, Html(body)).into_response()
+        }
+        Err(StoreError::Office(OfficeError::Unsupported)) => {
+            let body = office_page::error_page(
+                "此附件不支援 OnlyOffice",
+                "OnlyOffice 可開啟文字文件（DOCX / DOC / ODT / RTF）、試算表（XLSX / XLS / ODS）與簡報（PPTX / PPT / ODP）。請改用下載。",
+                None,
+                "WebMailA · OnlyOffice",
+            );
+            (StatusCode::BAD_REQUEST, Html(body)).into_response()
+        }
+        Err(StoreError::EmailNotFound | StoreError::AttachmentNotFound) => {
+            let body = office_page::error_page(
+                "找不到附件",
+                "這封郵件或附件可能已被刪除或移動。請回到信箱重新整理後再試一次。",
+                None,
+                "WebMailA · OnlyOffice",
+            );
+            (StatusCode::NOT_FOUND, Html(body)).into_response()
+        }
+        Err(StoreError::Office(OfficeError::Signing(msg))) => {
+            let body = office_page::error_page("無法建立 OnlyOffice 工作階段", &msg, None, "WebMailA · OnlyOffice");
+            (StatusCode::INTERNAL_SERVER_ERROR, Html(body)).into_response()
+        }
+        Err(err) => {
+            let body = office_page::error_page("無法開啟 OnlyOffice", &err.to_string(), None, "WebMailA · OnlyOffice");
+            (StatusCode::INTERNAL_SERVER_ERROR, Html(body)).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: String,
+}
+
+async fn office_download(State(state): State<AppState>, Query(query): Query<TokenQuery>) -> Response {
+    match state.store.office_download(&query.token) {
+        Ok((att, bytes)) => attachment_response(&att.name, &att.mime, bytes, "attachment"),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn office_callback(
+    State(state): State<AppState>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    match handle_office_callback(&state, &query.token, &headers, &body).await {
+        Ok(()) => Json(json!({ "error": 0 })),
+        Err(message) => {
+            eprintln!("[onlyoffice] callback rejected: {message}");
+            Json(json!({ "error": 1 }))
+        }
+    }
+}
+
+async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &HeaderMap, body: &Value) -> Result<(), String> {
+    let claims = state.store.verify_callback_ref(ref_token).map_err(|e| e.to_string())?;
+
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().strip_prefix("Bearer ").or_else(|| raw.trim().strip_prefix("bearer ")))
+        .map(|s| s.trim().to_string());
+    let callback_token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .or(bearer)
+        .ok_or_else(|| "缺少 OnlyOffice callback token".to_string())?;
+    let payload = state.store.verify_callback_token(&callback_token).map_err(|e| format!("callback token 無效：{e}"))?;
+
+    let status = payload
+        .get("status")
+        .and_then(Value::as_u64)
+        .or_else(|| body.get("status").and_then(Value::as_u64))
+        .ok_or_else(|| "callback 缺少 status".to_string())?;
+
+    match status {
+        // 2 = ready for saving, 6 = force save while editing.
+        2 | 6 => {
+            let url = payload
+                .get("url")
+                .and_then(Value::as_str)
+                .or_else(|| body.get("url").and_then(Value::as_str))
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| "callback 缺少下載網址".to_string())?;
+            let response = state.http.get(url).send().await.map_err(|e| format!("下載編輯結果失敗：{e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("Document Server 回傳 {}", response.status()));
+            }
+            let bytes = response.bytes().await.map_err(|e| format!("讀取編輯結果失敗：{e}"))?;
+            if bytes.is_empty() {
+                return Err("編輯結果是空檔案，拒絕覆寫原附件".to_string());
+            }
+            state.store.store_office_result(&claims, &bytes).map_err(|e| format!("寫回附件失敗：{e}"))?;
+            Ok(())
+        }
+        // 1 = editing, 4 = closed without changes, 3 = save error, 7 = force save error.
+        1 | 4 => Ok(()),
+        other => {
+            eprintln!("[onlyoffice] callback status {other} (key={:?})", payload.get("key"));
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone server + embedded desktop server
+// ---------------------------------------------------------------------------
+pub async fn serve(listener: tokio::net::TcpListener, state: AppState, static_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let api = api_router().fallback(api_not_found);
+    let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
+    let app = match static_dir {
+        Some(dir) if dir.join("index.html").is_file() => app
+            .fallback_service(ServeDir::new(dir.clone()).not_found_service(ServeFile::new(dir.join("index.html"))))
+            .with_state(state),
+        _ => app.fallback(root_notice).with_state(state),
+    };
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+pub struct EmbeddedServer {
+    pub base_url: String,
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl EmbeddedServer {
+    pub fn abort(&self) {
+        self.handle.abort();
+    }
+}
+
+/// Start the API server in-process on an ephemeral loopback port. Used by the Tauri shell.
+/// Must be awaited inside a Tokio runtime (Tauri's async runtime works).
+pub async fn start_embedded(data_dir: PathBuf) -> anyhow::Result<EmbeddedServer> {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    std_listener.set_nonblocking(true)?;
+    let addr = std_listener.local_addr()?;
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let onlyoffice = OnlyOfficeConfig::from_env(&base_url);
+    let store = Arc::new(Store::open(&data_dir, onlyoffice, true)?);
+    let state = AppState::new(store);
+    let api = api_router().fallback(api_not_found);
+    let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
+    let app = app.fallback(root_notice).with_state(state);
+    let handle = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(std_listener)?;
+        axum::serve(listener, app).await?;
+        Ok(())
+    });
+    Ok(EmbeddedServer { base_url, handle })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    fn test_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), None, true).unwrap());
+        (dir, AppState::new(store))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    #[tokio::test]
+    async fn api_bootstrap_threads_search_and_mutations() {
+        let (dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+
+        let resp = app.clone().oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let health = body_json(resp).await;
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["onlyoffice"], false);
+
+        let resp = app.clone().oneshot(Request::builder().uri("/api/bootstrap").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let boot = body_json(resp).await;
+        assert_eq!(boot["account"]["email"], "alex.lin@webmaila.app");
+        assert_eq!(boot["app"]["onlyofficeEnabled"], false);
+        assert_eq!(boot["app"]["onlyofficeEnabled"], false);
+        assert!(boot["folders"].as_array().unwrap().len() >= 7);
+        assert!(boot["contacts"].as_array().unwrap().len() > 10);
+
+        let resp = app.clone().oneshot(Request::builder().uri("/api/threads?folder=inbox&view=unread").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let threads = body_json(resp).await;
+        let arr = threads.as_array().unwrap();
+        assert!(arr.len() >= 10);
+        assert!(arr.iter().all(|t| t["unreadCount"].as_u64().unwrap() >= 1));
+        let first_id = arr[0]["id"].as_str().unwrap().to_string();
+
+        let resp = app.clone().oneshot(Request::builder().uri(format!("/api/threads/{first_id}")).body(Body::empty()).unwrap()).await.unwrap();
+        let detail = body_json(resp).await;
+        assert_eq!(detail["id"], first_id);
+        assert!(!detail["messages"].as_array().unwrap().is_empty());
+
+        // Search with operators
+        let resp = app.clone().oneshot(Request::builder().uri("/api/threads?folder=inbox&q=from%3Amaya%20is%3Astarred").body(Body::empty()).unwrap()).await.unwrap();
+        let searched = body_json(resp).await;
+        assert!(searched.as_array().unwrap().iter().any(|t| t["id"] == "t-q4-review"));
+
+        // Mark read (bulk)
+        let ids = detail["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let req = Request::builder().method("POST").uri("/api/emails/bulk").header("content-type", "application/json").body(Body::from(json!({"ids": ids, "action": "markRead"}).to_string())).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let result = body_json(resp).await;
+        assert!(result["updated"].as_u64().unwrap() >= 2);
+
+        // Send a reply and see it persisted in Sent + Markdown
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/emails/send")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"to": ["Maya Chen <maya@northstar.studio>"], "subject": "Re: Q4 設計衝刺回顧與下一步", "bodyMd": "沒問題，我週四開場。\n\nAlex", "replyToThreadId": "t-q4-review", "replyToEmailId": "m-q4-2"}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 201);
+        let sent = body_json(resp).await;
+        assert_eq!(sent["folder"], "sent");
+        assert_eq!(sent["threadId"], "t-q4-review");
+        let md_path = dir.path().join("vault/mail/sent").join(format!("{}.md", sent["id"].as_str().unwrap()));
+        let md = std::fs::read_to_string(md_path).unwrap();
+        assert!(md.contains("沒問題，我週四開場"));
+        assert!(md.contains("thread_id: \"t-q4-review\""));
+
+        // Invalid send gets a clean 400
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/emails/send")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"to": [], "subject": "x", "bodyMd": "y"}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("收件人"));
+
+        // Unknown API path returns JSON 404
+        let resp = app.clone().oneshot(Request::builder().uri("/api/nope").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 404);
+        assert!(body_json(resp).await["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn media_markdown_and_attachments_are_served_correctly() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+
+        // Media: SVG with requested intrinsic width
+        let resp = app.clone().oneshot(Request::builder().uri("/api/media/kyoto?w=640").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/svg+xml; charset=utf-8");
+        assert!(resp.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("immutable"));
+        let svg = body_text(resp).await;
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("width=\"640\""));
+        assert!(svg.contains("height=\"400\""));
+
+        // Unknown keys still return curated artwork deterministically
+        let resp = app.clone().oneshot(Request::builder().uri("/api/media/whatever-key").body(Body::empty()).unwrap()).await.unwrap();
+        let a = body_text(resp).await;
+        let resp = app.clone().oneshot(Request::builder().uri("/api/media/whatever-key").body(Body::empty()).unwrap()).await.unwrap();
+        let b = body_text(resp).await;
+        assert_eq!(a, b);
+
+        // Raw markdown of a seeded email contains front matter and the body
+        let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-q4-2/markdown").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let md = body_text(resp).await;
+        assert!(md.starts_with("---\nid: \"m-q4-2\"\n"));
+        assert!(md.contains("attachments:\n  - id: \"att-q4-2-1\""));
+        assert!(md.contains("Q4 設計衝刺回顧"));
+
+        // Office attachment downloads with UTF-8 filename
+        let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-q4-2/attachments/att-q4-2-1").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let cd = resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().to_string();
+        assert!(cd.starts_with("attachment;"));
+        assert!(cd.contains("filename*=UTF-8''"));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.starts_with(b"PK"), "pptx should be a zip archive");
+        assert!(bytes.len() > 10_000);
+
+        // Image attachment is inline for previews
+        let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-kyoto-1/attachments/att-kyoto-1-2").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("inline;"));
+        assert_eq!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/svg+xml");
+
+        // Missing attachment -> JSON 404
+        let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-q4-2/attachments/nope").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn onlyoffice_editor_page_and_disabled_page() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        let resp = app.clone().oneshot(Request::builder().uri("/api/office/editor?emailId=m-q4-2&attachmentId=att-q4-2-1").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let html = body_text(resp).await;
+        assert!(html.contains("尚未啟用 OnlyOffice"));
+        assert!(html.contains("WEBMAIL_ONLYOFFICE_PUBLIC_URL"));
+        assert!(html.contains("docker compose up -d --build"));
+
+        // Enabled installation renders the editor host page with a signed config and no raw secrets.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg = OnlyOfficeConfig { public_url: "http://localhost:8082".into(), backend_url: "http://webmail:8080".into(), jwt_secret: "super-secret-test".into() };
+        let store = Arc::new(Store::open(dir2.path(), Some(cfg), true).unwrap());
+        let app = build_router(store, None);
+        let resp = app.clone().oneshot(Request::builder().uri("/api/office/editor?emailId=m-brand-1&attachmentId=att-brand-1-1&mode=edit").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let html = body_text(resp).await;
+        assert!(html.contains("http://localhost:8082/web-apps/apps/api/documents/api.js"));
+        assert!(html.contains("品牌規範_v3.docx"));
+        assert!(html.contains("DocsAPI.DocEditor"));
+        assert!(html.contains("http://webmail:8080/api/office/download?token="));
+        assert!(!html.contains("super-secret-test"), "JWT secret must never leak into HTML");
+        assert!(html.contains("可編輯"));
+
+        // Read-only mode
+        let resp = app.clone().oneshot(Request::builder().uri("/api/office/editor?emailId=m-brand-1&attachmentId=att-brand-1-1&mode=view").body(Body::empty()).unwrap()).await.unwrap();
+        let html = body_text(resp).await;
+        assert!(html.contains("唯讀檢視"));
+
+        // Non-office attachments get a friendly 400 page
+        let resp = app.clone().oneshot(Request::builder().uri("/api/office/editor?emailId=m-kyoto-1&attachmentId=att-kyoto-1-1").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let html = body_text(resp).await;
+        assert!(html.contains("不支援 OnlyOffice"));
+
+        // Missing attachment gets 404 page
+        let resp = app.clone().oneshot(Request::builder().uri("/api/office/editor?emailId=m-q4-2&attachmentId=nope").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn onlyoffice_download_and_signed_callback_write_back() {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "callback-test-secret";
+        let cfg = OnlyOfficeConfig { public_url: "http://localhost:8082".into(), backend_url: "http://webmail:8080".into(), jwt_secret: secret.into() };
+        let store = Arc::new(Store::open(dir.path(), Some(cfg), true).unwrap());
+
+        // Fake Document Server cache: serves the edited file bytes.
+        let edited: &'static [u8] = b"PK\x03\x04edited-by-onlyoffice";
+        let cache_app = Router::new().route(
+            "/cache/edited.pptx",
+            get(move || async move { ([(header::CONTENT_TYPE, "application/octet-stream")], edited) }),
+        );
+        let cache_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cache_addr = cache_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(cache_listener, cache_app).await;
+        });
+
+        let app = build_router(store.clone(), None);
+        // Get a signed download URL from a freshly built session
+        let session = store.create_editor_session("m-q4-2", "att-q4-2-1", None).unwrap();
+        let dl_url = session.config["document"]["url"].as_str().unwrap().to_string();
+        let dl_path = dl_url.strip_prefix("http://webmail:8080").unwrap().to_string();
+        let resp = app.clone().oneshot(Request::builder().uri(&dl_path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.starts_with(b"PK"));
+        // Tampered token is rejected
+        let resp = app.clone().oneshot(Request::builder().uri(format!("{dl_path}tampered")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_ne!(resp.status(), 200);
+
+        let cb_url = session.config["editorConfig"]["callbackUrl"].as_str().unwrap().to_string();
+        let cb_path = cb_url.strip_prefix("http://webmail:8080").unwrap().to_string();
+
+        let make_callback = |status: u64, url: Option<String>, with_token: bool| -> Request<Body> {
+            let mut payload = json!({"key": session.config["document"]["key"], "status": status});
+            if let Some(u) = url {
+                payload["url"] = Value::String(u);
+            }
+            let token = encode(&Header::new(Algorithm::HS256), &payload, &EncodingKey::from_secret(secret.as_bytes())).unwrap();
+            let mut body = payload.clone();
+            if with_token {
+                body["token"] = Value::String(token);
+            }
+            Request::builder()
+                .method("POST")
+                .uri(&cb_path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // Editing statuses are acknowledged without writing
+        let resp = app.clone().oneshot(make_callback(1, None, true)).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 0);
+
+        // Missing callback token is rejected
+        let resp = app.clone().oneshot(make_callback(2, Some(format!("http://{cache_addr}/cache/edited.pptx")), false)).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 1);
+
+        // Valid save callback downloads edited bytes and overwrites the vault file
+        let resp = app.clone().oneshot(make_callback(2, Some(format!("http://{cache_addr}/cache/edited.pptx")), true)).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 0);
+        let (_, att, path) = store.attachment("m-q4-2", "att-q4-2-1").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+        assert_eq!(att.size, edited.len() as u64);
+
+        // Download after callback serves edited bytes
+        let resp = app.clone().oneshot(Request::builder().uri(&dl_path).body(Body::empty()).unwrap()).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], edited);
+
+        // Callback token signed with the wrong secret fails
+        let bad_token = encode(&Header::new(Algorithm::HS256), &json!({"status": 2, "url": "http://x"}), &EncodingKey::from_secret(b"wrong")).unwrap();
+        let resp = app.clone().oneshot(Request::builder().method("POST").uri(&cb_path).header("content-type", "application/json").body(Body::from(json!({"status": 2, "token": bad_token}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 1);
+    }
+}
