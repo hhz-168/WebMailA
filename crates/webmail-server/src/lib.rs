@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use webmail_core::mailio;
@@ -48,7 +49,10 @@ pub fn build_router(store: Arc<Store>, static_dir: Option<PathBuf>) -> Router {
 
     match static_dir {
         Some(dir) if dir.join("index.html").is_file() => app
-            .fallback_service(ServeDir::new(dir.clone()).not_found_service(ServeFile::new(dir.join("index.html"))))
+            .fallback(move |req: axum::extract::Request| {
+                let dir = dir.clone();
+                async move { serve_static(dir, req).await }
+            })
             .with_state(state),
         Some(dir) => {
             let message = format!(
@@ -63,6 +67,24 @@ pub fn build_router(store: Arc<Store>, static_dir: Option<PathBuf>) -> Router {
         }
         None => app.fallback(root_notice).with_state(state),
     }
+}
+
+/// Serve built frontend files with SPA fallback. HTML entry points are always revalidated so a
+/// rebuilt UI is picked up immediately; Vite's content-hashed `/assets/*` can be cached forever.
+async fn serve_static(dir: PathBuf, req: axum::extract::Request) -> Response {
+    let path = req.uri().path().to_string();
+    let svc = ServeDir::new(&dir).not_found_service(ServeFile::new(dir.join("index.html")));
+    let mut resp = match svc.oneshot(req).await {
+        Ok(resp) => resp,
+        Err(err) => match err {},
+    };
+    let cache = if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache, no-store, must-revalidate"
+    };
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    resp.map(Body::new)
 }
 
 async fn root_notice() -> Json<Value> {
@@ -555,14 +577,7 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
 // Standalone server + embedded desktop server
 // ---------------------------------------------------------------------------
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState, static_dir: Option<PathBuf>) -> anyhow::Result<()> {
-    let api = api_router().fallback(api_not_found);
-    let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
-    let app = match static_dir {
-        Some(dir) if dir.join("index.html").is_file() => app
-            .fallback_service(ServeDir::new(dir.clone()).not_found_service(ServeFile::new(dir.join("index.html"))))
-            .with_state(state),
-        _ => app.fallback(root_notice).with_state(state),
-    };
+    let app = build_router(state.store.clone(), static_dir);
     axum::serve(listener, app).await?;
     Ok(())
 }
