@@ -4,9 +4,148 @@
 use crate::model::{Attachment, Contact, Email};
 
 /// Convert an HTML email body into Markdown (used when importing / archiving HTML mail).
+///
+/// Marketing / newsletter HTML frequently carries `<style>` blocks and deeply nested layout
+/// tables. We strip non-content blocks before conversion and collapse the huge amounts of
+/// whitespace padding that `html2md` emits for wide tables, otherwise a single promo mail can
+/// turn into a multi-megabyte `.md` file.
 pub fn html_to_markdown(html: &str) -> String {
-    let converted = html2md::parse_html(html);
-    converted.trim().to_string()
+    let cleaned = strip_non_content_html(html);
+    let converted = html2md::parse_html(&cleaned);
+    collapse_markdown_whitespace(&converted).trim().to_string()
+}
+
+/// Remove blocks that never carry readable mail content: comments, `<head>`, `<style>`,
+/// `<script>` and `<title>`.
+fn strip_non_content_html(html: &str) -> String {
+    let mut out = strip_tag_blocks(html, "head");
+    out = strip_tag_blocks(&out, "style");
+    out = strip_tag_blocks(&out, "script");
+    out = strip_tag_blocks(&out, "title");
+    strip_html_comments(&out)
+}
+
+fn strip_tag_blocks(html: &str, tag: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}");
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&open_prefix) {
+        let start = cursor + rel;
+        // Make sure the tag name ends here (e.g. `<style` vs `<strong`).
+        let after = lower.as_bytes().get(start + open_prefix.len()).copied().unwrap_or(b'>');
+        if !(after == b'>' || after == b' ' || after == b'\t' || after == b'\n' || after == b'\r' || after == b'/') {
+            out.push_str(&html[cursor..start + open_prefix.len()]);
+            cursor = start + open_prefix.len();
+            continue;
+        }
+        let Some(open_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let body_start = start + open_end_rel + 1;
+        out.push_str(&html[cursor..start]);
+        // Self-closing or already closed inside the opening tag: just drop the tag.
+        if html.as_bytes().get(start + open_end_rel.wrapping_sub(1)) == Some(&b'/') {
+            cursor = body_start;
+            continue;
+        }
+        match lower[body_start..].find(&close_tag) {
+            Some(close_rel) => {
+                let close_start = body_start + close_rel;
+                match lower[close_start..].find('>') {
+                    Some(end_rel) => cursor = close_start + end_rel + 1,
+                    None => return out,
+                }
+            }
+            None => return out,
+        }
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
+fn strip_html_comments(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("-->") {
+            Some(end) => rest = &rest[start + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Collapse runs of spaces/tabs to a single space (outside fenced code blocks) and drop
+/// table rows that only consist of pipes and dashes padding.
+fn collapse_markdown_whitespace(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len().min(512 * 1024));
+    let mut in_code = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim_start().starts_with("```") {
+            in_code = !in_code;
+            out.push_str(trimmed);
+            out.push('\n');
+            continue;
+        }
+        if in_code {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut collapsed = String::with_capacity(trimmed.len().min(4096));
+        let mut prev_space = false;
+        let mut dash_run = 0usize;
+        for ch in trimmed.chars() {
+            if ch == ' ' || ch == '\t' {
+                prev_space = true;
+                dash_run = 0;
+                continue;
+            }
+            if ch == '-' {
+                dash_run += 1;
+                // Wide layout tables emit separator cells with thousands of dashes; keep
+                // Markdown table separators valid with just three.
+                if dash_run <= 3 {
+                    collapsed.push('-');
+                }
+                prev_space = false;
+                continue;
+            }
+            if prev_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            prev_space = false;
+            dash_run = 0;
+            collapsed.push(ch);
+        }
+        let compact = collapsed.trim();
+        // Skip empty table cells/separator rows left behind by huge layout tables.
+        if compact.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if compact.starts_with('|') && compact.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
+            // Collapse duplicate separator rows into a single one.
+            let prev_is_sep = out.lines().last().map(|l| l.starts_with('|') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))).unwrap_or(false);
+            if !prev_is_sep {
+                out.push_str(compact);
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(compact);
+        out.push('\n');
+    }
+    // Trim trailing blank lines but keep paragraph separation.
+    while out.ends_with("\n\n\n") {
+        out.pop();
+    }
+    out
 }
 
 /// Strip common Markdown syntax into a single-line plain-text snippet.
