@@ -161,7 +161,7 @@ pub fn build_editor_session(
     let can_edit = editable(&ext) && requested_mode != Some("view");
     let mode = if can_edit { "edit" } else { "view" };
     let mut hasher = Sha256::new();
-    hasher.update(format!("{}|{}|{}|{}", email_id, attachment.id, attachment.size, version_stamp).as_bytes());
+    hasher.update(format!("{}|{}|{}|{}|{}", email_id, attachment.id, attachment.size, version_stamp, mode).as_bytes());
     let key = hex::encode(&hasher.finalize()[..16]);
 
     let dl_token = cfg.sign_ref("download", email_id, &attachment.id, DOWNLOAD_TTL_SECS)?;

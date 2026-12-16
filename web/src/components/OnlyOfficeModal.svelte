@@ -6,13 +6,14 @@
     ExternalLink,
     FileSpreadsheet,
     FileText,
+    Pencil,
     Presentation,
     RotateCw,
     Server,
     X
   } from '@lucide/svelte'
   import type { AppInfo, Attachment } from '@/lib/types'
-  import { attachmentExt, formatFileSize } from '@/lib/format'
+  import { attachmentExt, formatFileSize, isEditableOffice } from '@/lib/format'
   import { copyText, downloadAttachment, officeEditorUrl, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
 
@@ -27,12 +28,31 @@
   let { emailId, attachment, mode, appInfo, onClose }: Props = $props()
 
   const enabled = $derived(appInfo.onlyofficeEnabled)
-  const editorUrl = $derived(officeEditorUrl(emailId, attachment.id, mode))
   const ext = $derived(attachmentExt(attachment.name))
 
   let frameKey = $state(0)
   let frameLoading = $state(true)
   let copied = $state(false)
+  let editOverride = $state(false)
+
+  const activeMode = $derived<'edit' | 'view'>(editOverride ? 'edit' : mode)
+  const editorUrl = $derived(officeEditorUrl(emailId, attachment.id, activeMode))
+  const canSwitchToEdit = $derived(enabled && activeMode === 'view' && isEditableOffice(attachment.name))
+
+  // Reset the local mode override whenever a different attachment (or requested mode) opens.
+  $effect(() => {
+    void emailId
+    void attachment.id
+    void mode
+    editOverride = false
+  })
+
+  function switchToEdit() {
+    if (!canSwitchToEdit) return
+    editOverride = true
+    frameLoading = true
+    frameKey += 1
+  }
 
   function reload() {
     frameLoading = true
@@ -90,13 +110,19 @@
           <span>
             {ext} · {formatFileSize(attachment.size)}
             {#if enabled}
-              · <strong class:editing={mode === 'edit'}>{mode === 'edit' ? 'OnlyOffice 編輯中，儲存會自動寫回附件' : 'OnlyOffice 唯讀檢視'}</strong>
+              · <strong class:editing={activeMode === 'edit'}>{activeMode === 'edit' ? 'OnlyOffice 編輯中，儲存會自動寫回附件' : 'OnlyOffice 唯讀檢視'}</strong>
             {/if}
           </span>
         </div>
       </div>
       <div class="office-head-actions">
         {#if enabled}
+          {#if canSwitchToEdit}
+            <button type="button" class="office-mode-btn" onclick={switchToEdit} title="切換為編輯模式" aria-label="切換為編輯模式">
+              <Pencil size={14} />
+              <span>編輯</span>
+            </button>
+          {/if}
           <button type="button" class="office-action-btn" onclick={reload} title="重新載入編輯器" aria-label="重新載入編輯器">
             <RotateCw size={15} />
           </button>
@@ -287,6 +313,29 @@
     transition:
       background-color 0.15s var(--ease),
       color 0.15s var(--ease);
+  }
+
+  .office-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 34px;
+    padding: 0 11px;
+    border-radius: 10px;
+    font-size: 11.5px;
+    font-weight: 750;
+    color: #ffd9c4;
+    background: rgba(242, 107, 58, 0.24);
+    box-shadow: inset 0 0 0 1px rgba(242, 107, 58, 0.32);
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease);
+  }
+
+  .office-mode-btn:hover {
+    background: rgba(242, 107, 58, 0.9);
+    color: #fff;
   }
 
   .office-action-btn:hover {

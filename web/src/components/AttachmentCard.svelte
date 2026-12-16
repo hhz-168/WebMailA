@@ -28,8 +28,10 @@
   const editable = $derived(isEditableOffice(attachment.name))
   const mode = $derived<'edit' | 'view'>(attachment.office && editable ? 'edit' : 'view')
   const previewable = $derived(isPreviewableAttachment(attachment.name, attachment.kind))
-  const showOfficeButton = $derived(attachment.office && (onlyofficeEnabled || !previewable))
-  const compactOffice = $derived(previewable)
+  // When OnlyOffice Document Server is connected, Office files open in OnlyOffice first;
+  // the built-in read-only viewer stays available as a secondary action.
+  const officePrimary = $derived(attachment.office && onlyofficeEnabled)
+  const showOfficeButton = $derived(attachment.office && !onlyofficeEnabled && !previewable)
   const kindClass = $derived(
     attachment.kind === 'doc'
       ? 'doc'
@@ -46,7 +48,7 @@
                 : 'other'
   )
 
-  const officeLabel = $derived(mode === 'edit' ? '以 OnlyOffice 編輯' : '以 OnlyOffice 檢視')
+  const officeLabel = $derived(officePrimary ? '以 OnlyOffice 檢視' : mode === 'edit' ? '以 OnlyOffice 編輯' : '以 OnlyOffice 檢視')
 </script>
 
 <div class="attachment-card" class:office={attachment.office}>
@@ -82,33 +84,54 @@
   </div>
 
   <div class="file-actions">
-    {#if previewable}
-      <button
-        type="button"
-        class="view-btn"
-        onclick={() => onView(emailId, attachment)}
-        title={`檢視 ${attachment.name}（唯讀）`}
-        aria-label={`檢視 ${attachment.name}`}
-      >
-        <Eye size={15} strokeWidth={2} />
-        <span class="view-btn-text">檢視</span>
-      </button>
-    {/if}
-    {#if showOfficeButton}
+    {#if officePrimary}
       <button
         type="button"
         class="office-btn"
-        class:view-only={mode === 'view'}
-        class:compact={compactOffice}
-        onclick={() => onOpenOffice(emailId, attachment, mode)}
-        title={`${officeLabel}：${attachment.name}`}
-        aria-label={officeLabel}
+        onclick={() => onOpenOffice(emailId, attachment, 'view')}
+        title={`以 OnlyOffice 檢視：${attachment.name}（唯讀）`}
+        aria-label={`以 OnlyOffice 檢視 ${attachment.name}`}
       >
         <span class="office-mark" aria-hidden="true">O</span>
-        {#if !compactOffice}
-          <span class="office-btn-text">{officeLabel}</span>
-        {/if}
+        <span class="office-btn-text">{officeLabel}</span>
       </button>
+      {#if previewable}
+        <button
+          type="button"
+          class="view-btn compact"
+          onclick={() => onView(emailId, attachment)}
+          title={`內建檢視：${attachment.name}（唯讀）`}
+          aria-label={`內建檢視 ${attachment.name}`}
+        >
+          <Eye size={15} strokeWidth={2} />
+        </button>
+      {/if}
+    {:else}
+      {#if previewable}
+        <button
+          type="button"
+          class="view-btn"
+          onclick={() => onView(emailId, attachment)}
+          title={`檢視 ${attachment.name}（唯讀）`}
+          aria-label={`檢視 ${attachment.name}`}
+        >
+          <Eye size={15} strokeWidth={2} />
+          <span class="view-btn-text">檢視</span>
+        </button>
+      {/if}
+      {#if showOfficeButton}
+        <button
+          type="button"
+          class="office-btn"
+          class:view-only={mode === 'view'}
+          onclick={() => onOpenOffice(emailId, attachment, mode)}
+          title={`${officeLabel}：${attachment.name}`}
+          aria-label={officeLabel}
+        >
+          <span class="office-mark" aria-hidden="true">O</span>
+          <span class="office-btn-text">{officeLabel}</span>
+        </button>
+      {/if}
     {/if}
     <button
       type="button"
@@ -275,7 +298,7 @@
       inset 0 1px 0 rgba(255, 255, 255, 0.2);
   }
 
-  .office-btn.compact {
+  .view-btn.compact {
     width: 32px;
     padding: 0;
     justify-content: center;

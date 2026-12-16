@@ -22,7 +22,7 @@
   import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
   import MarkdownView from './MarkdownView.svelte'
   import type { AppInfo, Attachment, UploadInfo } from '@/lib/types'
-  import { attachmentExt, formatFileSize, isEditableOffice } from '@/lib/format'
+  import { attachmentExt, formatFileSize } from '@/lib/format'
   import { copyText, isTauriRuntime, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
   import {
@@ -55,7 +55,6 @@
   const ext = $derived(attachmentExt(attachment.name))
   const metaLabel = $derived(previewModeLabel(mode, attachment.name))
   const officeAvailable = $derived(!!(attachment.office && appInfo?.onlyofficeEnabled && emailId && onOpenOffice))
-  const officeMode = $derived<'edit' | 'view'>(isEditableOffice(attachment.name) ? 'edit' : 'view')
   const engineName = $derived(
     mode === 'pdf'
       ? 'PDF.js'
@@ -140,7 +139,8 @@
 
   function openInOffice() {
     if (!emailId || !onOpenOffice) return
-    onOpenOffice(emailId, attachment as Attachment, officeMode)
+    // Keep the preview read-only; OnlyOffice's modal offers an explicit switch to edit mode.
+    onOpenOffice(emailId, attachment as Attachment, 'view')
   }
 
   async function handleDownload() {
@@ -528,7 +528,7 @@
       </div>
       <div class="viewer-head-actions">
         {#if officeAvailable}
-          <button type="button" class="head-action office-action" onclick={openInOffice} title="以 OnlyOffice 開啟" aria-label="以 OnlyOffice 開啟">
+          <button type="button" class="head-action office-action" onclick={openInOffice} title="以 OnlyOffice 檢視（唯讀）" aria-label="以 OnlyOffice 檢視">
             <span class="office-mark" aria-hidden="true">O</span>
             <span class="office-action-text">OnlyOffice</span>
           </button>
