@@ -240,16 +240,15 @@ impl Store {
     }
 
     fn attachment_path(&self, email: &Email, attachment: &Attachment) -> PathBuf {
-        let ext = attachment
-            .name
-            .rsplit_once('.')
-            .map(|(_, e)| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| "bin".to_string());
+        self.attachment_path_by_name(&email.id, &attachment.id, &attachment.name)
+    }
+
+    fn attachment_path_by_name(&self, email_id: &str, attachment_id: &str, name: &str) -> PathBuf {
+        let ext = attachment_file_ext(name);
         self.vault_dir
             .join("attachments")
-            .join(&email.id)
-            .join(format!("{}.{}", attachment.id, ext))
+            .join(email_id)
+            .join(format!("{}.{}", attachment_id, ext))
     }
 
     fn persist(&self, state: &PersistedState) -> Result<(), StoreError> {
@@ -641,15 +640,188 @@ impl Store {
         Ok(BulkResult { updated, deleted })
     }
 
+    // ------------------------------------------------------------------
+    // Staged uploads (compose attachments / pasted inline images)
+    // ------------------------------------------------------------------
+    fn uploads_dir(&self) -> PathBuf {
+        self.data_dir.join("uploads")
+    }
+
+    fn valid_upload_id(id: &str) -> bool {
+        !id.is_empty() && id.len() <= 96 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }
+
+    fn upload_meta_dir(&self) -> PathBuf {
+        // Keep upload metadata in a subfolder so a staged `.json` attachment saved as
+        // `uploads/{id}.json` can never collide with its own metadata record.
+        self.uploads_dir().join("meta")
+    }
+
+    fn upload_record_path(&self, id: &str) -> PathBuf {
+        self.upload_meta_dir().join(format!("{id}.json"))
+    }
+
+    /// Persist an uploaded compose attachment / inline image into `data/uploads`.
+    pub fn store_upload(
+        &self,
+        name: Option<&str>,
+        mime: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<UploadInfo, StoreError> {
+        if bytes.is_empty() {
+            return Err(StoreError::Invalid("上傳的檔案是空的".to_string()));
+        }
+        const MAX_UPLOAD: usize = 40 * 1024 * 1024;
+        if bytes.len() > MAX_UPLOAD {
+            return Err(StoreError::Invalid("檔案超過 40MB 上限".to_string()));
+        }
+        let raw_name = name.unwrap_or("");
+        let extension = attachment_file_ext(raw_name);
+        let safe_name = upload_file_name(name, if extension == "bin" { "" } else { &extension });
+        let mime = sanitize_upload_mime(&safe_name, mime);
+        let (kind, office) = attachment_kind(&mime, &safe_name);
+        let id = format!("up-{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let dir = self.uploads_dir();
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(self.upload_meta_dir())?;
+        let path = dir.join(format!("{}.{}", id, attachment_file_ext(&safe_name)));
+        fs::write(&path, &bytes)?;
+        let info = UploadInfo {
+            id,
+            name: safe_name,
+            mime,
+            size: bytes.len() as u64,
+            kind,
+            office,
+        };
+        fs::write(self.upload_record_path(&info.id), serde_json::to_vec_pretty(&info)?)?;
+        Ok(info)
+    }
+
+    /// Resolve a staged upload's metadata and file path.
+    pub fn upload(&self, id: &str) -> Result<(UploadInfo, PathBuf), StoreError> {
+        if !Self::valid_upload_id(id) {
+            return Err(StoreError::AttachmentNotFound);
+        }
+        let primary = self.upload_record_path(id);
+        // Older installs stored records directly in `uploads/{id}.json`; keep reading them.
+        let record = if primary.exists() { primary } else { self.uploads_dir().join(format!("{id}.json")) };
+        let raw = fs::read(record).map_err(|_| StoreError::AttachmentNotFound)?;
+        let info: UploadInfo = serde_json::from_slice(&raw)?;
+        let path = self.uploads_dir().join(format!("{}.{}", info.id, attachment_file_ext(&info.name)));
+        if !path.exists() {
+            return Err(StoreError::AttachmentNotFound);
+        }
+        Ok((info, path))
+    }
+
+    /// Resolve compose attachments from staged uploads and/or an existing draft, copy their
+    /// bytes into the target email's attachment folder and rewrite inline image URLs in the
+    /// Markdown body to point at `/api/emails/{email_id}/attachments/{id}`.
+    fn resolve_compose_attachments(
+        &self,
+        target_email_id: &str,
+        existing: Option<&Email>,
+        requested_ids: &[String],
+        body: &str,
+    ) -> Result<(Vec<Attachment>, String), StoreError> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in requested_ids {
+            let id = id.trim();
+            if !id.is_empty() && !ids.iter().any(|x| x == id) {
+                ids.push(id.to_string());
+            }
+        }
+        for id in extract_attachment_refs(body) {
+            if !ids.iter().any(|x| x == &id) {
+                ids.push(id);
+            }
+        }
+
+        let mut attachments = Vec::new();
+        let mut rewritten = body.to_string();
+        for id in &ids {
+            let existing_att = existing.and_then(|e| e.attachments.iter().find(|a| &a.id == id).cloned());
+            let (attachment, source_path) = if let Some(att) = existing_att {
+                let old_email = existing.expect("existing attachment requires existing email");
+                let source = self.attachment_path(old_email, &att);
+                (att, source)
+            } else {
+                match self.upload(id) {
+                    Ok((info, source)) => (
+                        Attachment {
+                            id: info.id,
+                            name: info.name,
+                            mime: info.mime,
+                            size: info.size,
+                            kind: info.kind,
+                            office: info.office,
+                        },
+                        source,
+                    ),
+                    Err(StoreError::AttachmentNotFound) => {
+                        // Only fail loudly for ids explicitly listed by the user; stale
+                        // inline references in quoted bodies are simply left untouched.
+                        if requested_ids.iter().any(|r| r == id) {
+                            return Err(StoreError::Invalid(format!("找不到附件或上傳已過期：{id}")));
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let target = self.attachment_path_by_name(target_email_id, &attachment.id, &attachment.name);
+            if source_path != target {
+                if !source_path.exists() {
+                    return Err(StoreError::Invalid(format!("附件檔案不存在：{}", attachment.name)));
+                }
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&source_path, &target)?;
+            }
+            rewritten = rewritten.replace(
+                &format!("/api/uploads/{}", attachment.id),
+                &format!("/api/emails/{target_email_id}/attachments/{}", attachment.id),
+            );
+            attachments.push(attachment);
+        }
+        if let Some(old) = existing {
+            if old.id != target_email_id {
+                rewritten = rewritten.replace(
+                    &format!("/api/emails/{}/attachments/", old.id),
+                    &format!("/api/emails/{target_email_id}/attachments/"),
+                );
+            }
+        }
+        Ok((attachments, rewritten))
+    }
+
+    /// Read the attachment bytes of an outgoing email (used when delivering over SMTP).
+    pub fn outgoing_attachments(&self, email: &Email) -> Result<Vec<(Attachment, Vec<u8>)>, StoreError> {
+        let mut out = Vec::with_capacity(email.attachments.len());
+        for att in &email.attachments {
+            let path = self.attachment_path(email, att);
+            match fs::read(&path) {
+                Ok(bytes) => out.push((att.clone(), bytes)),
+                Err(_) => {
+                    // Missing file on disk: still deliver the message without this part.
+                    eprintln!("[webmaila] outgoing attachment missing: {}", path.display());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn save_draft(&self, req: DraftRequest) -> Result<Email, StoreError> {
         let mut state = self.state.write().unwrap();
         let existing_idx = req
             .id
             .as_deref()
             .and_then(|id| state.emails.iter().position(|e| e.id == id && e.folder == "drafts"));
+        let existing = existing_idx.map(|idx| state.emails[idx].clone());
 
-        let (id, thread_id, labels, date_created) = if let Some(idx) = existing_idx {
-            let e = &state.emails[idx];
+        let (id, thread_id, labels, date_created) = if let Some(e) = &existing {
             (e.id.clone(), e.thread_id.clone(), e.labels.clone(), e.date)
         } else {
             let id = new_id("m");
@@ -665,10 +837,15 @@ impl Store {
         let to = parse_recipients_lenient(&req.to, &state.emails);
         let cc = parse_recipients_lenient(&req.cc, &state.emails);
         let bcc = parse_recipients_lenient(&req.bcc, &state.emails);
-        let body = req.body_md.trim().to_string();
+        let requested_ids = req
+            .attachment_ids
+            .clone()
+            .unwrap_or_else(|| existing.as_ref().map(|e| e.attachments.iter().map(|a| a.id.clone()).collect()).unwrap_or_default());
+        let (attachments, body) = self.resolve_compose_attachments(&id, existing.as_ref(), &requested_ids, req.body_md.trim())?;
+        let body = body.trim().to_string();
         let snippet = if body.is_empty() { "尚未填寫內容".to_string() } else { make_snippet(&body) };
         let email = Email {
-            id,
+            id: id.clone(),
             thread_id,
             folder: "drafts".to_string(),
             from: self.account_contact(),
@@ -682,7 +859,7 @@ impl Store {
             starred: false,
             important: false,
             labels,
-            attachments: vec![],
+            attachments: attachments.clone(),
             category: "primary".to_string(),
             cover: None,
             message_id: Some(new_message_id(&self.settings.read().unwrap().email)),
@@ -690,8 +867,16 @@ impl Store {
         };
 
         if let Some(idx) = existing_idx {
-            let old_path = self.md_path(&state.emails[idx]);
+            let old = &state.emails[idx];
+            let old_path = self.md_path(old);
             let _ = fs::remove_file(old_path);
+            // Drop files for attachments that were removed while editing the draft.
+            for old_att in &old.attachments {
+                if !attachments.iter().any(|a| a.id == old_att.id) {
+                    let path = self.attachment_path(old, old_att);
+                    let _ = fs::remove_file(path);
+                }
+            }
             state.emails[idx] = email.clone();
         } else {
             state.emails.push(email.clone());
@@ -783,17 +968,26 @@ impl Store {
             }
         }
 
-        let body = if req.body_md.trim().is_empty() {
+        let raw_body = if req.body_md.trim().is_empty() {
             draft.as_ref().map(|d| d.body_md.clone()).unwrap_or_default().trim().to_string()
         } else {
             req.body_md.trim().to_string()
         };
-        if body.is_empty() {
+        if raw_body.is_empty() {
             return Err(StoreError::Invalid("請輸入郵件內容".to_string()));
         }
 
         let labels = draft.as_ref().map(|d| d.labels.clone()).unwrap_or_default();
         let id = new_id("m");
+        let requested_ids = req
+            .attachment_ids
+            .clone()
+            .unwrap_or_else(|| draft.as_ref().map(|d| d.attachments.iter().map(|a| a.id.clone()).collect()).unwrap_or_default());
+        let (attachments, body) = self.resolve_compose_attachments(&id, draft.as_ref(), &requested_ids, &raw_body)?;
+        let body = body.trim().to_string();
+        if body.is_empty() {
+            return Err(StoreError::Invalid("請輸入郵件內容".to_string()));
+        }
         let account_email = self.settings.read().unwrap().email.clone();
         let account = self.account_contact();
         let email = Email {
@@ -811,7 +1005,7 @@ impl Store {
             starred: false,
             important: false,
             labels,
-            attachments: vec![],
+            attachments,
             category: "primary".to_string(),
             cover: None,
             message_id: Some(new_message_id(&account_email)),
@@ -1073,6 +1267,122 @@ fn resolve_import_thread_id(existing: &[Email], msg: &IncomingMessage) -> String
     format!("t-{}", short_hash(&format!("thread:{}", msg.dedupe_key)))
 }
 
+fn attachment_file_ext(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "bin".to_string())
+}
+
+fn upload_file_name(name: Option<&str>, fallback_ext: &str) -> String {
+    let raw = name.unwrap_or("").trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\'))
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        format!("attachment.{}", if fallback_ext.is_empty() { "bin" } else { fallback_ext })
+    } else if cleaned.contains('.') {
+        cleaned
+    } else if !fallback_ext.is_empty() {
+        format!("{cleaned}.{fallback_ext}")
+    } else {
+        cleaned
+    }
+}
+
+/// Extensions treated as plain-text-ish (shown read-only in the built-in text viewer).
+/// Keep in sync with `web/src/lib/attachmentPreview.ts`.
+const TEXT_EXTS: &[&str] = &[
+    "txt", "log", "text", "nfo", "srt", "vtt", "ini", "conf", "cfg", "config", "properties", "env", "toml", "yaml", "yml",
+    "json", "jsonl", "ndjson", "xml", "html", "htm", "css", "scss", "sass", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx",
+    "py", "rb", "sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "sql", "go", "rs", "java", "c", "h", "cpp", "cxx", "hpp",
+    "hh", "cs", "php", "kt", "kotlin", "swift", "lua", "r", "dart", "vue", "svelte", "diff", "patch", "tex", "graphql",
+    "gql", "csv", "tsv", "md", "markdown", "mdown", "mkd",
+];
+
+fn infer_mime(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "text" | "nfo" | "srt" | "vtt" | "ini" | "conf" | "cfg" | "config" | "properties" | "env" | "toml" => "text/plain",
+        "md" | "markdown" | "mdown" | "mkd" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" | "jsonl" | "ndjson" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" | "scss" | "sass" | "less" => "text/css",
+        "js" | "mjs" | "cjs" | "jsx" => "text/javascript",
+        "ts" | "tsx" => "text/plain",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        _ if TEXT_EXTS.contains(&ext.as_str()) => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn sanitize_upload_mime(name: &str, provided: Option<&str>) -> String {
+    let raw = provided.unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if raw.is_empty() || raw == "application/octet-stream" {
+        infer_mime(name).to_string()
+    } else {
+        raw
+    }
+}
+
+/// Pull upload ids and attachment ids referenced inside a Markdown body, e.g.
+/// `![alt](/api/uploads/up-xxx)` or `![](/api/emails/m-1/attachments/up-xxx)`.
+fn extract_attachment_refs(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |id: &str| {
+        let id = id.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        if !id.is_empty() && !out.iter().any(|x: &String| x == id) {
+            out.push(id.to_string());
+        }
+    };
+    let bytes = body.as_bytes();
+    for needle in ["/api/uploads/", "/attachments/"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = body[cursor..].find(needle) {
+            let start = cursor + rel + needle.len();
+            let mut end = start;
+            while end < bytes.len() {
+                let c = bytes[end] as char;
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > start {
+                push_unique(&body[start..end]);
+            }
+            cursor = end.max(start + 1);
+        }
+    }
+    out
+}
+
 fn attachment_kind(mime: &str, name: &str) -> (String, bool) {
     let ext = name.rsplit_once('.').map(|(_, e)| e.trim().to_ascii_lowercase()).unwrap_or_default();
     let office = matches!(
@@ -1084,15 +1394,17 @@ fn attachment_kind(mime: &str, name: &str) -> (String, bool) {
         "xlsx" | "xls" | "ods" => "sheet",
         "pptx" | "ppt" | "odp" => "slide",
         "pdf" => "pdf",
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => "image",
-        "txt" | "md" | "log" => "text",
-        "csv" => "csv",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" => "image",
+        "csv" | "tsv" => "csv",
         "zip" | "rar" | "7z" | "gz" | "tar" => "archive",
+        _ if TEXT_EXTS.contains(&ext.as_str()) => "text",
         _ => {
             if mime.starts_with("image/") {
                 "image"
             } else if mime == "application/pdf" {
                 "pdf"
+            } else if mime.starts_with("text/") {
+                "text"
             } else {
                 "other"
             }
@@ -1423,6 +1735,7 @@ mod tests {
                 reply_to_thread_id: Some("t-q4-review".into()),
                 reply_to_email_id: Some("m-q4-2".into()),
                 draft_id: None,
+                attachment_ids: None,
             })
             .unwrap();
         assert_eq!(reply.thread_id, "t-q4-review");
@@ -1443,6 +1756,7 @@ mod tests {
                 reply_to_thread_id: None,
                 reply_to_email_id: None,
                 draft_id: None,
+                attachment_ids: None,
             })
             .unwrap();
         assert_ne!(new_mail.thread_id, "t-q4-review");
@@ -1458,6 +1772,7 @@ mod tests {
             reply_to_thread_id: None,
             reply_to_email_id: None,
             draft_id: None,
+            attachment_ids: None,
         });
         assert!(invalid.is_err());
     }
@@ -1474,6 +1789,7 @@ mod tests {
                 subject: "合約問題".into(),
                 body_md: "Jonas，想請教幾個問題。".into(),
                 reply_to_thread_id: None,
+                attachment_ids: None,
             })
             .unwrap();
         assert_eq!(draft.folder, "drafts");
@@ -1488,6 +1804,7 @@ mod tests {
                 subject: "合約問題（更新）".into(),
                 body_md: "補上第三個問題。".into(),
                 reply_to_thread_id: None,
+                attachment_ids: None,
             })
             .unwrap();
         assert_eq!(updated.id, draft.id);
@@ -1503,6 +1820,7 @@ mod tests {
                 reply_to_thread_id: None,
                 reply_to_email_id: None,
                 draft_id: Some(updated.id.clone()),
+                attachment_ids: None,
             })
             .unwrap();
         assert_eq!(sent.subject, "合約問題（更新）");
@@ -1518,11 +1836,94 @@ mod tests {
                 subject: "暫存".into(),
                 body_md: "".into(),
                 reply_to_thread_id: None,
+                attachment_ids: None,
             })
             .unwrap();
         let res = store.bulk(BulkRequest { ids: vec![draft2.id.clone()], action: "delete".into(), label: None }).unwrap();
         assert_eq!(res.deleted, vec![draft2.id.clone()]);
         assert!(store.list_threads(&ThreadQuery { folder: Some("drafts".into()), ..Default::default() }).iter().all(|t| t.id != draft2.thread_id));
+    }
+
+    #[test]
+    fn staged_json_upload_keeps_content_separate_from_metadata() {
+        let (_dir, store) = test_store();
+        let raw = br#"{"hello":"world","items":[1,2,3]}"#.to_vec();
+        let info = store.store_upload(Some("config.json"), Some("application/json"), raw.clone()).unwrap();
+        assert_eq!(info.name, "config.json");
+        assert_eq!(info.mime, "application/json");
+        assert_eq!(info.kind, "text");
+        let (loaded, path) = store.upload(&info.id).unwrap();
+        assert_eq!(loaded.id, info.id);
+        assert_eq!(fs::read(path).unwrap(), raw, "uploaded bytes must not be overwritten by the metadata record");
+    }
+
+    #[test]
+    fn compose_uploads_attachments_into_draft_and_sent_markdown() {
+        let (dir, store) = test_store();
+        let img_bytes = b"\x89PNG\r\n\x1a\nfakepng".to_vec();
+        let pdf_bytes = b"%PDF-1.4 fake".to_vec();
+        let img = store.store_upload(Some("shot.png"), Some("image/png"), img_bytes.clone()).unwrap();
+        let pdf = store.store_upload(Some("report.pdf"), None, pdf_bytes.clone()).unwrap();
+        assert_eq!(img.kind, "image");
+        assert_eq!(pdf.mime, "application/pdf");
+
+        let body = format!("看圖：\n\n![shot](/api/uploads/{})\n\n請見附件。", img.id);
+        let draft = store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec!["Maya Chen <maya@northstar.studio>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "附圖測試".into(),
+                body_md: body.clone(),
+                reply_to_thread_id: None,
+                attachment_ids: Some(vec![img.id.clone(), pdf.id.clone()]),
+            })
+            .unwrap();
+        assert_eq!(draft.attachments.len(), 2);
+        assert!(draft.body_md.contains(&format!("/api/emails/{}/attachments/{}", draft.id, img.id)));
+        assert!(!draft.body_md.contains("/api/uploads/"));
+        let (_, _, img_path) = store.attachment(&draft.id, &img.id).unwrap();
+        assert_eq!(fs::read(img_path).unwrap(), img_bytes);
+        let (_, _, pdf_path) = store.attachment(&draft.id, &pdf.id).unwrap();
+        assert_eq!(fs::read(pdf_path).unwrap(), pdf_bytes);
+
+        // Updating the draft can drop an attachment and removes its file.
+        let updated = store
+            .save_draft(DraftRequest {
+                id: Some(draft.id.clone()),
+                to: vec!["Maya Chen <maya@northstar.studio>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "附圖測試".into(),
+                body_md: draft.body_md.clone(),
+                reply_to_thread_id: None,
+                attachment_ids: Some(vec![img.id.clone()]),
+            })
+            .unwrap();
+        assert_eq!(updated.attachments.len(), 1);
+        assert!(!dir.path().join(format!("vault/attachments/{}/{}.pdf", draft.id, pdf.id)).exists());
+
+        // Sending the draft copies the kept attachment to the sent email folder and
+        // rewrites inline image URLs to the new email id.
+        let sent = store
+            .send(SendRequest {
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: String::new(),
+                body_md: String::new(),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: Some(updated.id.clone()),
+                attachment_ids: Some(vec![img.id.clone()]),
+            })
+            .unwrap();
+        assert_eq!(sent.folder, "sent");
+        assert_eq!(sent.attachments.len(), 1);
+        assert!(sent.body_md.contains(&format!("/api/emails/{}/attachments/{}", sent.id, img.id)));
+        assert!(dir.path().join(format!("vault/attachments/{}/{}.png", sent.id, img.id)).exists());
+        assert!(!dir.path().join(format!("vault/attachments/{}", updated.id)).exists());
     }
 
     // ------------------------------------------------------------------

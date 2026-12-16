@@ -10,7 +10,8 @@ import type {
   SyncReport,
   ThreadDetail,
   ThreadQueryParams,
-  ThreadSummary
+  ThreadSummary,
+  UploadInfo
 } from './types'
 
 let apiBase = ''
@@ -136,6 +137,33 @@ export function mediaUrl(key: string, w?: number, h?: number): string {
   if (h) params.set('h', String(h))
   const qs = params.toString()
   return apiUrl(`/api/media/${encodeURIComponent(baseKey)}${qs ? `?${qs}` : ''}`)
+}
+
+export function uploadUrl(uploadId: string, download = false): string {
+  return apiUrl(`/api/uploads/${encodeURIComponent(uploadId)}${download ? '?download=1' : ''}`)
+}
+
+export async function uploadAttachment(file: File): Promise<UploadInfo> {
+  const form = new FormData()
+  const name = file.name && file.name.trim() ? file.name : `image-${Date.now()}.${(file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '')}`
+  form.append('file', file, name)
+  let res: Response
+  try {
+    res = await fetch(apiUrl('/api/uploads'), { method: 'POST', body: form })
+  } catch {
+    throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+  }
+  if (!res.ok) {
+    let message = `上傳失敗（HTTP ${res.status}）`
+    try {
+      const data = (await res.json()) as { error?: string }
+      if (data?.error) message = data.error
+    } catch {
+      // ignore
+    }
+    throw new ApiError(message, res.status)
+  }
+  return (await res.json()) as UploadInfo
 }
 
 export function officeEditorUrl(emailId: string, attachmentId: string, mode: 'edit' | 'view'): string {

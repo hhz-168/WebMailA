@@ -1,0 +1,263 @@
+import DOMPurify from 'dompurify'
+
+/**
+ * Built-in read-only attachment preview support.
+ * Everything here is decided from the file extension so the same rules work for mail
+ * attachments, draft attachments and staged compose uploads. Keep the extension lists in
+ * sync with `TEXT_EXTS` in `crates/webmail-core/src/store.rs`.
+ */
+
+export type PreviewMode = 'image' | 'pdf' | 'docx' | 'sheet' | 'pptx' | 'markdown' | 'json' | 'text' | 'none'
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'])
+const SHEET_EXTS = new Set(['xlsx', 'xls', 'ods'])
+export const CSV_EXTS = new Set(['csv', 'tsv'])
+const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdown', 'mkd'])
+const JSON_EXTS = new Set(['json', 'jsonl', 'ndjson', 'geojson'])
+const TEXT_EXTS = new Set([
+  'txt', 'log', 'text', 'nfo', 'srt', 'vtt',
+  'ini', 'conf', 'cfg', 'config', 'properties', 'env', 'toml', 'yaml', 'yml',
+  'xml', 'html', 'htm', 'css', 'scss', 'sass', 'less',
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'vue', 'svelte',
+  'py', 'rb', 'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1',
+  'sql', 'go', 'rs', 'java', 'c', 'h', 'cpp', 'cxx', 'hpp', 'hh', 'cs', 'php',
+  'kt', 'kotlin', 'swift', 'lua', 'r', 'dart', 'diff', 'patch', 'tex', 'graphql', 'gql'
+])
+
+export function fileExtLower(name: string): string {
+  const i = name.lastIndexOf('.')
+  if (i <= 0 || i === name.length - 1) return ''
+  return name.slice(i + 1).toLowerCase()
+}
+
+export function previewModeFor(name: string, kind?: string): PreviewMode {
+  const ext = fileExtLower(name)
+  if (ext === 'pdf' || kind === 'pdf') return 'pdf'
+  if (ext === 'docx') return 'docx'
+  if (SHEET_EXTS.has(ext)) return 'sheet'
+  if (CSV_EXTS.has(ext)) return 'sheet'
+  if (ext === 'pptx') return 'pptx'
+  if (MARKDOWN_EXTS.has(ext)) return 'markdown'
+  if (JSON_EXTS.has(ext)) return 'json'
+  if (IMAGE_EXTS.has(ext) || kind === 'image') return 'image'
+  if (TEXT_EXTS.has(ext)) return 'text'
+  return 'none'
+}
+
+export function isPreviewableAttachment(name: string, kind?: string): boolean {
+  return previewModeFor(name, kind) !== 'none'
+}
+
+export function previewModeLabel(mode: PreviewMode, name = ''): string {
+  switch (mode) {
+    case 'pdf':
+      return 'PDF 文件'
+    case 'docx':
+      return 'Word 文件'
+    case 'sheet': {
+      const ext = fileExtLower(name)
+      if (ext === 'csv' || ext === 'tsv') return `${ext.toUpperCase()} 表格`
+      return '試算表'
+    }
+    case 'pptx':
+      return 'PowerPoint 簡報'
+    case 'markdown':
+      return 'Markdown 文件'
+    case 'json':
+      return 'JSON 資料'
+    case 'image':
+      return '圖片'
+    case 'text':
+      return `${fileExtLower(name).toUpperCase() || '純文字'} 文字檔`
+    default:
+      return '檔案'
+  }
+}
+
+/** Human-friendly language label shown on text previews. */
+export function textFormatLabel(name: string): string {
+  const ext = fileExtLower(name)
+  switch (ext) {
+    case 'json':
+    case 'jsonl':
+    case 'ndjson':
+    case 'geojson':
+      return 'JSON'
+    case 'xml':
+      return 'XML'
+    case 'html':
+    case 'htm':
+      return 'HTML'
+    case 'css':
+    case 'scss':
+    case 'sass':
+    case 'less':
+      return 'CSS'
+    case 'js':
+    case 'mjs':
+    case 'cjs':
+    case 'jsx':
+      return 'JavaScript'
+    case 'ts':
+    case 'tsx':
+      return 'TypeScript'
+    case 'py':
+      return 'Python'
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+    case 'fish':
+      return 'Shell'
+    case 'bat':
+    case 'cmd':
+      return 'Batch'
+    case 'ps1':
+      return 'PowerShell'
+    case 'yaml':
+    case 'yml':
+      return 'YAML'
+    case 'toml':
+      return 'TOML'
+    case 'sql':
+      return 'SQL'
+    case 'rs':
+      return 'Rust'
+    case 'go':
+      return 'Go'
+    case 'md':
+    case 'markdown':
+    case 'mdown':
+    case 'mkd':
+      return 'Markdown'
+    default:
+      return ext ? ext.toUpperCase() : 'TEXT'
+  }
+}
+
+/** Hard cap for syntax-free text previews so huge logs cannot freeze the webview. */
+export const MAX_TEXT_CHARS = 600_000
+/** Hard caps for spreadsheet previews. */
+export const MAX_SHEET_ROWS = 400
+export const MAX_SHEET_COLS = 50
+
+/**
+ * Sanitize HTML produced by mammoth.js (DOCX → HTML). Keeps tables, lists, basic inline
+ * formatting and inline data-URI images; strips everything else that could execute code.
+ */
+export function sanitizeDocxHtml(html: string): string {
+  if (!html) return ''
+  const clean = DOMPurify.sanitize(html, {
+    ADD_TAGS: ['table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'img', 's', 'u', 'sup', 'sub', 'del', 'ins', 'figure', 'figcaption'],
+    ADD_ATTR: ['colspan', 'rowspan', 'align', 'valign', 'width', 'height'],
+    FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'link', 'meta', 'base'],
+    FORBID_ATTR: ['style', 'class', 'id', 'onerror', 'onload', 'onclick']
+  })
+  const tpl = document.createElement('template')
+  tpl.innerHTML = clean
+  tpl.content.querySelectorAll('a').forEach((a) => {
+    const href = (a.getAttribute('href') ?? '').trim()
+    if (!/^(https?:|mailto:)/i.test(href)) a.removeAttribute('href')
+    a.setAttribute('rel', 'noopener noreferrer')
+  })
+  tpl.content.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') ?? ''
+    if (!/^data:image\//i.test(src) && !/^https?:\/\//i.test(src)) {
+      img.remove()
+      return
+    }
+    img.setAttribute('alt', img.getAttribute('alt') ?? '')
+    img.setAttribute('loading', 'lazy')
+    img.setAttribute('decoding', 'async')
+  })
+  return tpl.innerHTML
+}
+
+export interface SheetData {
+  name: string
+  rows: string[][]
+  totalRows: number
+  truncated: boolean
+  columnCount: number
+}
+
+/**
+ * Small RFC-4180-ish parser for CSV / TSV with a row/column budget. Returns rectangular
+ * string rows for direct table rendering.
+ */
+export function parseDelimited(input: string, delimiter: string, maxRows = MAX_SHEET_ROWS, maxCols = MAX_SHEET_COLS): { rows: string[][]; totalRows: number; truncated: boolean; columnCount: number } {
+  const text = input.replace(/^\uFEFF/, '')
+  const rows: string[][] = []
+  let row: string[] = []
+  let field = ''
+  let inQuotes = false
+  let totalRows = 0
+  let truncated = false
+  let columnCount = 0
+  let skipRow = false
+  const pushRow = () => {
+    totalRows += 1
+    if (!skipRow && rows.length < maxRows) {
+      if (row.length > maxCols) {
+        truncated = true
+        row = row.slice(0, maxCols)
+      }
+      columnCount = Math.max(columnCount, row.length)
+      rows.push(row)
+    } else if (skipRow) {
+      // blank line
+    } else {
+      truncated = true
+    }
+    row = []
+    field = ''
+    skipRow = false
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"'
+          i++
+        } else {
+          inQuotes = false
+        }
+      } else {
+        field += ch
+      }
+      continue
+    }
+    if (ch === '"' && field.length === 0) {
+      inQuotes = true
+    } else if (ch === delimiter) {
+      if (row.length < maxCols) row.push(field)
+      else truncated = true
+      field = ''
+    } else if (ch === '\n') {
+      if (row.length < maxCols) row.push(field)
+      else truncated = true
+      if (row.length === 1 && row[0] === '') {
+        // skip empty line without counting its columns
+        row = []
+        field = ''
+      } else {
+        pushRow()
+      }
+    } else if (ch === '\r') {
+      // handled by following \n
+    } else {
+      field += ch
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    if (row.length < maxCols) row.push(field)
+    else truncated = true
+    if (!(row.length === 1 && row[0] === '')) pushRow()
+  }
+  const width = columnCount || 1
+  const normalized = rows.map((r) => {
+    if (r.length === width) return r
+    return [...r, ...Array<string>(width - r.length).fill('')]
+  })
+  return { rows: normalized, totalRows: Math.max(totalRows, rows.length), truncated, columnCount: width }
+}

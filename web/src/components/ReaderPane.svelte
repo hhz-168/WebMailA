@@ -21,6 +21,7 @@
   import MarkdownView from './MarkdownView.svelte'
   import AttachmentCard from './AttachmentCard.svelte'
   import type { AppInfo, Attachment, BulkAction, Email, LabelInfo, ThreadDetail, ThreadSummary } from '@/lib/types'
+  import { isPreviewableAttachment } from '@/lib/attachmentPreview'
   import {
     KEYBOARD_HINTS,
     contactLabel,
@@ -50,6 +51,7 @@
     onToggleStar: (summary: ThreadSummary) => void
     onToggleImportant: (summary: ThreadSummary) => void
     onQuickAction: (summary: ThreadSummary, action: BulkAction) => void
+    onViewAttachment: (emailId: string, attachment: Attachment) => void
     onOpenOffice: (emailId: string, attachment: Attachment, mode: 'edit' | 'view') => void
     onDownload: (emailId: string, attachment: Attachment) => void
     onBack: () => void
@@ -71,6 +73,7 @@
     onToggleStar,
     onToggleImportant,
     onQuickAction,
+    onViewAttachment,
     onOpenOffice,
     onDownload,
     onBack,
@@ -537,8 +540,8 @@
                         <Paperclip size={14} strokeWidth={2.1} />
                         <span>附件</span>
                         <span class="attachments-count">{msg.attachments.length}</span>
-                        {#if msg.attachments.some((a) => a.office)}
-                          <span class="attachments-hint">Office 文件以 OnlyOffice 開啟</span>
+                        {#if msg.attachments.some((a) => isPreviewableAttachment(a.name, a.kind))}
+                          <span class="attachments-hint">點「檢視」免下載唯讀開啟</span>
                         {/if}
                       </div>
                       <div class="attachment-grid">
@@ -547,6 +550,7 @@
                             attachment={att}
                             emailId={msg.id}
                             onlyofficeEnabled={appInfo?.onlyofficeEnabled ?? false}
+                            onView={onViewAttachment}
                             {onOpenOffice}
                             {onDownload}
                           />

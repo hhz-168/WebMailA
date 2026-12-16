@@ -7,6 +7,7 @@
   import MailListView from './components/MailListView.svelte'
   import ReaderPane from './components/ReaderPane.svelte'
   import ComposeDrawer from './components/ComposeDrawer.svelte'
+  import AttachmentViewerModal from './components/AttachmentViewerModal.svelte'
   import OnlyOfficeModal from './components/OnlyOfficeModal.svelte'
   import CommandPalette from './components/CommandPalette.svelte'
   import SettingsModal from './components/SettingsModal.svelte'
@@ -29,7 +30,7 @@
     ThreadView
   } from './lib/types'
   import { KEYBOARD_HINTS, MOD_KEY, buildForwardBody, buildReplyBody, forwardSubject, replySubject } from './lib/format'
-  import { api, downloadAttachment } from './lib/api'
+  import { api, attachmentUrl, downloadAttachment } from './lib/api'
   import { pushToast } from './lib/toast.svelte'
 
   interface ComposeState {
@@ -43,12 +44,21 @@
     replyToThreadId: string | null
     replyToEmailId: string | null
     draftId: string | null
+    initialAttachments: Attachment[]
   }
 
   interface OfficeState {
     emailId: string
     attachment: Attachment
     mode: 'edit' | 'view'
+  }
+
+  interface ViewerState {
+    key: number
+    emailId: string
+    attachment: Attachment
+    url: string
+    downloadUrl: string
   }
 
   // ---------- Persisted view preferences ----------
@@ -101,7 +111,9 @@
   let shortcutsOpen = $state(false)
   let compose = $state<ComposeState | null>(null)
   let office = $state<OfficeState | null>(null)
+  let viewer = $state<ViewerState | null>(null)
   let composeSeq = 0
+  let viewerSeq = 0
   let listSeq = 0
   let detailSeq = 0
   let topBar: any = $state()
@@ -621,7 +633,8 @@
       initialBody: '',
       replyToThreadId: null,
       replyToEmailId: null,
-      draftId: null
+      draftId: null,
+      initialAttachments: []
     }
   }
 
@@ -638,7 +651,8 @@
       initialBody: kind === 'forward' ? buildForwardBody(source) : buildReplyBody(source),
       replyToThreadId: kind === 'forward' ? null : source.threadId,
       replyToEmailId: kind === 'forward' ? null : source.id,
-      draftId: null
+      draftId: null,
+      initialAttachments: []
     }
   }
 
@@ -654,7 +668,8 @@
       initialBody: email.bodyMd,
       replyToThreadId: null,
       replyToEmailId: null,
-      draftId: email.id
+      draftId: email.id,
+      initialAttachments: email.attachments ?? []
     }
   }
 
@@ -675,8 +690,25 @@
     }
   }
 
-  // ---------- OnlyOffice ----------
+  // ---------- Attachment viewer / OnlyOffice ----------
+  function handleViewAttachment(emailId: string, attachment: Attachment) {
+    office = null
+    viewer = {
+      key: ++viewerSeq,
+      emailId,
+      attachment,
+      url: attachmentUrl(emailId, attachment.id),
+      downloadUrl: attachmentUrl(emailId, attachment.id, true)
+    }
+  }
+
+  function handleViewerOpenOffice(emailId: string, attachment: Attachment, mode: 'edit' | 'view') {
+    viewer = null
+    office = { emailId, attachment, mode }
+  }
+
   function handleOpenOffice(emailId: string, attachment: Attachment, mode: 'edit' | 'view') {
+    viewer = null
     office = { emailId, attachment, mode }
   }
 
@@ -774,7 +806,7 @@
       return
     }
     if (settingsOpen) return
-    if (compose || office || paletteOpen) return
+    if (compose || office || viewer || paletteOpen) return
     if (event.key === 'Escape' && sidebarOpen) {
       sidebarOpen = false
       return
@@ -970,6 +1002,7 @@
             onToggleStar={handleToggleStar}
             onToggleImportant={handleToggleImportant}
             onQuickAction={handleQuickAction}
+            onViewAttachment={handleViewAttachment}
             onOpenOffice={handleOpenOffice}
             onDownload={handleDownload}
             onBack={closeReader}
@@ -1001,9 +1034,25 @@
         replyToThreadId={compose.replyToThreadId}
         replyToEmailId={compose.replyToEmailId}
         draftId={compose.draftId}
+        initialAttachments={compose.initialAttachments}
         contacts={boot.contacts}
+        appInfo={boot.app}
         onSent={handleSent}
         onClosed={handleComposeClosed}
+      />
+    {/key}
+  {/if}
+
+  {#if viewer}
+    {#key viewer.key}
+      <AttachmentViewerModal
+        emailId={viewer.emailId}
+        attachment={viewer.attachment}
+        url={viewer.url}
+        downloadUrl={viewer.downloadUrl}
+        appInfo={boot.app}
+        onOpenOffice={handleViewerOpenOffice}
+        onClose={() => (viewer = null)}
       />
     {/key}
   {/if}

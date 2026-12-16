@@ -1,13 +1,14 @@
 //! Real mail transport: IMAP inbox syncing into the Markdown vault and SMTP delivery.
 
 use crate::markdown::{html_to_markdown, make_snippet};
-use crate::model::{normalize_subject, Contact, Email};
+use crate::model::{normalize_subject, Attachment, Contact, Email};
 use crate::settings::AccountSettings;
 use crate::store::Store;
 use chrono::{DateTime, TimeZone, Utc};
 use imap::types::Flag;
 use imap::{ClientBuilder, ConnectionMode, TlsKind};
-use lettre::message::Mailbox;
+use lettre::message::header::ContentType;
+use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use mail_parser::{AddressList, MessageParser, PartKind};
@@ -346,7 +347,12 @@ pub fn test_smtp(settings: &AccountSettings) -> Result<String, String> {
 }
 
 /// Actually deliver an email through the configured SMTP server.
-pub fn send_via_smtp(settings: &AccountSettings, email: &Email, in_reply_to: Option<&str>) -> Result<(), String> {
+pub fn send_via_smtp(
+    settings: &AccountSettings,
+    email: &Email,
+    in_reply_to: Option<&str>,
+    attachments: &[(Attachment, Vec<u8>)],
+) -> Result<(), String> {
     let from_address: lettre::Address = email
         .from
         .email
@@ -398,10 +404,59 @@ pub fn send_via_smtp(settings: &AccountSettings, email: &Email, in_reply_to: Opt
     } else {
         email.body_md.trim().to_string()
     };
-    let html_body = markdown_to_html(&plain);
-    let message = builder
-        .multipart(lettre::message::MultiPart::alternative_plain_html(plain, html_body))
-        .map_err(|e| format!("建立郵件內容失敗：{e}"))?;
+
+    // Inline images referenced from the Markdown body are sent as CID parts inside a
+    // multipart/related block; everything else becomes a regular attachment.
+    let mut html_md = plain.clone();
+    let mut inline_parts: Vec<SinglePart> = Vec::new();
+    let mut file_parts: Vec<SinglePart> = Vec::new();
+    for (att, bytes) in attachments {
+        let is_image = att.mime.starts_with("image/");
+        let email_url = format!("/api/emails/{}/attachments/{}", email.id, att.id);
+        let upload_url = format!("/api/uploads/{}", att.id);
+        let referenced = email.body_md.contains(&email_url) || email.body_md.contains(&upload_url);
+        if is_image && referenced {
+            html_md = html_md.replace(&email_url, &format!("cid:{}", att.id));
+            html_md = html_md.replace(&upload_url, &format!("cid:{}", att.id));
+        }
+        let content_type = ContentType::parse(&att.mime)
+            .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid fallback content type"));
+        if is_image && referenced {
+            inline_parts.push(
+                LettreAttachment::new_inline_with_name(att.id.clone(), att.name.clone())
+                    .body(bytes.clone(), content_type),
+            );
+        } else {
+            file_parts.push(LettreAttachment::new(att.name.clone()).body(bytes.clone(), content_type));
+        }
+    }
+    let html_body = markdown_to_html(&html_md);
+
+    let message = if inline_parts.is_empty() && file_parts.is_empty() {
+        builder
+            .multipart(MultiPart::alternative_plain_html(plain, html_body))
+            .map_err(|e| format!("建立郵件內容失敗：{e}"))?
+    } else if inline_parts.is_empty() {
+        let mut root = MultiPart::mixed().multipart(MultiPart::alternative_plain_html(plain, html_body));
+        for part in file_parts {
+            root = root.singlepart(part);
+        }
+        builder.multipart(root).map_err(|e| format!("建立郵件內容失敗：{e}"))?
+    } else {
+        let mut related = MultiPart::related().multipart(MultiPart::alternative_plain_html(plain, html_body));
+        for part in inline_parts {
+            related = related.singlepart(part);
+        }
+        if file_parts.is_empty() {
+            builder.multipart(related).map_err(|e| format!("建立郵件內容失敗：{e}"))?
+        } else {
+            let mut root = MultiPart::mixed().multipart(related);
+            for part in file_parts {
+                root = root.singlepart(part);
+            }
+            builder.multipart(root).map_err(|e| format!("建立郵件內容失敗：{e}"))?
+        }
+    };
 
     let transport = build_smtp_transport(settings)?;
     transport

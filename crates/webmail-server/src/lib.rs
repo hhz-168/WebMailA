@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -86,6 +86,8 @@ fn api_router() -> Router<AppState> {
         .route("/emails/bulk", post(bulk))
         .route("/emails/send", post(send_mail))
         .route("/emails/draft", post(save_draft))
+        .route("/uploads", post(upload_file).layer(DefaultBodyLimit::max(50 * 1024 * 1024)))
+        .route("/uploads/{id}", get(upload_preview))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/settings/test", post(test_settings))
         .route("/sync", post(sync_mailbox))
@@ -157,11 +159,23 @@ async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) 
     };
     let settings = state.store.settings();
     let smtp_configured = settings.smtp_configured();
+    let outgoing_attachments = if smtp_configured {
+        match state.store.outgoing_attachments(&prepared.email) {
+            Ok(items) => items,
+            Err(err) => return store_error_response(err),
+        }
+    } else {
+        Vec::new()
+    };
     let delivered = if smtp_configured {
         let email = prepared.email.clone();
         let in_reply_to = prepared.in_reply_to.clone();
         let task_settings = settings.clone();
-        match tokio::task::spawn_blocking(move || mailio::send_via_smtp(&task_settings, &email, in_reply_to.as_deref())).await {
+        match tokio::task::spawn_blocking(move || {
+            mailio::send_via_smtp(&task_settings, &email, in_reply_to.as_deref(), &outgoing_attachments)
+        })
+        .await
+        {
             Ok(Ok(())) => true,
             Ok(Err(message)) => return error_json(StatusCode::BAD_GATEWAY, message),
             Err(err) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("寄送工作失敗：{err}")),
@@ -185,6 +199,56 @@ async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) 
 async fn save_draft(State(state): State<AppState>, Json(req): Json<DraftRequest>) -> Response {
     match state.store.save_draft(req) {
         Ok(email) => Json(email).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compose uploads (attachments + pasted inline images)
+// ---------------------------------------------------------------------------
+async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) -> Response {
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let field_name = field.name().unwrap_or("").to_string();
+                let file_name = field.file_name().map(|s| s.to_string());
+                let mime = field.content_type().map(|s| s.to_string());
+                if file_name.is_none() && field_name != "file" {
+                    continue;
+                }
+                let bytes = match field.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => return error_json(StatusCode::BAD_REQUEST, format!("讀取上傳內容失敗：{err}")),
+                };
+                if bytes.is_empty() {
+                    continue;
+                }
+                return match state.store.store_upload(file_name.as_deref(), mime.as_deref(), bytes.to_vec()) {
+                    Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+                    Err(err) => store_error_response(err),
+                };
+            }
+            Ok(None) => break,
+            Err(err) => return error_json(StatusCode::BAD_REQUEST, format!("上傳格式錯誤：{err}")),
+        }
+    }
+    error_json(StatusCode::BAD_REQUEST, "沒有收到上傳的檔案")
+}
+
+async fn upload_preview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<AttachmentParams>,
+) -> Response {
+    match state.store.upload(&id) {
+        Ok((info, path)) => match std::fs::read(&path) {
+            Ok(bytes) => {
+                let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
+                let disposition = if !force_download && info.kind == "image" { "inline" } else { "attachment" };
+                attachment_response(&info.name, &info.mime, bytes, disposition)
+            }
+            Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取上傳檔案失敗：{err}")),
+        },
         Err(err) => store_error_response(err),
     }
 }

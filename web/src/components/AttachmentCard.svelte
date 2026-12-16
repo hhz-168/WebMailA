@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     Download,
+    Eye,
     File,
     FileArchive,
     FileImage,
@@ -10,20 +11,25 @@
   } from '@lucide/svelte'
   import type { Attachment } from '@/lib/types'
   import { attachmentExt, attachmentKindLabel, formatFileSize, isEditableOffice } from '@/lib/format'
+  import { isPreviewableAttachment } from '@/lib/attachmentPreview'
 
   interface Props {
     attachment: Attachment
     emailId: string
     onlyofficeEnabled: boolean
+    onView: (emailId: string, attachment: Attachment) => void
     onOpenOffice: (emailId: string, attachment: Attachment, mode: 'edit' | 'view') => void
     onDownload: (emailId: string, attachment: Attachment) => void
   }
 
-  let { attachment, emailId, onlyofficeEnabled, onOpenOffice, onDownload }: Props = $props()
+  let { attachment, emailId, onlyofficeEnabled, onView, onOpenOffice, onDownload }: Props = $props()
 
   const ext = $derived(attachmentExt(attachment.name))
   const editable = $derived(isEditableOffice(attachment.name))
   const mode = $derived<'edit' | 'view'>(attachment.office && editable ? 'edit' : 'view')
+  const previewable = $derived(isPreviewableAttachment(attachment.name, attachment.kind))
+  const showOfficeButton = $derived(attachment.office && (onlyofficeEnabled || !previewable))
+  const compactOffice = $derived(previewable)
   const kindClass = $derived(
     attachment.kind === 'doc'
       ? 'doc'
@@ -68,7 +74,7 @@
       {attachmentKindLabel(attachment.kind)}
       <span class="meta-dot">·</span>
       {formatFileSize(attachment.size)}
-      {#if attachment.office && !onlyofficeEnabled}
+      {#if attachment.office && !onlyofficeEnabled && !previewable}
         <span class="meta-dot">·</span>
         <span class="office-off" title="後端尚未設定 OnlyOffice Document Server，點擊開啟後會顯示設定說明">OnlyOffice 未連線</span>
       {/if}
@@ -76,16 +82,32 @@
   </div>
 
   <div class="file-actions">
-    {#if attachment.office}
+    {#if previewable}
+      <button
+        type="button"
+        class="view-btn"
+        onclick={() => onView(emailId, attachment)}
+        title={`檢視 ${attachment.name}（唯讀）`}
+        aria-label={`檢視 ${attachment.name}`}
+      >
+        <Eye size={15} strokeWidth={2} />
+        <span class="view-btn-text">檢視</span>
+      </button>
+    {/if}
+    {#if showOfficeButton}
       <button
         type="button"
         class="office-btn"
         class:view-only={mode === 'view'}
+        class:compact={compactOffice}
         onclick={() => onOpenOffice(emailId, attachment, mode)}
         title={`${officeLabel}：${attachment.name}`}
+        aria-label={officeLabel}
       >
         <span class="office-mark" aria-hidden="true">O</span>
-        <span class="office-btn-text">{officeLabel}</span>
+        {#if !compactOffice}
+          <span class="office-btn-text">{officeLabel}</span>
+        {/if}
       </button>
     {/if}
     <button
@@ -220,41 +242,54 @@
     flex: none;
   }
 
+  .view-btn,
   .office-btn {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     height: 32px;
-    padding: 0 11px 0 8px;
+    padding: 0 11px 0 9px;
     border-radius: 10px;
     font-size: 11.5px;
     font-weight: 750;
     color: #fffaf3;
-    background: linear-gradient(180deg, #2b7560, var(--forest));
-    box-shadow:
-      0 8px 16px -10px rgba(30, 91, 72, 0.7),
-      inset 0 1px 0 rgba(255, 255, 255, 0.14);
     white-space: nowrap;
     transition:
       filter 0.16s var(--ease),
       transform 0.16s var(--ease);
   }
 
-  .office-btn:hover {
-    filter: brightness(1.07);
-    transform: translateY(-1px);
+  .view-btn {
+    background: linear-gradient(180deg, #2b7560, var(--forest));
+    box-shadow:
+      0 8px 16px -10px rgba(30, 91, 72, 0.7),
+      inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
 
-  .office-btn:active {
-    transform: translateY(0) scale(0.985);
-  }
-
-  .office-btn.view-only {
+  .office-btn {
+    padding: 0 11px 0 8px;
     color: #fff6ee;
     background: linear-gradient(180deg, #f67b4d, #e75d2d);
     box-shadow:
       0 8px 16px -10px rgba(226, 92, 42, 0.65),
       inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  }
+
+  .office-btn.compact {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .view-btn:hover,
+  .office-btn:hover {
+    filter: brightness(1.07);
+    transform: translateY(-1px);
+  }
+
+  .view-btn:active,
+  .office-btn:active {
+    transform: translateY(0) scale(0.985);
   }
 
   .office-mark {
@@ -277,10 +312,12 @@
   }
 
   @media (max-width: 560px) {
-    .office-btn-text {
+    .office-btn-text,
+    .view-btn-text {
       display: none;
     }
-    .office-btn {
+    .office-btn,
+    .view-btn {
       padding: 0 8px;
     }
   }

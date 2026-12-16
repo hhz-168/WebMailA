@@ -1,28 +1,50 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import {
     Bold,
     Code,
     Eye,
+    File as FileIcon,
+    FileArchive,
+    FileImage,
+    FileSpreadsheet,
+    FileText,
     Heading2,
+    ImagePlus,
     Italic,
     Link,
     List,
     ListOrdered,
-    Pencil,
+    Paperclip,
+    Presentation,
     Quote,
     RotateCw,
     Save,
     Send,
     SquarePen,
+    Strikethrough,
+    UploadCloud,
     X
   } from '@lucide/svelte'
   import RecipientField from './RecipientField.svelte'
-  import MarkdownView from './MarkdownView.svelte'
-  import type { ComposeMode, Contact } from '@/lib/types'
+  import AttachmentViewerModal from './AttachmentViewerModal.svelte'
+  import type { AppInfo, Attachment, ComposeMode, Contact, UploadInfo } from '@/lib/types'
   import { MOD_KEY } from '@/lib/format'
-  import { api } from '@/lib/api'
+  import { api, apiUrl, attachmentUrl, uploadAttachment, uploadUrl } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { isPreviewableAttachment } from '@/lib/attachmentPreview'
+  import {
+    editorHtmlToMarkdown,
+    escapeHtml,
+    htmlAttr,
+    markdownToEditorHtml,
+    sanitizeEditorHtml,
+    toEditorImageSrc
+  } from '@/lib/richEditor'
+
+  interface ComposeAttachment extends UploadInfo {
+    previewUrl: string
+  }
 
   interface Props {
     mode: ComposeMode
@@ -34,7 +56,9 @@
     replyToThreadId?: string | null
     replyToEmailId?: string | null
     draftId?: string | null
+    initialAttachments?: Attachment[]
     contacts: Contact[]
+    appInfo?: AppInfo | null
     onSent: (result: { id: string; threadId: string }, mode: ComposeMode) => void
     onClosed: (info: { draftSaved: boolean }) => void
   }
@@ -49,7 +73,9 @@
     replyToThreadId = null,
     replyToEmailId = null,
     draftId: incomingDraftId = null,
+    initialAttachments = [],
     contacts,
+    appInfo = null,
     onSent,
     onClosed
   }: Props = $props()
@@ -63,14 +89,49 @@
 
   let showCc = $state(initialCc.length > 0)
   let showBcc = $state(initialBcc.length > 0)
-  let tab = $state<'edit' | 'preview'>('edit')
   let touched = $state(false)
   let sending = $state(false)
   let saving = $state(false)
   let closing = $state(false)
   let errorMessage = $state('')
+  let uploading = $state(0)
+  let dragOver = $state(false)
+  let previewAtt = $state<ComposeAttachment | null>(null)
 
-  let bodyEl: HTMLTextAreaElement | undefined = $state()
+  // ----- WYSIWYG editor state -----
+  let sourceMode = $state(false)
+  let editorEmpty = $state(!initialBody.trim())
+  let editorEl: HTMLDivElement | undefined = $state()
+  let sourceEl: HTMLTextAreaElement | undefined = $state()
+  let savedRange: Range | null = null
+  let linkBarOpen = $state(false)
+  let linkUrl = $state('')
+  let linkInputEl: HTMLInputElement | undefined = $state()
+
+  let fmtBold = $state(false)
+  let fmtItalic = $state(false)
+  let fmtStrike = $state(false)
+  let fmtUl = $state(false)
+  let fmtOl = $state(false)
+  let fmtH2 = $state(false)
+  let fmtQuote = $state(false)
+  let fmtPre = $state(false)
+  let fmtLink = $state(false)
+
+  let attachments = $state<ComposeAttachment[]>(
+    initialAttachments.map((a) => ({
+      id: a.id,
+      name: a.name,
+      mime: a.mime,
+      size: a.size,
+      kind: a.kind,
+      office: a.office,
+      previewUrl: incomingDraftId ? attachmentUrl(incomingDraftId, a.id) : apiUrl(`/api/uploads/${a.id}`)
+    }))
+  )
+
+  let fileInput: HTMLInputElement | undefined = $state()
+  let imageInput: HTMLInputElement | undefined = $state()
   let toField: any = $state()
   let ccField: any = $state()
   let bccField: any = $state()
@@ -94,59 +155,567 @@
     errorMessage = ''
   }
 
-  function applyWrap(before: string, after: string, placeholder: string) {
-    if (tab !== 'edit') tab = 'edit'
-    const el = bodyEl
-    if (!el) {
-      bodyMd = `${bodyMd}${before}${placeholder}${after}`
-      markTouched()
+  // ---------- WYSIWYG helpers ----------
+  function isHtmlElement(node: Node | null): node is HTMLElement {
+    return !!node && node.nodeType === Node.ELEMENT_NODE
+  }
+
+  function selectionInsideEditor(): Selection | null {
+    if (!editorEl) return null
+    const sel = window.getSelection()
+    if (!sel || sel.rangeCount === 0) return null
+    const range = sel.getRangeAt(0)
+    if (!editorEl.contains(range.commonAncestorContainer)) return null
+    return sel
+  }
+
+  function rememberSelection() {
+    const sel = selectionInsideEditor()
+    if (!sel) return
+    savedRange = sel.getRangeAt(0).cloneRange()
+  }
+
+  function restoreSavedSelection() {
+    if (!editorEl) return
+    editorEl.focus()
+    const sel = window.getSelection()
+    if (!sel) return
+    let range: Range | null = null
+    if (savedRange && editorEl.contains(savedRange.commonAncestorContainer)) {
+      range = savedRange.cloneRange()
+    }
+    if (!range) {
+      range = document.createRange()
+      range.selectNodeContents(editorEl)
+      range.collapse(false)
+    }
+    sel.removeAllRanges()
+    sel.addRange(range)
+  }
+
+  function ensureEditorSelection() {
+    if (!editorEl) return
+    const sel = window.getSelection()
+    const inside =
+      sel && sel.rangeCount > 0 && editorEl.contains(sel.getRangeAt(0).commonAncestorContainer)
+    if (inside && sel) {
+      savedRange = sel.getRangeAt(0).cloneRange()
+    } else {
+      restoreSavedSelection()
+    }
+  }
+
+  function placeCaretAtEnd() {
+    if (!editorEl) return
+    editorEl.focus()
+    const sel = window.getSelection()
+    if (!sel) return
+    const range = document.createRange()
+    range.selectNodeContents(editorEl)
+    range.collapse(false)
+    sel.removeAllRanges()
+    sel.addRange(range)
+    savedRange = range.cloneRange()
+  }
+
+  function saveRangeFromPoint(x: number, y: number) {
+    if (!editorEl || sourceMode) return
+    const doc = document as Document & {
+      caretRangeFromPoint?: (x: number, y: number) => Range | null
+      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
+    }
+    let range: Range | null = doc.caretRangeFromPoint?.(x, y) ?? null
+    if (!range && doc.caretPositionFromPoint) {
+      const pos = doc.caretPositionFromPoint(x, y)
+      if (pos) {
+        range = document.createRange()
+        range.setStart(pos.offsetNode, pos.offset)
+        range.collapse(true)
+      }
+    }
+    if (range && editorEl && editorEl.contains(range.commonAncestorContainer)) {
+      savedRange = range.cloneRange()
+    }
+  }
+
+  function insertHtmlAtSelection(html: string) {
+    if (!editorEl) return
+    restoreSavedSelection()
+    let inserted = false
+    try {
+      inserted = document.execCommand('insertHTML', false, html)
+    } catch {
+      inserted = false
+    }
+    if (!inserted) {
+      const sel = window.getSelection()
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0)
+        range.deleteContents()
+        const tpl = document.createElement('template')
+        tpl.innerHTML = html
+        const frag = tpl.content
+        const last = frag.lastChild
+        range.insertNode(frag)
+        if (last) {
+          const after = document.createRange()
+          after.setStartAfter(last)
+          after.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(after)
+        }
+      }
+    }
+    rememberSelection()
+  }
+
+  function currentBlockTag(): string {
+    if (!editorEl) return ''
+    const sel = window.getSelection()
+    let node: Node | null = sel?.anchorNode ?? null
+    while (node && node !== editorEl) {
+      if (isHtmlElement(node)) {
+        const tag = node.tagName.toLowerCase()
+        if (['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'p', 'div', 'li'].includes(tag)) {
+          return tag
+        }
+      }
+      node = node.parentNode
+    }
+    return ''
+  }
+
+  function nearestLink(): HTMLAnchorElement | null {
+    if (!editorEl) return null
+    const sel = window.getSelection()
+    let node: Node | null = sel?.anchorNode ?? null
+    while (node && node !== editorEl) {
+      if (isHtmlElement(node) && node.tagName === 'A') return node as HTMLAnchorElement
+      node = node.parentNode
+    }
+    return null
+  }
+
+  function resetFormatState() {
+    fmtBold = false
+    fmtItalic = false
+    fmtStrike = false
+    fmtUl = false
+    fmtOl = false
+    fmtH2 = false
+    fmtQuote = false
+    fmtPre = false
+    fmtLink = false
+  }
+
+  function refreshFormatState() {
+    if (!editorEl || sourceMode) {
+      resetFormatState()
       return
     }
-    const start = el.selectionStart ?? bodyMd.length
-    const end = el.selectionEnd ?? bodyMd.length
-    const selected = bodyMd.slice(start, end) || placeholder
-    bodyMd = `${bodyMd.slice(0, start)}${before}${selected}${after}${bodyMd.slice(end)}`
-    markTouched()
+    const sel = window.getSelection()
+    if (!sel || !sel.anchorNode || !editorEl.contains(sel.anchorNode)) return
+    try {
+      fmtBold = document.queryCommandState('bold')
+      fmtItalic = document.queryCommandState('italic')
+      fmtStrike = document.queryCommandState('strikeThrough')
+      fmtUl = document.queryCommandState('insertUnorderedList')
+      fmtOl = document.queryCommandState('insertOrderedList')
+    } catch {
+      // ignore unsupported queryCommandState
+    }
+    const block = currentBlockTag()
+    fmtH2 = block === 'h2'
+    fmtQuote = block === 'blockquote'
+    fmtPre = block === 'pre'
+    fmtLink = !!nearestLink()
+  }
+
+  function syncFromEditor(options?: { mark?: boolean }) {
+    if (!editorEl || sourceMode) return
+    const md = editorHtmlToMarkdown(editorEl)
+    bodyMd = md
+    editorEmpty = !md.trim()
+    if (options?.mark !== false) markTouched()
+    refreshFormatState()
+  }
+
+  function handleEditorInput() {
+    syncFromEditor()
+  }
+
+  function handleEditorKeydown(event: KeyboardEvent) {
+    const mod = event.metaKey || event.ctrlKey
+    if (!mod) return
+    const key = event.key.toLowerCase()
+    if (key === 'b') {
+      event.preventDefault()
+      runCommand('bold')
+    } else if (key === 'i') {
+      event.preventDefault()
+      runCommand('italic')
+    } else if (key === 'k') {
+      event.preventDefault()
+      openLinkBar()
+    }
+  }
+
+  function runCommand(command: string, value?: string) {
+    if (sourceMode || !editorEl) return
+    editorEl.focus()
+    ensureEditorSelection()
+    try {
+      document.execCommand(command, false, value)
+    } catch {
+      // ignore
+    }
+    syncFromEditor()
+  }
+
+  function toggleBlock(tag: 'h2' | 'blockquote' | 'pre') {
+    if (sourceMode || !editorEl) return
+    editorEl.focus()
+    ensureEditorSelection()
+    const current = currentBlockTag()
+    const next = current === tag ? 'p' : tag
+    try {
+      document.execCommand('formatBlock', false, `<${next}>`)
+    } catch {
+      // ignore
+    }
+    syncFromEditor()
+  }
+
+  // ---------- Link popover ----------
+  function normalizeLinkUrl(raw: string): string {
+    const value = raw.trim()
+    if (!value) return ''
+    if (/^(https?:|mailto:|#)/i.test(value)) return value
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return `mailto:${value}`
+    return `https://${value}`
+  }
+
+  function openLinkBar() {
+    if (sourceMode || !editorEl) return
+    if (linkBarOpen) {
+      closeLinkBar()
+      return
+    }
+    rememberSelection()
+    linkUrl = nearestLink()?.getAttribute('href') ?? ''
+    linkBarOpen = true
     void tick().then(() => {
-      el.focus()
-      const s = start + before.length
-      el.setSelectionRange(s, s + selected.length)
+      linkInputEl?.focus()
+      linkInputEl?.select()
     })
   }
 
-  function applyLinePrefix(prefix: string) {
-    if (tab !== 'edit') tab = 'edit'
-    const el = bodyEl
-    if (!el) {
-      bodyMd = `${prefix}${bodyMd}`
-      markTouched()
+  function closeLinkBar(focusEditor = true) {
+    linkBarOpen = false
+    linkUrl = ''
+    if (focusEditor && !sourceMode) {
+      void tick().then(() => editorEl?.focus())
+    }
+  }
+
+  function insertHtmlIntoEditor(html: string) {
+    insertHtmlAtSelection(html)
+  }
+
+  function submitLink() {
+    const url = normalizeLinkUrl(linkUrl)
+    if (!url || !editorEl) {
+      closeLinkBar()
       return
     }
-    const start = el.selectionStart ?? bodyMd.length
-    const end = el.selectionEnd ?? bodyMd.length
-    const lineStart = bodyMd.lastIndexOf('\n', Math.max(0, start - 1)) + 1
-    const nextBreak = bodyMd.indexOf('\n', end)
-    const lineEnd = nextBreak === -1 ? bodyMd.length : nextBreak
-    const block = bodyMd.slice(lineStart, lineEnd) || '文字'
-    const prefixed = block
-      .split('\n')
-      .map((line) => `${prefix}${line}`)
-      .join('\n')
-    bodyMd = `${bodyMd.slice(0, lineStart)}${prefixed}${bodyMd.slice(lineEnd)}`
+    editorEl.focus()
+    restoreSavedSelection()
+    const sel = window.getSelection()
+    const selectedText = sel && !sel.isCollapsed ? sel.toString() : ''
+    if (selectedText.trim()) {
+      try {
+        document.execCommand('createLink', false, url)
+      } catch {
+        // ignore
+      }
+    } else {
+      insertHtmlIntoEditor(`<a href="${htmlAttr(url)}">${escapeHtml(url)}</a>`)
+    }
+    linkBarOpen = false
+    linkUrl = ''
+    syncFromEditor()
+    editorEl.focus()
+  }
+
+  function handleLinkInputKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      submitLink()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeLinkBar()
+    }
+  }
+
+  // ---------- Attachments & inline images ----------
+  function formatBytes(size: number): string {
+    if (!Number.isFinite(size) || size <= 0) return '0 B'
+    if (size < 1024) return `${size} B`
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`
+  }
+
+  function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+
+  function escapeBrackets(value: string): string {
+    return (value || '圖片').replace(/[\r\n]+/g, ' ').replace(/[\[\]]/g, '').trim() || '圖片'
+  }
+
+  function isImageFile(file: File): boolean {
+    return file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name)
+  }
+
+  function insertIntoSourceTextarea(snippet: string) {
+    const el = sourceEl
+    const text = bodyMd
+    const start = el ? el.selectionStart ?? text.length : text.length
+    const end = el ? el.selectionEnd ?? start : start
+    const before = text.slice(0, start)
+    const after = text.slice(end)
+    const lead = before && !before.endsWith('\n\n') ? (before.endsWith('\n') ? '\n' : '\n\n') : ''
+    const trail = after && !after.startsWith('\n') ? '\n\n' : ''
+    const insert = `${lead}${snippet}${trail}`
+    bodyMd = `${before}${insert}${after}`
+    const caret = before.length + insert.length
     markTouched()
     void tick().then(() => {
-      el.focus()
-      el.setSelectionRange(lineStart + prefixed.length, lineStart + prefixed.length)
+      if (!sourceEl) return
+      sourceEl.focus()
+      const pos = Math.min(caret, sourceEl.value.length)
+      sourceEl.setSelectionRange(pos, pos)
     })
   }
 
-  function insertLink() {
-    applyWrap('[', '](https://)', '連結文字')
+  function moveCaretOutOfHeadingOrLink() {
+    if (!editorEl) return
+    const sel = window.getSelection()
+    if (!sel || sel.rangeCount === 0) return
+    let node: Node | null = sel.anchorNode
+    let target: HTMLElement | null = null
+    while (node && node !== editorEl) {
+      if (isHtmlElement(node) && (/^H[1-6]$/.test(node.tagName) || node.tagName === 'A')) {
+        target = node
+        break
+      }
+      node = node.parentNode
+    }
+    if (!target || !target.parentNode) return
+    const range = document.createRange()
+    range.setStartAfter(target)
+    range.collapse(true)
+    sel.removeAllRanges()
+    sel.addRange(range)
+    savedRange = range.cloneRange()
   }
 
+  function insertUploadedInlineImage(info: UploadInfo) {
+    if (sourceMode) {
+      insertIntoSourceTextarea(`![${escapeBrackets(info.name)}](/api/uploads/${info.id})`)
+      return
+    }
+    const path = `/api/uploads/${info.id}`
+    const html = `<img src="${htmlAttr(toEditorImageSrc(path))}" data-path="${htmlAttr(path)}" alt="${htmlAttr(escapeBrackets(info.name))}">`
+    restoreSavedSelection()
+    moveCaretOutOfHeadingOrLink()
+    insertHtmlIntoEditor(html)
+    syncFromEditor()
+    void tick().then(() => {
+      const images = editorEl?.querySelectorAll('img')
+      const last = images && images.length > 0 ? images[images.length - 1] : null
+      last?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+
+  async function uploadFileList(files: File[], mode: 'attach' | 'inline' | 'auto') {
+    const list = files.filter((f) => f && f.size > 0)
+    if (list.length === 0) return
+    uploading += list.length
+    errorMessage = ''
+    if (!sourceMode) rememberSelection()
+    const failures: string[] = []
+    for (const file of list) {
+      try {
+        const info = await uploadAttachment(file)
+        const item: ComposeAttachment = { ...info, previewUrl: uploadUrl(info.id) }
+        attachments = [...attachments, item]
+        const inline = mode === 'inline' || (mode === 'auto' && isImageFile(file))
+        if (inline) {
+          insertUploadedInlineImage(info)
+        } else {
+          markTouched()
+        }
+      } catch (err) {
+        failures.push(`${file.name || '檔案'}：${(err as Error).message || '上傳失敗'}`)
+      } finally {
+        uploading = Math.max(0, uploading - 1)
+      }
+    }
+    if (failures.length > 0) {
+      errorMessage = failures.join('；')
+      pushToast('部分附件上傳失敗', 'error', failures[0])
+    }
+  }
+
+  function handleFileInput(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const files = Array.from(input.files ?? [])
+    input.value = ''
+    if (files.length > 0) void uploadFileList(files, 'attach')
+  }
+
+  function handleImageInput(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const files = Array.from(input.files ?? [])
+    input.value = ''
+    if (files.length > 0) void uploadFileList(files, 'inline')
+  }
+
+  function pickImage() {
+    if (uploading > 0) return
+    rememberSelection()
+    imageInput?.click()
+  }
+
+  function pickFile() {
+    if (uploading > 0) return
+    rememberSelection()
+    fileInput?.click()
+  }
+
+  function collectClipboardFiles(data: DataTransfer): File[] {
+    const files: File[] = []
+    for (const item of Array.from(data.items ?? [])) {
+      if (item.kind !== 'file') continue
+      const file = item.getAsFile()
+      if (file && file.size > 0) files.push(file)
+    }
+    if (files.length === 0 && data.files) {
+      for (const file of Array.from(data.files)) {
+        if (file && file.size > 0) files.push(file)
+      }
+    }
+    return files
+  }
+
+  function handlePaste(event: ClipboardEvent) {
+    const data = event.clipboardData
+    if (!data) return
+    const files = collectClipboardFiles(data)
+    if (files.length > 0) {
+      event.preventDefault()
+      rememberSelection()
+      void uploadFileList(files, 'auto')
+      return
+    }
+    const html = data.getData('text/html')
+    if (html && html.trim()) {
+      event.preventDefault()
+      rememberSelection()
+      const clean = sanitizeEditorHtml(html)
+      if (clean) {
+        insertHtmlIntoEditor(clean)
+        syncFromEditor()
+      }
+      return
+    }
+    rememberSelection()
+  }
+
+  function handleSourcePaste(event: ClipboardEvent) {
+    const data = event.clipboardData
+    if (!data) return
+    const files = collectClipboardFiles(data)
+    if (files.length === 0) return
+    event.preventDefault()
+    void uploadFileList(files, 'auto')
+  }
+
+  function handleDragOver(event: DragEvent) {
+    const types = event.dataTransfer?.types
+    if (types && Array.from(types).includes('Files')) {
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+      dragOver = true
+    }
+  }
+
+  function handleDragLeave(event: DragEvent) {
+    const related = event.relatedTarget as Node | null
+    if (related && (event.currentTarget as HTMLElement).contains(related)) return
+    dragOver = false
+  }
+
+  function handleDrop(event: DragEvent) {
+    event.preventDefault()
+    dragOver = false
+    const files = Array.from(event.dataTransfer?.files ?? [])
+    if (files.length === 0) return
+    if (!sourceMode) {
+      saveRangeFromPoint(event.clientX, event.clientY)
+      if (!savedRange) rememberSelection()
+    }
+    void uploadFileList(files, 'auto')
+  }
+
+  function removeAttachment(att: ComposeAttachment) {
+    attachments = attachments.filter((a) => a.id !== att.id)
+    if (sourceMode) {
+      const pattern = new RegExp(`!\\[[^\\]]*\\]\\([^)]*${escapeRegExp(att.id)}[^)]*\\)\\n?`, 'g')
+      bodyMd = bodyMd.replace(pattern, '').replace(/\n{3,}/g, '\n\n')
+      markTouched()
+      return
+    }
+    if (editorEl) {
+      editorEl.querySelectorAll('img').forEach((img) => {
+        const path = img.getAttribute('data-path') || img.getAttribute('src') || ''
+        if (path.includes(att.id)) img.remove()
+      })
+      syncFromEditor()
+    }
+  }
+
+  function toggleSourceMode() {
+    if (saving || sending) return
+    if (!sourceMode) {
+      syncFromEditor({ mark: false })
+      linkBarOpen = false
+      sourceMode = true
+      resetFormatState()
+      return
+    }
+    sourceMode = false
+    void tick().then(() => {
+      if (editorEl) {
+        editorEl.innerHTML = markdownToEditorHtml(bodyMd)
+        editorEmpty = !bodyMd.trim()
+        placeCaretAtEnd()
+      }
+      refreshFormatState()
+    })
+  }
+
+  // ---------- Send / draft / close ----------
   async function handleSend() {
     if (sending || closing) return
     errorMessage = ''
+    if (!sourceMode) syncFromEditor({ mark: false })
+    if (uploading > 0) {
+      errorMessage = '附件仍在上傳中，請稍候再傳送'
+      return
+    }
     const okTo = toField ? await toField.flush() : true
     const okCc = showCc && ccField ? await ccField.flush() : true
     const okBcc = showBcc && bccField ? await bccField.flush() : true
@@ -158,8 +727,8 @@
     }
     if (!bodyMd.trim()) {
       errorMessage = '請輸入郵件內容再傳送'
-      tab = 'edit'
-      bodyEl?.focus()
+      if (sourceMode) sourceEl?.focus()
+      else editorEl?.focus()
       return
     }
     sending = true
@@ -172,7 +741,8 @@
         bodyMd,
         replyToThreadId: replyToThreadId ?? null,
         replyToEmailId: replyToEmailId ?? null,
-        draftId: draftId ?? null
+        draftId: draftId ?? null,
+        attachmentIds: attachments.map((a) => a.id)
       })
       if (result.smtpConfigured && result.delivered) {
         pushToast('郵件已透過 SMTP 寄出', 'success', `「${subject.trim() || '（無主旨）'}」已送出，副本存成 Markdown 並加入已寄出`)
@@ -189,6 +759,11 @@
 
   async function saveDraft(options?: { silent?: boolean; closeAfter?: boolean }): Promise<boolean> {
     if (saving || sending) return false
+    if (!sourceMode) syncFromEditor({ mark: false })
+    if (uploading > 0 && !options?.silent) {
+      errorMessage = '附件仍在上傳中，請稍候再儲存草稿'
+      return false
+    }
     saving = true
     errorMessage = ''
     try {
@@ -202,7 +777,8 @@
         bcc: showBcc ? bcc : [],
         subject: subject.trim(),
         bodyMd,
-        replyToThreadId: replyToThreadId ?? null
+        replyToThreadId: replyToThreadId ?? null,
+        attachmentIds: attachments.map((a) => a.id)
       })
       draftId = saved.id
       touched = false
@@ -229,11 +805,13 @@
     if (bcc.join() !== initialBcc.join()) return true
     if (subject !== initialSubject) return true
     if (bodyMd !== initialBody) return true
+    if (attachments.map((a) => a.id).join('|') !== initialAttachments.map((a) => a.id).join('|')) return true
     return false
   }
 
   async function requestClose() {
     if (sending || closing) return
+    if (!sourceMode) syncFromEditor({ mark: false })
     const hasContent = to.length > 0 || subject.trim().length > 0 || bodyMd.trim().length > 0
     if (draftId) {
       if (isDirty() && hasContent) {
@@ -266,18 +844,39 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    if (previewAtt) return
     const mod = event.metaKey || event.ctrlKey
     if (mod && event.key === 'Enter') {
       event.preventDefault()
       void handleSend()
     } else if (mod && event.key.toLowerCase() === 's') {
       event.preventDefault()
-      if (tab === 'edit') void saveDraft()
+      void saveDraft()
     } else if (event.key === 'Escape') {
+      if (linkBarOpen) {
+        event.preventDefault()
+        closeLinkBar()
+        return
+      }
       event.preventDefault()
       void requestClose()
     }
   }
+
+  onMount(() => {
+    if (editorEl) {
+      editorEl.innerHTML = markdownToEditorHtml(bodyMd)
+      editorEmpty = !bodyMd.trim()
+    }
+    if (mode === 'reply' || mode === 'replyAll') {
+      void tick().then(() => placeCaretAtEnd())
+    }
+    const onSelectionChange = () => {
+      if (document.activeElement === editorEl) refreshFormatState()
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => document.removeEventListener('selectionchange', onSelectionChange)
+  })
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
@@ -289,13 +888,28 @@
     if (e.target === e.currentTarget) void requestClose()
   }}
 >
-  <section class="compose-panel" role="dialog" aria-modal="true" aria-label={title}>
+  <section
+    class="compose-panel"
+    role="dialog"
+    aria-modal="true"
+    aria-label={title}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+  >
+    {#if dragOver}
+      <div class="drop-overlay" aria-hidden="true">
+        <span class="drop-icon"><UploadCloud size={26} strokeWidth={1.9} /></span>
+        <strong>放開即可加入附件或圖片</strong>
+        <span>圖片會直接插入郵件內文，其他檔案會列在附件區</span>
+      </div>
+    {/if}
     <header class="compose-head">
       <div class="compose-head-left">
         <span class="compose-head-icon"><SquarePen size={16} strokeWidth={2.2} /></span>
         <div class="compose-head-text">
           <h2>{title}</h2>
-          <span>以 Markdown 撰寫 · 寄出時同步存入郵件庫</span>
+          <span>所見即所得編輯 · 寄出時同步存成 Markdown 郵件</span>
         </div>
       </div>
       <div class="compose-head-actions">
@@ -303,7 +917,7 @@
           type="button"
           class="head-btn"
           onclick={() => void saveDraft()}
-          disabled={saving || sending}
+          disabled={saving || sending || uploading > 0}
           title={`儲存草稿（${MOD_KEY} S）`}
           aria-label="儲存草稿"
         >
@@ -347,74 +961,272 @@
     </div>
 
     <div class="editor-tabs">
-      <div class="mode-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'edit'} class:active={tab === 'edit'} onclick={() => (tab = 'edit')}>
-          <Pencil size={13} />
-          編輯
+      <div class="format-bar" role="toolbar" aria-label="文字格式">
+        <button
+          type="button"
+          class:active={fmtBold}
+          title="粗體（Ctrl+B）"
+          aria-label="粗體"
+          aria-pressed={fmtBold}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => runCommand('bold')}
+        >
+          <Bold size={14} />
         </button>
-        <button type="button" role="tab" aria-selected={tab === 'preview'} class:active={tab === 'preview'} onclick={() => (tab = 'preview')}>
-          <Eye size={13} />
-          預覽
+        <button
+          type="button"
+          class:active={fmtItalic}
+          title="斜體（Ctrl+I）"
+          aria-label="斜體"
+          aria-pressed={fmtItalic}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => runCommand('italic')}
+        >
+          <Italic size={14} />
+        </button>
+        <button
+          type="button"
+          class:active={fmtStrike}
+          title="刪除線"
+          aria-label="刪除線"
+          aria-pressed={fmtStrike}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => runCommand('strikeThrough')}
+        >
+          <Strikethrough size={14} />
+        </button>
+        <button
+          type="button"
+          class:active={fmtH2}
+          title="大標題"
+          aria-label="大標題"
+          aria-pressed={fmtH2}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => toggleBlock('h2')}
+        >
+          <Heading2 size={15} />
+        </button>
+        <span class="format-sep"></span>
+        <button
+          type="button"
+          class:active={fmtUl}
+          title="項目符號清單"
+          aria-label="項目符號清單"
+          aria-pressed={fmtUl}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => runCommand('insertUnorderedList')}
+        >
+          <List size={15} />
+        </button>
+        <button
+          type="button"
+          class:active={fmtOl}
+          title="編號清單"
+          aria-label="編號清單"
+          aria-pressed={fmtOl}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => runCommand('insertOrderedList')}
+        >
+          <ListOrdered size={15} />
+        </button>
+        <button
+          type="button"
+          class:active={fmtQuote}
+          title="引用區塊"
+          aria-label="引用區塊"
+          aria-pressed={fmtQuote}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => toggleBlock('blockquote')}
+        >
+          <Quote size={14} />
+        </button>
+        <button
+          type="button"
+          class:active={fmtPre}
+          title="程式碼區塊"
+          aria-label="程式碼區塊"
+          aria-pressed={fmtPre}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => toggleBlock('pre')}
+        >
+          <Code size={15} />
+        </button>
+        <button
+          type="button"
+          class:active={fmtLink}
+          title="插入連結"
+          aria-label="插入連結"
+          aria-pressed={fmtLink}
+          disabled={sourceMode}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={openLinkBar}
+        >
+          <Link size={14} />
+        </button>
+        <span class="format-sep"></span>
+        <button
+          type="button"
+          title="插入圖片（上傳，或直接在編輯區貼上截圖）"
+          aria-label="插入圖片"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={pickImage}
+          disabled={uploading > 0}
+        >
+          {#if uploading > 0}
+            <RotateCw size={14} class="spinning" />
+          {:else}
+            <ImagePlus size={15} />
+          {/if}
+        </button>
+        <button
+          type="button"
+          title="附加檔案（也可以把檔案拖放到編輯器）"
+          aria-label="附加檔案"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={pickFile}
+          disabled={uploading > 0}
+        >
+          <Paperclip size={15} />
+        </button>
+        <span class="format-tip" aria-hidden="true">所見即所得・可貼上截圖</span>
+      </div>
+      <button
+        type="button"
+        class="source-toggle"
+        class:active={sourceMode}
+        onclick={toggleSourceMode}
+        disabled={saving || sending}
+        title={sourceMode ? '回到所見即所得編輯' : '切換 Markdown 原始碼'}
+      >
+        {sourceMode ? '回到編輯' : '原始碼'}
+      </button>
+    </div>
+
+    {#if linkBarOpen}
+      <div class="link-bar">
+        <Link size={13} />
+        <input
+          bind:this={linkInputEl}
+          bind:value={linkUrl}
+          type="text"
+          inputmode="url"
+          placeholder="貼上連結網址，例如 https://example.com"
+          aria-label="連結網址"
+          autocomplete="off"
+          spellcheck="false"
+          onkeydown={handleLinkInputKeydown}
+        />
+        <button type="button" class="link-apply" onclick={submitLink}>套用</button>
+        <button type="button" class="link-cancel" onclick={() => closeLinkBar()} aria-label="取消新增連結">
+          <X size={13} />
         </button>
       </div>
-
-      {#if tab === 'edit'}
-        <div class="format-bar" role="toolbar" aria-label="Markdown 格式">
-          <button type="button" title="粗體（**文字**）" aria-label="粗體" onclick={() => applyWrap('**', '**', '粗體文字')}>
-            <Bold size={14} />
-          </button>
-          <button type="button" title="斜體（*文字*）" aria-label="斜體" onclick={() => applyWrap('*', '*', '斜體文字')}>
-            <Italic size={14} />
-          </button>
-          <button type="button" title="標題" aria-label="標題" onclick={() => applyLinePrefix('## ')}>
-            <Heading2 size={15} />
-          </button>
-          <span class="format-sep"></span>
-          <button type="button" title="項目清單" aria-label="項目清單" onclick={() => applyLinePrefix('- ')}>
-            <List size={15} />
-          </button>
-          <button type="button" title="編號清單" aria-label="編號清單" onclick={() => applyLinePrefix('1. ')}>
-            <ListOrdered size={15} />
-          </button>
-          <button type="button" title="引用" aria-label="引用" onclick={() => applyLinePrefix('> ')}>
-            <Quote size={14} />
-          </button>
-          <button type="button" title="程式碼區塊" aria-label="程式碼區塊" onclick={() => applyWrap('\n```\n', '\n```\n', '程式碼')}>
-            <Code size={15} />
-          </button>
-          <button type="button" title="連結" aria-label="插入連結" onclick={insertLink}>
-            <Link size={14} />
-          </button>
-        </div>
-      {:else}
-        <span class="preview-note">寄出前先看看實際閱讀的樣子</span>
-      {/if}
-    </div>
+    {/if}
 
     <div class="editor-body">
-      {#if tab === 'edit'}
+      {#if !sourceMode}
+        <div
+          bind:this={editorEl}
+          class="rich-editor scroll-area"
+          class:is-empty={editorEmpty}
+          contenteditable="true"
+          role="textbox"
+          tabindex="0"
+          aria-multiline="true"
+          aria-label="郵件內容"
+          data-placeholder="在這裡撰寫郵件內容… 可直接貼上截圖或拖放檔案；選取文字後用上方工具列調整格式。"
+          spellcheck="false"
+          oninput={handleEditorInput}
+          onkeydown={handleEditorKeydown}
+          onpaste={handlePaste}
+          onkeyup={rememberSelection}
+          onmouseup={rememberSelection}
+          onfocus={rememberSelection}
+        ></div>
+      {:else}
         <textarea
-          bind:this={bodyEl}
+          bind:this={sourceEl}
           bind:value={bodyMd}
-          oninput={markTouched}
-          class="compose-textarea scroll-area"
-          placeholder="在這裡以 Markdown 撰寫郵件內容…&#10;&#10;支援 **粗體**、清單、表格、程式碼區塊與圖片語法。"
-          aria-label="郵件內容（Markdown）"
+          oninput={() => {
+            markTouched()
+            editorEmpty = !bodyMd.trim()
+          }}
+          onpaste={handleSourcePaste}
+          class="source-textarea scroll-area"
+          placeholder="Markdown 原始碼…"
+          aria-label="郵件內容（Markdown 原始碼）"
           spellcheck="false"
         ></textarea>
-      {:else}
-        <div class="compose-preview scroll-area">
-          {#if bodyMd.trim()}
-            <MarkdownView markdown={bodyMd} />
-          {:else}
-            <div class="preview-empty">
-              <Eye size={24} strokeWidth={1.6} />
-              <span>還沒有內容可以預覽</span>
-            </div>
-          {/if}
-        </div>
       {/if}
+      <input bind:this={fileInput} class="hidden-input" type="file" multiple onchange={handleFileInput} />
+      <input bind:this={imageInput} class="hidden-input" type="file" accept="image/*" multiple onchange={handleImageInput} />
     </div>
+
+    {#if attachments.length > 0 || uploading > 0}
+      <div class="attachment-tray" aria-label="附件">
+        {#if uploading > 0}
+          <span class="uploading-chip">
+            <RotateCw size={13} class="spinning" />
+            上傳中（{uploading}）
+          </span>
+        {/if}
+        {#each attachments as att (att.id)}
+          {@const inline = att.kind === 'image' && bodyMd.includes(att.id)}
+          <div class="attachment-chip" class:is-image={att.kind === 'image'} class:is-inline={inline}>
+            {#if att.kind === 'image'}
+              <img class="attachment-thumb" src={att.previewUrl} alt={att.name} loading="lazy" />
+            {:else if att.kind === 'sheet'}
+              <span class="attachment-kind"><FileSpreadsheet size={16} /></span>
+            {:else if att.kind === 'slide'}
+              <span class="attachment-kind"><Presentation size={16} /></span>
+            {:else if att.kind === 'archive'}
+              <span class="attachment-kind"><FileArchive size={16} /></span>
+            {:else if att.kind === 'image'}
+              <span class="attachment-kind"><FileImage size={16} /></span>
+            {:else if att.kind === 'text'}
+              <span class="attachment-kind"><FileText size={16} /></span>
+            {:else}
+              <span class="attachment-kind"><FileIcon size={16} /></span>
+            {/if}
+            <span class="attachment-info">
+              <span class="attachment-name" title={att.name}>{att.name}</span>
+              <span class="attachment-meta">
+                {formatBytes(att.size)}
+                {#if inline}・內嵌圖片{:else if att.kind === 'image'}・圖片{/if}
+              </span>
+            </span>
+            {#if isPreviewableAttachment(att.name, att.kind)}
+              <button
+                type="button"
+                class="attachment-view"
+                onclick={() => (previewAtt = att)}
+                aria-label={`檢視 ${att.name}`}
+                title="檢視附件（唯讀）"
+              >
+                <Eye size={13} />
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="attachment-remove"
+              onclick={() => removeAttachment(att)}
+              aria-label={`移除 ${att.name}`}
+              title="移除附件"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
 
     {#if errorMessage}
       <div class="compose-error" role="alert">{errorMessage}</div>
@@ -422,7 +1234,7 @@
 
     <footer class="compose-foot">
       <div class="foot-left">
-        <button type="button" class="btn btn-ember send-btn" onclick={handleSend} disabled={sending || closing}>
+        <button type="button" class="btn btn-ember send-btn" onclick={handleSend} disabled={sending || closing || uploading > 0}>
           {#if sending}
             <RotateCw size={15} class="spinning" />
             傳送中…
@@ -431,7 +1243,7 @@
             傳送
           {/if}
         </button>
-        <button type="button" class="btn btn-soft draft-btn" onclick={() => void saveDraft()} disabled={saving || sending || closing}>
+        <button type="button" class="btn btn-soft draft-btn" onclick={() => void saveDraft()} disabled={saving || sending || closing || uploading > 0}>
           <Save size={14} />
           儲存草稿
         </button>
@@ -448,6 +1260,18 @@
     </footer>
   </section>
 </div>
+
+{#if previewAtt}
+  {#key previewAtt.id}
+    <AttachmentViewerModal
+      attachment={previewAtt}
+      url={previewAtt.previewUrl}
+      downloadUrl={`${previewAtt.previewUrl}${previewAtt.previewUrl.includes('?') ? '&' : '?'}download=1`}
+      appInfo={appInfo}
+      onClose={() => (previewAtt = null)}
+    />
+  {/key}
+{/if}
 
 <style>
   .compose-scrim {
@@ -665,50 +1489,20 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 6px 16px 6px;
+    gap: 8px;
+    padding: 6px 14px 6px 16px;
     margin-top: 2px;
     border-top: 1px solid var(--line);
     border-bottom: 1px solid var(--line);
     background: rgba(247, 243, 236, 0.66);
   }
 
-  .mode-tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 9px;
-    background: rgba(20, 33, 26, 0.06);
-  }
-
-  .mode-tabs button {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 25px;
-    padding: 0 9px;
-    border-radius: 7px;
-    font-size: 11.5px;
-    font-weight: 650;
-    color: var(--muted);
-    transition:
-      background-color 0.15s var(--ease),
-      color 0.15s var(--ease),
-      box-shadow 0.15s var(--ease);
-  }
-
-  .mode-tabs button.active {
-    color: var(--forest);
-    background: var(--card-strong);
-    font-weight: 750;
-    box-shadow: 0 2px 6px -2px rgba(20, 33, 26, 0.2);
-  }
-
   .format-bar {
     display: flex;
     align-items: center;
     gap: 1px;
+    min-width: 0;
+    flex: 1;
   }
 
   .format-bar button {
@@ -717,6 +1511,7 @@
     justify-content: center;
     width: 28px;
     height: 28px;
+    flex: none;
     border-radius: 8px;
     color: var(--ink-3);
     transition:
@@ -724,32 +1519,313 @@
       color 0.14s var(--ease);
   }
 
-  .format-bar button:hover {
+  .format-bar button:hover:not(:disabled) {
     background: rgba(20, 33, 26, 0.075);
     color: var(--ink);
+  }
+
+  .format-bar button.active,
+  .format-bar button.active:hover:not(:disabled) {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .format-bar button:disabled {
+    opacity: 0.4;
   }
 
   .format-sep {
     width: 1px;
     height: 16px;
     margin: 0 4px;
+    flex: none;
     background: var(--line);
   }
 
-  .preview-note {
-    font-size: 11px;
-    font-weight: 550;
+  .format-tip {
+    margin-left: 6px;
+    font-size: 10px;
+    font-weight: 600;
     color: var(--faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .source-toggle {
+    flex: none;
+    height: 25px;
+    padding: 0 9px;
+    border-radius: 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--muted);
+    white-space: nowrap;
+    transition:
+      background-color 0.14s var(--ease),
+      color 0.14s var(--ease);
+  }
+
+  .source-toggle:hover:not(:disabled) {
+    color: var(--ink);
+    background: rgba(20, 33, 26, 0.06);
+  }
+
+  .source-toggle.active {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .source-toggle:disabled {
+    opacity: 0.5;
+  }
+
+  .link-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--line);
+    background: rgba(247, 243, 236, 0.5);
+  }
+
+  .link-bar input {
+    flex: 1;
+    min-width: 0;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--card-strong);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    outline: none;
+    transition:
+      border-color 0.16s var(--ease),
+      box-shadow 0.16s var(--ease);
+  }
+
+  .link-bar input:focus {
+    border-color: rgba(30, 91, 72, 0.4);
+    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.08);
+  }
+
+  .link-apply {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    font-weight: 750;
+    color: #fff;
+    background: var(--forest);
+    white-space: nowrap;
+    transition: filter 0.14s var(--ease);
+  }
+
+  .link-apply:hover {
+    filter: brightness(1.07);
+  }
+
+  .link-cancel {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    flex: none;
+    border-radius: 8px;
+    color: var(--muted);
+  }
+
+  .link-cancel:hover {
+    color: var(--ink);
+    background: rgba(20, 33, 26, 0.06);
+  }
+
+  .hidden-input {
+    display: none;
   }
 
   .editor-body {
+    position: relative;
     flex: 1;
     min-height: 0;
     display: flex;
     background: var(--card-strong);
   }
 
-  .compose-textarea {
+  .rich-editor {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-height: 150px;
+    padding: 16px 18px;
+    outline: none;
+    overflow-y: auto;
+    background: transparent;
+    font-family: var(--font-ui);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.78;
+    color: var(--ink);
+    word-break: break-word;
+    caret-color: var(--forest);
+  }
+
+  .rich-editor.is-empty::before {
+    content: attr(data-placeholder);
+    position: absolute;
+    top: 16px;
+    left: 18px;
+    right: 18px;
+    color: var(--faint);
+    line-height: 1.8;
+    pointer-events: none;
+  }
+
+  .rich-editor :global(p),
+  .rich-editor :global(div) {
+    margin: 0 0 0.55em;
+  }
+
+  .rich-editor > :global(:last-child) {
+    margin-bottom: 0;
+  }
+
+  .rich-editor :global(h1),
+  .rich-editor :global(h2),
+  .rich-editor :global(h3),
+  .rich-editor :global(h4) {
+    margin: 0.7em 0 0.4em;
+    font-family: var(--font-display);
+    font-weight: 650;
+    line-height: 1.35;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+
+  .rich-editor :global(h1) {
+    font-size: 21px;
+  }
+
+  .rich-editor :global(h2) {
+    font-size: 18px;
+  }
+
+  .rich-editor :global(h3) {
+    font-size: 15.5px;
+  }
+
+  .rich-editor > :global(:first-child) {
+    margin-top: 0;
+  }
+
+  .rich-editor :global(ul),
+  .rich-editor :global(ol) {
+    margin: 0 0 0.6em;
+    padding-left: 1.45em;
+  }
+
+  .rich-editor :global(ul) {
+    list-style: disc;
+  }
+
+  .rich-editor :global(ol) {
+    list-style: decimal;
+  }
+
+  .rich-editor :global(li) {
+    margin: 0.18em 0;
+  }
+
+  .rich-editor :global(li > p) {
+    margin: 0;
+  }
+
+  .rich-editor :global(blockquote) {
+    margin: 0.55em 0;
+    padding: 5px 12px;
+    border-left: 3px solid var(--forest);
+    border-radius: 0 8px 8px 0;
+    background: rgba(30, 91, 72, 0.055);
+    color: var(--ink-3);
+  }
+
+  .rich-editor :global(pre) {
+    margin: 0.6em 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #14261e;
+    color: #e9f2ed;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-x: auto;
+  }
+
+  .rich-editor :global(code) {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(20, 33, 26, 0.07);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.92em;
+  }
+
+  .rich-editor :global(pre code) {
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font-size: inherit;
+  }
+
+  .rich-editor :global(a) {
+    color: var(--forest);
+    text-decoration: underline;
+    text-decoration-color: rgba(30, 91, 72, 0.35);
+    text-underline-offset: 2px;
+  }
+
+  .rich-editor :global(img) {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 10px 0;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    box-shadow: 0 6px 18px -12px rgba(7, 21, 15, 0.4);
+  }
+
+  .rich-editor :global(hr) {
+    margin: 14px 0;
+    border: none;
+    border-top: 1px solid var(--line);
+  }
+
+  .rich-editor :global(table) {
+    width: auto;
+    max-width: 100%;
+    margin: 8px 0;
+    border-collapse: collapse;
+  }
+
+  .rich-editor :global(th),
+  .rich-editor :global(td) {
+    padding: 5px 9px;
+    border: 1px solid var(--line);
+    font-size: 12.5px;
+    text-align: left;
+  }
+
+  .rich-editor :global(th) {
+    background: rgba(20, 33, 26, 0.05);
+    font-weight: 700;
+  }
+
+  .source-textarea {
     flex: 1;
     width: 100%;
     height: 100%;
@@ -759,33 +1835,172 @@
     outline: none;
     resize: none;
     background: transparent;
-    font-family: var(--font-ui);
-    font-size: 14px;
-    font-weight: 500;
-    line-height: 1.78;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.7;
     color: var(--ink);
   }
 
-  .compose-textarea::placeholder {
+  .source-textarea::placeholder {
     color: var(--faint);
-    line-height: 1.8;
   }
 
-  .compose-preview {
-    flex: 1;
+  .attachment-tray {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    max-height: 112px;
     overflow-y: auto;
-    padding: 18px 20px 24px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--line);
+    background: rgba(247, 243, 236, 0.5);
   }
 
-  .preview-empty {
-    height: 100%;
+  .uploading-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ember-deep);
+    background: var(--ember-soft);
+  }
+
+  .attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    max-width: 248px;
+    height: 44px;
+    padding: 4px 5px 4px 6px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .attachment-chip.is-inline {
+    border-color: rgba(30, 91, 72, 0.2);
+    background: linear-gradient(180deg, #ffffff 0%, #f4faf6 100%);
+  }
+
+  .attachment-thumb {
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 8px;
+    object-fit: cover;
+    background: rgba(20, 33, 26, 0.06);
+    border: 1px solid var(--line-soft);
+  }
+
+  .attachment-kind {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 9px;
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .attachment-info {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .attachment-name {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .attachment-meta {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .attachment-remove,
+  .attachment-view {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    border-radius: 8px;
+    color: var(--muted);
+    transition:
+      background-color 0.14s var(--ease),
+      color 0.14s var(--ease);
+  }
+
+  .attachment-view:hover {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .attachment-remove:hover {
+    color: var(--rose);
+    background: rgba(180, 72, 90, 0.1);
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    color: var(--faint);
-    font-size: 12.5px;
+    gap: 6px;
+    padding: 24px;
+    text-align: center;
+    border-radius: 22px;
+    color: var(--forest);
+    background: rgba(244, 250, 246, 0.93);
+    border: 2px dashed rgba(30, 91, 72, 0.4);
+    backdrop-filter: blur(4px);
+    pointer-events: none;
+  }
+
+  .drop-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 52px;
+    height: 52px;
+    margin-bottom: 4px;
+    border-radius: 16px;
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .drop-overlay strong {
+    font-size: 14px;
+    font-weight: 750;
+  }
+
+  .drop-overlay span:last-child {
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--muted);
   }
 
   .compose-error {
@@ -890,12 +2105,15 @@
     }
     .compose-head-text span,
     .send-hint,
-    .preview-note {
+    .format-tip {
       display: none;
+    }
+    .attachment-chip {
+      max-width: 100%;
     }
     .format-bar {
       overflow-x: auto;
-      max-width: 58vw;
+      max-width: none;
     }
     .compose-foot {
       padding: 10px 12px;

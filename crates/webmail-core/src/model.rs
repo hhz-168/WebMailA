@@ -58,6 +58,20 @@ pub struct Attachment {
     pub office: bool,
 }
 
+/// Response returned after an attachment / inline image is uploaded while composing.
+/// The same `id` is later reused as the final attachment id when a draft is saved or the
+/// message is sent, so staged uploads and committed attachments share one stable key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadInfo {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub kind: String,
+    pub office: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Email {
@@ -245,6 +259,10 @@ pub struct SendRequest {
     pub reply_to_email_id: Option<String>,
     #[serde(default)]
     pub draft_id: Option<String>,
+    /// Upload ids staged via `POST /api/uploads` plus ids of attachments kept from a draft.
+    /// `None` falls back to the existing draft attachments for backwards compatibility.
+    #[serde(default)]
+    pub attachment_ids: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -264,4 +282,7 @@ pub struct DraftRequest {
     pub body_md: String,
     #[serde(default)]
     pub reply_to_thread_id: Option<String>,
+    /// Upload ids staged via `POST /api/uploads` plus ids of attachments kept from a draft.
+    #[serde(default)]
+    pub attachment_ids: Option<Vec<String>>,
 }

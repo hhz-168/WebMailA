@@ -14,6 +14,15 @@ export interface Attachment {
   office: boolean
 }
 
+export interface UploadInfo {
+  id: string
+  name: string
+  mime: string
+  size: number
+  kind: AttachmentKind
+  office: boolean
+}
+
 export interface Email {
   id: string
   threadId: string
@@ -165,6 +174,7 @@ export interface DraftRequest {
   subject: string
   bodyMd: string
   replyToThreadId?: string | null
+  attachmentIds?: string[]
 }
 
 export interface SendRequest extends DraftRequest {
