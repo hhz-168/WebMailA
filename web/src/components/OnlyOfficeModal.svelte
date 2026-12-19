@@ -170,6 +170,13 @@
       </div>
       <footer class="office-foot">
         <span class="foot-live"><span class="live-dot"></span> Document Server：{appInfo.onlyofficePublicUrl || '—'}</span>
+        <a
+          class="foot-about"
+          href={`${appInfo.onlyofficePublicUrl || ''}/about`}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="onlyoffice-lite：基於 ONLYOFFICE（Ascensio System SIA）的修改版，AGPL-3.0 授權與原始碼資訊"
+        >關於／授權</a>
         <span class="foot-note">OnlyOffice 透過簽章回呼把編輯結果存回郵件庫中的原始附件，Markdown 記錄也會同步更新。</span>
       </footer>
     {:else}
@@ -464,6 +471,18 @@
     border-radius: 50%;
     background: var(--forest-bright);
     box-shadow: 0 0 0 3px rgba(42, 122, 98, 0.14);
+  }
+
+  .foot-about {
+    flex: none;
+    color: var(--muted);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+  }
+
+  .foot-about:hover {
+    color: var(--ink-2);
   }
 
   .foot-note {
