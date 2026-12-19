@@ -101,7 +101,7 @@ networks:
 
 - 整合端必須用與 `../onlyoffice-lite/.env` 相同的 `ONLYOFFICE_JWT_SECRET`；若各容器想用不同 secret，把它們以逗號加入共用實例的 `OO_LITE_JWT_SECRETS`。
 - `document.key` 請各整合端加前綴保持全域唯一。
-- 詳細說明與 `OO_LITE_ALLOW_FETCH_HOSTS` 等設定見 `../onlyoffice-lite/README.md`。
+- 詳細說明與 `OO_LITE_ALLOW_FETCH_HOSTS` 等設定見 `../onlyoffice-lite/README.md`；完整的跨專案整合步驟（Compose、JWT 簽章 config、callback 實作）見 `../onlyoffice-lite/INTEGRATION.md`。
 
 > 想對照原始 `onlyoffice/documentserver` 的資源與效能數據，請見 `../onlyoffice-lite/README.md`。
 
