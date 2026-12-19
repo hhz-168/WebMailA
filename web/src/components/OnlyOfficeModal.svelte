@@ -182,7 +182,7 @@
         <h3>OnlyOffice 尚未連線</h3>
         <p>
           這個 WebMailA 後端還沒有設定 OnlyOffice Document Server，所以附件目前只能下載。<br />
-          用專案內附的 Docker Compose 就能一鍵啟動 WebMailA + OnlyOffice：
+          請先啟動獨立的 <code>../onlyoffice-lite</code> 專案建立共用容器與網路，再啟動 WebMailA：
         </p>
         <div class="setup-code">
           <code>docker compose up -d --build</code>

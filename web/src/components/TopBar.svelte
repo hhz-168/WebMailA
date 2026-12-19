@@ -101,7 +101,7 @@
         class:is-on={appInfo.onlyofficeEnabled}
         title={appInfo.onlyofficeEnabled
           ? `OnlyOffice Document Server：${appInfo.onlyofficePublicUrl ?? ''}`
-          : '尚未設定 OnlyOffice；可使用 docker compose 一鍵啟用'}
+          : '尚未設定 OnlyOffice；請先於 ../onlyoffice-lite 啟動共用容器再啟動 WebMailA'}
       >
         <span class="office-dot"></span>
         OnlyOffice {appInfo.onlyofficeEnabled ? '已連線' : '未設定'}

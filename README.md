@@ -30,7 +30,7 @@ WebMailA/
 ├─ src-tauri/           # Tauri v2 桌面殼層（啟動內嵌 Axum、開外部瀏覽器）
 ├─ web/                 # Svelte 5（Runes）+ Vite + TypeScript 前端
 ├─ Dockerfile
-├─ docker-compose.yml   # WebMailA + OnlyOffice Document Server
+├─ docker-compose.yml   # WebMailA（連到獨立的 onlyoffice-lite 容器）
 └─ Cargo.toml           # Rust workspace
 ```
 
@@ -60,19 +60,54 @@ corepack pnpm --dir web tauri dev
 
 （第一次需要編譯 Rust 與前端，之後是增量編譯。）
 
-### 3. Docker Compose（Web + OnlyOffice）
+### 3. Docker Compose（Web + 獨立的 OnlyOffice 容器）
+
+OnlyOffice 是可獨立部署、可被多個容器共用的服務；它位於獨立的 `onlyoffice-lite` 專案（與本專案同層的 `../onlyoffice-lite`）。請先啟動它，再啟動 WebMailA：
 
 ```powershell
-copy .env.example .env    # 可選：先改 ONLYOFFICE_JWT_SECRET
+# 1. 獨立的 onlyoffice-lite 專案（建置並建立共用網路 onlyoffice-net）
+cd ..\onlyoffice-lite
+copy .env.example .env   # 第一次：確認 ONLYOFFICE_JWT_SECRET
+docker compose up -d --build
+
+# 2. WebMailA（加入 external 網路 onlyoffice-net）
+cd ..\WebMailA
+copy .env.example .env    # 確認 ONLYOFFICE_JWT_SECRET 與 ../onlyoffice-lite/.env 相同
 docker compose up -d --build
 ```
 
 - WebMailA：<http://localhost:8080>
-- OnlyOffice Document Server：<http://localhost:8082>（由 WebMailA 內嵌使用）
+- OnlyOffice Document Server：<http://localhost:8082>（由 WebMailA 內嵌使用，其他容器也可共用）
 
-OnlyOffice 首次啟動需要約 30–60 秒初始化；等 `http://localhost:8082/healthcheck` 回 `true` 後，在信件中點 Office 附件即可線上編輯。編輯器關閉或自動儲存時，Document Server 會回呼 WebMailA，把更新後的檔案寫回附件，Markdown 記錄也會同步更新。
+`onlyoffice-lite` 是一個獨立的輕量實作專案（位於 `../onlyoffice-lite`）：單一 Rust 程序 + 官方 OnlyOffice 前端與 C++ `x2t` 轉換核心，文件狀態全程留在記憶體，不需要 PostgreSQL／RabbitMQ／Redis，映像約 1.12 GB、閒置約 4 MiB 記憶體、啟動不到 1 秒。第一次 `--build` 需從官方 donor image 擷取前端與 `x2t` 並預產生字型／主題（約數分鐘，之後重用映像）；容器啟動後等 `http://localhost:8082/healthcheck` 回 `true`，在信件中點 Office 附件即可線上編輯。編輯器強制儲存或關閉時，服務會回呼 WebMailA，把更新後的檔案寫回附件，Markdown 記錄也會同步更新。
 
-> 若從區網其他裝置連線，請在 `.env` 把 `ONLYOFFICE_PUBLIC_URL` 改成 `http://<你的電腦 IP>:8082`，並確認防火牆放行 8080／8082。
+#### 其他容器共用同一個 OnlyOffice
+
+`onlyoffice-lite` 專案的 `docker-compose.yml` 會建立固定名稱的 Docker 網路 `onlyoffice-net` 與容器 `onlyoffice-lite`。其他專案只要：
+
+```yaml
+services:
+  my-app:
+    networks:
+      - onlyoffice-net
+    environment:
+      # 容器之間用此位址；瀏覽器端用 http://localhost:8082（或你的對外網址）
+      ONLYOFFICE_INTERNAL_URL: http://onlyoffice-lite
+
+networks:
+  onlyoffice-net:
+    external: true
+```
+
+- 整合端必須用與 `../onlyoffice-lite/.env` 相同的 `ONLYOFFICE_JWT_SECRET`；若各容器想用不同 secret，把它們以逗號加入共用實例的 `OO_LITE_JWT_SECRETS`。
+- `document.key` 請各整合端加前綴保持全域唯一。
+- 詳細說明與 `OO_LITE_ALLOW_FETCH_HOSTS` 等設定見 `../onlyoffice-lite/README.md`。
+
+> 想對照原始 `onlyoffice/documentserver` 的資源與效能數據，請見 `../onlyoffice-lite/README.md`。
+
+> 若從區網其他裝置連線，請在兩個 `.env` 把 `ONLYOFFICE_PUBLIC_URL` 改成 `http://<你的電腦 IP>:8082`，並確認防火牆放行 8080／8082。
+
+> 專案結構：WebMailA（本專案）與 `onlyoffice-lite`（獨立共用服務）各自是獨立的 Git 專案，位於同層目錄。`onlyoffice-lite` 的 `.env`、`target/` 與 `WebMailA` 的 `.env`、`data/`、`target/`、`web/node_modules/`、`web/dist/` 都已列入 `.gitignore`，不會進版控。
 
 #### 只建置 WebMailA 映像（不啟動 OnlyOffice）
 

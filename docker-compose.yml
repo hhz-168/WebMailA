@@ -1,12 +1,23 @@
 name: webmaila
 
-# One-command deployment:
-#   docker compose up -d --build
-# WebMailA  → http://localhost:8080
-# OnlyOffice → http://localhost:8082 (only used internally by WebMailA)
+# WebMailA connects to a standalone, shared onlyoffice-lite container.
 #
-# Both services MUST share the same JWT secret. Override it in a local `.env`:
-#   ONLYOFFICE_JWT_SECRET=replace-with-a-long-random-secret
+# 1) Start the shared OnlyOffice service once (in the separate onlyoffice-lite project):
+#      (from ../onlyoffice-lite) docker compose up -d --build
+# 2) Start WebMailA:
+#      docker compose up -d --build
+#
+# WebMailA  → http://localhost:8080
+# OnlyOffice → http://localhost:8082 (browser-facing, shared by other containers too)
+#
+# Both projects join the external Docker network `onlyoffice-net`. On it, the
+# OnlyOffice container is reachable as hostname `onlyoffice-lite`, and WebMailA as
+# hostname `webmaila` (used by OnlyOffice for downloads and save callbacks).
+#
+# WebMailA and OnlyOffice MUST use the same JWT secret. Keep
+# `ONLYOFFICE_JWT_SECRET` in this project's `.env` and in ../onlyoffice-lite/.env
+# identical (or list WebMailA's secret in `OO_LITE_JWT_SECRETS` of the shared
+# instance when other containers use different secrets).
 
 services:
   webmaila:
@@ -27,50 +38,19 @@ services:
       WEBMAIL_ONLYOFFICE_PUBLIC_URL: ${ONLYOFFICE_PUBLIC_URL:-http://localhost:8082}
       # Comma-separated list of extra public origins is not needed in Docker;
       # for LAN access set ONLYOFFICE_PUBLIC_URL=http://<your-ip>:8082.
-      WEBMAIL_ONLYOFFICE_JWT_SECRET: &onlyoffice_jwt ${ONLYOFFICE_JWT_SECRET:-webmaila-onlyoffice-shared-secret-change-me}
-      # Backend URL used by Document Server for file downloads and save callbacks.
+      WEBMAIL_ONLYOFFICE_JWT_SECRET: ${ONLYOFFICE_JWT_SECRET:-webmaila-onlyoffice-shared-secret-change-me}
+      # Backend URL used by OnlyOffice for file downloads and save callbacks.
       WEBMAIL_BACKEND_URL: http://webmaila:8080
       TZ: ${TZ:-Asia/Taipei}
     volumes:
       - webmaila-data:/data
-    depends_on:
-      onlyoffice:
-        condition: service_started
     restart: unless-stopped
     networks:
-      - webmaila-net
-
-  onlyoffice:
-    image: ${ONLYOFFICE_IMAGE:-onlyoffice/documentserver:latest}
-    container_name: webmaila-onlyoffice
-    ports:
-      - "${ONLYOFFICE_PORT:-8082}:80"
-    environment:
-      JWT_ENABLED: "true"
-      JWT_SECRET: *onlyoffice_jwt
-      JWT_HEADER: Authorization
-      # Document Server must be allowed to fetch files from the private Docker network
-      # (http://webmaila:8080/api/office/download?...).
-      ALLOW_PRIVATE_IP_ADDRESS: "true"
-      ALLOW_META_IP_ADDRESS: "true"
-    volumes:
-      - onlyoffice-data:/var/www/onlyoffice/Data
-      - onlyoffice-logs:/var/log/onlyoffice
-      - onlyoffice-lib:/var/lib/onlyoffice
-      - onlyoffice-db:/var/lib/postgresql
-      - onlyoffice-rabbitmq:/var/lib/rabbitmq
-    restart: unless-stopped
-    networks:
-      - webmaila-net
+      - onlyoffice-net
 
 volumes:
   webmaila-data:
-  onlyoffice-data:
-  onlyoffice-logs:
-  onlyoffice-lib:
-  onlyoffice-db:
-  onlyoffice-rabbitmq:
 
 networks:
-  webmaila-net:
-    driver: bridge
+  onlyoffice-net:
+    external: true

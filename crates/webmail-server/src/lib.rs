@@ -471,7 +471,7 @@ async fn office_editor(State(state): State<AppState>, Query(query): Query<Editor
     match result {
         Ok(session) => Html(office_page::editor_html(&session)).into_response(),
         Err(StoreError::Office(OfficeError::Disabled)) => {
-            let hint = "WEBMAIL_ONLYOFFICE_PUBLIC_URL=http://localhost:8082\nWEBMAIL_ONLYOFFICE_JWT_SECRET=請換成一組足夠長的隨機字串\nWEBMAIL_BACKEND_URL=http://webmail:8080\n\n# 最簡單的方式：使用專案內附的 Docker Compose\ndocker compose up -d --build\n# 開啟 http://localhost:8080";
+            let hint = "WEBMAIL_ONLYOFFICE_PUBLIC_URL=http://localhost:8082\nWEBMAIL_ONLYOFFICE_JWT_SECRET=請換成一組足夠長的隨機字串\nWEBMAIL_BACKEND_URL=http://webmaila:8080\n\n# 最簡單的方式：先啟動獨立的 onlyoffice-lite 專案（../onlyoffice-lite）\n# 於 ../onlyoffice-lite：\ndocker compose up -d --build\n# 再回到 WebMailA：\ndocker compose up -d --build\n# 開啟 http://localhost:8080";
             let body = office_page::error_page(
                 "這個站台尚未啟用 OnlyOffice",
                 "Office 附件的線上編輯需要 OnlyOffice Document Server。請在後端設定下列環境變數後重新啟動，或直接下載附件用本機程式開啟。",
