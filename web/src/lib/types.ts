@@ -194,6 +194,7 @@ export interface ThreadQueryParams {
   q?: string
   view?: ThreadView
   sort?: SortMode
+  category?: CategoryFilter | string
 }
 
 export type BulkAction =

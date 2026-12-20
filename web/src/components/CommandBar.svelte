@@ -50,6 +50,9 @@
 
   const inTrash = $derived(folder === 'trash')
   const inJunk = $derived(folder === 'junk')
+  const inDrafts = $derived(folder === 'drafts')
+  const inSent = $derived(folder === 'sent')
+  const inArchive = $derived(folder === 'archive')
   const canAct = $derived(selectedCount > 0 && !busy)
 
   $effect(() => {
@@ -113,31 +116,47 @@
         <Trash2 size={16} />
         <span class="action-text">永久刪除</span>
       </button>
-    {:else}
-      <button class="cmd-btn" disabled={!canAct} onclick={() => run('archive')} title="封存 (E)">
-        <Archive size={16} />
-        <span class="action-text">封存</span>
+    {:else if inDrafts}
+      <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('delete')} title="永久刪除草稿">
+        <Trash2 size={16} />
+        <span class="action-text">刪除草稿</span>
       </button>
+    {:else}
+      {#if !inSent}
+        {#if inArchive}
+          <button class="cmd-btn" disabled={!canAct} onclick={() => run('inbox')} title="移回收件匣">
+            <RotateCcw size={16} />
+            <span class="action-text">移回收件匣</span>
+          </button>
+        {:else}
+          <button class="cmd-btn" disabled={!canAct} onclick={() => run('archive')} title="封存 (E)">
+            <Archive size={16} />
+            <span class="action-text">封存</span>
+          </button>
+        {/if}
+      {/if}
       <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('trash')} title="刪除 (#)">
         <Trash2 size={16} />
         <span class="action-text">刪除</span>
       </button>
-      <button class="cmd-btn" disabled={!canAct} onclick={() => run('junk')} title="回報為垃圾郵件">
-        <ShieldAlert size={16} />
-        <span class="action-text">垃圾郵件</span>
-      </button>
-      <span class="divider-v"></span>
-      <button class="cmd-btn" disabled={!canAct} onclick={() => run('markRead')} title="標示為已讀">
-        <MailOpen size={16} />
-        <span class="action-text">已讀</span>
-      </button>
-      <button class="cmd-btn" disabled={!canAct} onclick={() => run('markUnread')} title="標示為未讀">
-        <Mail size={16} />
-        <span class="action-text">未讀</span>
-      </button>
+      {#if !inSent}
+        <button class="cmd-btn" disabled={!canAct} onclick={() => run('junk')} title="回報為垃圾郵件">
+          <ShieldAlert size={16} />
+          <span class="action-text">垃圾郵件</span>
+        </button>
+        <span class="divider-v"></span>
+        <button class="cmd-btn" disabled={!canAct} onclick={() => run('markRead')} title="標示為已讀">
+          <MailOpen size={16} />
+          <span class="action-text">已讀</span>
+        </button>
+        <button class="cmd-btn" disabled={!canAct} onclick={() => run('markUnread')} title="標示為未讀">
+          <Mail size={16} />
+          <span class="action-text">未讀</span>
+        </button>
+      {/if}
     {/if}
 
-    {#if !inTrash && !inJunk}
+    {#if !inTrash && !inJunk && !inDrafts}
       <span class="divider-v"></span>
       <div class="label-menu" bind:this={labelMenuEl}>
         <button

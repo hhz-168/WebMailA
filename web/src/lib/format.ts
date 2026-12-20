@@ -218,18 +218,20 @@ export function buildForwardBody(source: Email): string {
   return `\n\n---\n\n**轉寄的郵件**\n\n- **寄件人：** ${contactLabel(source.from)}\n- **日期：** ${when}\n- **主旨：** ${source.subject}\n- **收件人：** ${to}\n\n${quoteMarkdown(source.bodyMd)}\n`
 }
 
-export function collectReplyRecipients(source: Email, all: 'all' | 'sender'): string[] {
+export function collectReplyRecipients(source: Email, all: 'all' | 'sender', accountEmail = ''): string[] {
   const out: string[] = []
   const seen = new Set<string>()
+  const me = accountEmail.trim().toLowerCase()
+  const isMe = (email: string) => Boolean(me) && email.toLowerCase() === me
   const push = (c: Contact) => {
     const email = c.email?.trim()
     if (!email) return
     const key = email.toLowerCase()
-    if (key === 'alex.lin@webmaila.app' || seen.has(key)) return
+    if (isMe(key) || seen.has(key)) return
     seen.add(key)
     out.push(c.name ? `${c.name} <${email}>` : email)
   }
-  if (source.from.email.toLowerCase() !== 'alex.lin@webmaila.app') push(source.from)
+  if (!isMe(source.from.email.trim())) push(source.from)
   if (all === 'all') {
     source.to.forEach(push)
     source.cc.forEach(push)

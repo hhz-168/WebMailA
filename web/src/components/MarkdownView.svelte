@@ -36,12 +36,9 @@
       event.preventDefault()
       return
     }
-    if (/^https?:/i.test(href)) {
+    if (/^(https?:|mailto:)/i.test(href)) {
       event.preventDefault()
       void openExternal(href)
-    } else if (/^mailto:/i.test(href)) {
-      event.preventDefault()
-      window.location.href = href
     } else if (href.startsWith('#')) {
       event.preventDefault()
       const id = href.slice(1)

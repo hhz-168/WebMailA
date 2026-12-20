@@ -184,7 +184,10 @@ async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) 
     let outgoing_attachments = if smtp_configured {
         match state.store.outgoing_attachments(&prepared.email) {
             Ok(items) => items,
-            Err(err) => return store_error_response(err),
+            Err(err) => {
+                state.store.discard_prepared_send(&prepared);
+                return store_error_response(err);
+            }
         }
     } else {
         Vec::new()
@@ -199,8 +202,14 @@ async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) 
         .await
         {
             Ok(Ok(())) => true,
-            Ok(Err(message)) => return error_json(StatusCode::BAD_GATEWAY, message),
-            Err(err) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("寄送工作失敗：{err}")),
+            Ok(Err(message)) => {
+                state.store.discard_prepared_send(&prepared);
+                return error_json(StatusCode::BAD_GATEWAY, message);
+            }
+            Err(err) => {
+                state.store.discard_prepared_send(&prepared);
+                return error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("寄送工作失敗：{err}"));
+            }
         }
     } else {
         false

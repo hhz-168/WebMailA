@@ -134,6 +134,7 @@
   const allHints = $derived([
     ...KEYBOARD_HINTS.map((h) => ({ ...h, keys: h.keys.replace('⌘', MOD_KEY) })),
     { keys: 'A', label: '全部回覆' },
+    { keys: 'Del', label: '移至垃圾桶／刪除' },
     { keys: 'U', label: '切換已讀／未讀' },
     { keys: 'G', label: '切換清單／格狀檢視' },
     { keys: '/', label: '搜尋郵件' }
@@ -164,6 +165,7 @@
     void activeLabel
     void debouncedQuery
     void viewFilter
+    void categoryFilter
     void sort
     if (!boot) return
     void loadThreads(false)
@@ -190,12 +192,16 @@
   }
 
   function currentParams() {
+    // A search spans every visible folder; only explicit Trash/Junk views stay scoped.
+    const folder =
+      debouncedQuery && activeFolder !== 'trash' && activeFolder !== 'junk' ? 'all' : activeFolder
     return {
-      folder: activeFolder,
+      folder,
       label: activeLabel,
       q: debouncedQuery,
       view: viewFilter,
-      sort
+      sort,
+      category: categoryFilter
     }
   }
 
@@ -313,6 +319,9 @@
           await api.bulk(emailIds, 'markRead')
           if (seq !== detailSeq || selectedThreadId !== thread.id) return
           threadDetail = { ...detail, messages: detail.messages.map((m) => ({ ...m, read: true })) }
+          if (readerSummary && readerSummary.id === thread.id) {
+            readerSummary = { ...readerSummary, unread: false, unreadCount: 0 }
+          }
           await refreshAll({ closeIfMissing: false })
         } catch (err) {
           console.warn('[webmaila] auto mark-read failed', err)
@@ -501,6 +510,12 @@
     const emailIds = resolveEmailIds(ids, summaryHint)
     if (emailIds.length === 0) return
     const count = ids.length
+    if (action === 'delete') {
+      const ok = window.confirm(
+        `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，無法復原。`
+      )
+      if (!ok) return
+    }
     bulkBusy = true
     try {
       await api.bulk(emailIds, action, label)
@@ -727,8 +742,16 @@
   function isTypingTarget(target: EventTarget | null): boolean {
     const el = target as HTMLElement | null
     if (!el) return false
+    if (el.isContentEditable) return true
     const tag = el.tagName
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+    if (tag === 'INPUT') {
+      const type = (el as HTMLInputElement).type.toLowerCase()
+      // Checkboxes/radios/buttons keep focus after clicking, but that should not
+      // disable single-key shortcuts such as J/K/E/#.
+      return !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color'].includes(type)
+    }
+    return false
   }
 
   function moveSelection(delta: number) {
@@ -760,7 +783,8 @@
   function trashSelected() {
     const summary = currentSummary()
     if (!summary) return
-    const action: BulkAction = activeFolder === 'trash' ? 'delete' : 'trash'
+    const action: BulkAction =
+      activeFolder === 'trash' || activeFolder === 'junk' || activeFolder === 'drafts' ? 'delete' : 'trash'
     void performBulk([summary.id], summary, action)
   }
 
@@ -800,19 +824,28 @@
       return
     }
     const mod = event.metaKey || event.ctrlKey
-    if (mod && !event.altKey && event.key.toLowerCase() === 'k' && !compose && !office) {
+    if (mod && !event.altKey && event.key.toLowerCase() === 'k' && !compose && !office && !settingsOpen) {
       event.preventDefault()
       paletteOpen = !paletteOpen
       return
     }
     if (settingsOpen) return
     if (compose || office || viewer || paletteOpen) return
-    if (event.key === 'Escape' && sidebarOpen) {
-      sidebarOpen = false
+    if (event.key === 'Escape') {
+      if (isTypingTarget(event.target)) return
+      if (sidebarOpen) {
+        sidebarOpen = false
+        return
+      }
+      if (selectedThreadId) {
+        event.preventDefault()
+        closeReader()
+      }
       return
     }
     if (mod || event.altKey) return
     if (isTypingTarget(event.target)) return
+    if (event.repeat && !['j', 'J', 'k', 'K'].includes(event.key)) return
 
     switch (event.key) {
       case '/':
@@ -853,6 +886,8 @@
         archiveSelected()
         break
       case '#':
+      case 'Delete':
+      case 'Backspace':
         event.preventDefault()
         trashSelected()
         break

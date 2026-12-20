@@ -46,7 +46,9 @@ export function computeVirtualWindow(input: WindowInput): VirtualWindow {
   }
 
   const safeTop = Math.max(0, scrollTop)
-  const firstVisible = Math.floor(safeTop / stride)
+  // Clamp so a stale scroll position after the list shrinks still renders the tail
+  // instead of an empty window.
+  const firstVisible = Math.min(Math.floor(safeTop / stride), Math.max(0, count - 1))
   const visibleRows = Math.max(1, Math.ceil((viewportHeight + gap) / stride))
   const start = clamp(firstVisible - overscan, 0, count)
   const end = clamp(firstVisible + visibleRows + overscan, 0, count)

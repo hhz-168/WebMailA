@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    Archive,
     Check,
     ChevronDown,
     ChevronLeft,
@@ -14,8 +15,10 @@
     Pencil,
     Reply,
     ReplyAll,
+    RotateCcw,
     RotateCw,
-    Star
+    Star,
+    Trash2
   } from '@lucide/svelte'
   import Avatar from './Avatar.svelte'
   import MarkdownView from './MarkdownView.svelte'
@@ -99,6 +102,9 @@
   const messages = $derived(thread?.messages ?? [])
   const latest = $derived(messages.length > 0 ? messages[messages.length - 1] : null)
   const latestFolder = $derived(latest?.folder ?? summary?.latestFolder ?? 'inbox')
+  const moveToInbox = $derived(
+    latestFolder === 'trash' || latestFolder === 'junk' || latestFolder === 'archive'
+  )
   const participants = $derived(summary?.participants ?? [])
 
   $effect(() => {
@@ -292,16 +298,60 @@
           <button
             type="button"
             class="icon-btn"
-            onclick={() => latest && onQuickAction(summary, latest.read ? 'markUnread' : 'markRead')}
-            title={latest?.read ? '標示為未讀' : '標示為已讀'}
-            aria-label={latest?.read ? '標示為未讀' : '標示為已讀'}
+            onclick={() => onQuickAction(summary, summary.unread ? 'markRead' : 'markUnread')}
+            title={summary.unread ? '標示為已讀' : '標示為未讀'}
+            aria-label={summary.unread ? '標示為已讀' : '標示為未讀'}
           >
-            {#if latest?.read}
-              <Mail size={16} />
-            {:else}
+            {#if summary.unread}
               <MailOpen size={16} />
+            {:else}
+              <Mail size={16} />
             {/if}
           </button>
+          {#if latestFolder === 'drafts'}
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => onQuickAction(summary, 'delete')}
+              title="刪除草稿"
+              aria-label="刪除草稿"
+            >
+              <Trash2 size={16} />
+            </button>
+          {:else}
+            {#if latestFolder !== 'sent'}
+              {#if moveToInbox}
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={() => onQuickAction(summary, 'inbox')}
+                  title="移回收件匣"
+                  aria-label="移回收件匣"
+                >
+                  <RotateCcw size={16} />
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={() => onQuickAction(summary, 'archive')}
+                  title="封存 (E)"
+                  aria-label="封存"
+                >
+                  <Archive size={16} />
+                </button>
+              {/if}
+            {/if}
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => onQuickAction(summary, latestFolder === 'trash' ? 'delete' : 'trash')}
+              title={latestFolder === 'trash' ? '永久刪除' : '移至垃圾桶 (#)'}
+              aria-label={latestFolder === 'trash' ? '永久刪除' : '移至垃圾桶'}
+            >
+              <Trash2 size={16} />
+            </button>
+          {/if}
         {/if}
       {/if}
     </div>
@@ -1805,7 +1855,7 @@
     }
   }
 
-  @media (max-width: 980px) {
+  @media (max-width: 860px) {
     .reader-back {
       display: inline-flex;
     }

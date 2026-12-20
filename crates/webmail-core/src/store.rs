@@ -42,6 +42,8 @@ pub struct ThreadQuery {
     pub q: Option<String>,
     pub view: Option<String>,
     pub sort: Option<String>,
+    /// Optional inbox category filter (`primary`, `updates`, `social`).
+    pub category: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -287,12 +289,20 @@ impl Store {
         let state = self.state.read().unwrap();
         let emails = &state.emails;
 
+        // Count conversations (threads), matching what the list views actually show.
         let folder_info = |id: &str, pred: &dyn Fn(&Email) -> bool| -> FolderInfo {
-            let matching: Vec<&Email> = emails.iter().filter(|e| pred(e)).collect();
+            let mut all_threads: HashSet<&str> = HashSet::new();
+            let mut unread_threads: HashSet<&str> = HashSet::new();
+            for email in emails.iter().filter(|e| pred(e)) {
+                all_threads.insert(email.thread_id.as_str());
+                if !email.read {
+                    unread_threads.insert(email.thread_id.as_str());
+                }
+            }
             FolderInfo {
                 id: id.to_string(),
-                unread: matching.iter().filter(|e| !e.read).count() as u64,
-                total: matching.len() as u64,
+                unread: unread_threads.len() as u64,
+                total: all_threads.len() as u64,
             }
         };
 
@@ -309,16 +319,20 @@ impl Store {
         let labels: Vec<LabelInfo> = LABELS
             .iter()
             .map(|(id, name, color)| {
-                let matching: Vec<&Email> = emails
-                    .iter()
-                    .filter(|e| visible(e) && e.labels.iter().any(|l| l == id))
-                    .collect();
+                let mut all_threads: HashSet<&str> = HashSet::new();
+                let mut unread_threads: HashSet<&str> = HashSet::new();
+                for email in emails.iter().filter(|e| visible(e) && e.labels.iter().any(|l| l == id)) {
+                    all_threads.insert(email.thread_id.as_str());
+                    if !email.read {
+                        unread_threads.insert(email.thread_id.as_str());
+                    }
+                }
                 LabelInfo {
                     id: id.to_string(),
                     name: name.to_string(),
                     color: color.to_string(),
-                    total: matching.len() as u64,
-                    unread: matching.iter().filter(|e| !e.read).count() as u64,
+                    total: all_threads.len() as u64,
+                    unread: unread_threads.len() as u64,
                 }
             })
             .collect();
@@ -367,6 +381,11 @@ impl Store {
         let emails = &state.emails;
         let folder = query.folder.as_deref().unwrap_or("inbox");
         let label_filter = query.label.as_deref().filter(|s| !s.is_empty());
+        let category_filter = query
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
         let view = query.view.as_deref().unwrap_or("all");
         let search = ParsedSearch::parse(query.q.as_deref().unwrap_or(""));
 
@@ -382,6 +401,11 @@ impl Store {
             }
             if let Some(label) = label_filter {
                 if !email.labels.iter().any(|l| l == label) {
+                    continue;
+                }
+            }
+            if let Some(category) = category_filter {
+                if email.category != category {
                     continue;
                 }
             }
@@ -405,8 +429,9 @@ impl Store {
                 let latest_date = display.date;
                 let message_count = all_msgs.len();
                 let unread_count = matching.iter().filter(|e| !e.read).count();
-                let starred = all_msgs.iter().any(|e| e.starred);
-                let important = all_msgs.iter().any(|e| e.important);
+                // Flags describe the messages visible in this view so bulk actions stay consistent.
+                let starred = matching.iter().any(|e| e.starred);
+                let important = matching.iter().any(|e| e.important);
                 let has_attachments = all_msgs.iter().any(|e| !e.attachments.is_empty());
                 let attachments: Vec<Attachment> = {
                     let mut seen = HashSet::new();
@@ -466,7 +491,10 @@ impl Store {
                     }
                 };
 
-                let mut email_ids: Vec<String> = all_msgs.iter().map(|e| e.id.clone()).collect();
+                // Bulk actions only touch the messages matched by the current folder/filter,
+                // so deleting a draft or trashing a message from Sent never drags other
+                // folders' messages along with it.
+                let mut email_ids: Vec<String> = matching.iter().map(|e| e.id.clone()).collect();
                 email_ids.sort();
                 email_ids.dedup();
 
@@ -499,10 +527,11 @@ impl Store {
         match query.sort.as_deref().unwrap_or("newest") {
             "oldest" => threads.sort_by(|a, b| a.latest_date.cmp(&b.latest_date)),
             "sender" => threads.sort_by(|a, b| {
-                a.from
-                    .name
+                let name_a = if a.from.name.trim().is_empty() { &a.from.email } else { &a.from.name };
+                let name_b = if b.from.name.trim().is_empty() { &b.from.email } else { &b.from.name };
+                name_a
                     .to_lowercase()
-                    .cmp(&b.from.name.to_lowercase())
+                    .cmp(&name_b.to_lowercase())
                     .then_with(|| b.latest_date.cmp(&a.latest_date))
             }),
             "unread" => threads.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| b.latest_date.cmp(&a.latest_date))),
@@ -619,7 +648,7 @@ impl Store {
                     updated += 1;
                 }
                 "delete" => {
-                    if email.folder == "drafts" || email.folder == "trash" {
+                    if matches!(email.folder.as_str(), "drafts" | "trash" | "junk") {
                         self.remove_email_files(email);
                         to_delete.insert(email.id.clone());
                         deleted.push(email.id.clone());
@@ -1030,6 +1059,15 @@ impl Store {
         self.write_md(&email)?;
         self.persist_locked(&state)?;
         Ok(email)
+    }
+
+    /// Roll back staged attachment copies when an outbound SMTP delivery fails before
+    /// the sent message is committed to the catalog.
+    pub fn discard_prepared_send(&self, prepared: &PreparedSend) {
+        let dir = self.vault_dir.join("attachments").join(&prepared.email.id);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1480,30 +1518,69 @@ fn folder_matches(email: &Email, folder: &str) -> bool {
 struct ParsedSearch {
     terms: Vec<String>,
     from: Option<String>,
+    to: Option<String>,
+    subject: Option<String>,
     label: Option<String>,
+    category: Option<String>,
     unread: bool,
+    read: bool,
     starred: bool,
+    important: bool,
     attachment: bool,
 }
 
 impl ParsedSearch {
     fn parse(raw: &str) -> Self {
-        let mut parsed = ParsedSearch { terms: Vec::new(), from: None, label: None, unread: false, starred: false, attachment: false };
+        let mut parsed = ParsedSearch {
+            terms: Vec::new(),
+            from: None,
+            to: None,
+            subject: None,
+            label: None,
+            category: None,
+            unread: false,
+            read: false,
+            starred: false,
+            important: false,
+            attachment: false,
+        };
         for token in raw.split_whitespace() {
             let lower = token.to_lowercase();
             if lower == "is:unread" || lower == "is:未讀" {
                 parsed.unread = true;
+            } else if lower == "is:read" || lower == "is:已讀" {
+                parsed.read = true;
             } else if lower == "is:starred" || lower == "is:星號" {
                 parsed.starred = true;
+            } else if lower == "is:important" || lower == "is:重要" {
+                parsed.important = true;
             } else if lower == "has:attachment" || lower == "has:附件" {
                 parsed.attachment = true;
             } else if let Some(v) = lower.strip_prefix("from:") {
                 if !v.is_empty() {
                     parsed.from = Some(v.to_string());
                 }
+            } else if let Some(v) = lower.strip_prefix("to:") {
+                if !v.is_empty() {
+                    parsed.to = Some(v.to_string());
+                }
+            } else if let Some(v) = lower.strip_prefix("subject:") {
+                if !v.is_empty() {
+                    parsed.subject = Some(v.to_string());
+                }
             } else if let Some(v) = lower.strip_prefix("label:") {
                 if !v.is_empty() {
                     parsed.label = Some(v.to_string());
+                }
+            } else if let Some(v) = lower.strip_prefix("category:") {
+                if !v.is_empty() {
+                    let mapped = match v {
+                        "主要" => "primary",
+                        "通知" => "updates",
+                        "社交" => "social",
+                        other => other,
+                    };
+                    parsed.category = Some(mapped.to_string());
                 }
             } else if lower.starts_with("is:") || lower.starts_with("has:") {
                 // Unknown operator: ignore instead of making the search impossible.
@@ -1515,7 +1592,17 @@ impl ParsedSearch {
     }
 
     fn is_empty(&self) -> bool {
-        self.terms.is_empty() && self.from.is_none() && self.label.is_none() && !self.unread && !self.starred && !self.attachment
+        self.terms.is_empty()
+            && self.from.is_none()
+            && self.to.is_none()
+            && self.subject.is_none()
+            && self.label.is_none()
+            && self.category.is_none()
+            && !self.unread
+            && !self.read
+            && !self.starred
+            && !self.important
+            && !self.attachment
     }
 
     fn matches(&self, email: &Email) -> bool {
@@ -1525,7 +1612,13 @@ impl ParsedSearch {
         if self.unread && email.read {
             return false;
         }
+        if self.read && !email.read {
+            return false;
+        }
         if self.starred && !email.starred {
+            return false;
+        }
+        if self.important && !email.important {
             return false;
         }
         if self.attachment && email.attachments.is_empty() {
@@ -1534,6 +1627,29 @@ impl ParsedSearch {
         if let Some(from) = &self.from {
             let hay = format!("{} {}", email.from.name, email.from.email).to_lowercase();
             if !hay.contains(from) {
+                return false;
+            }
+        }
+        if let Some(to) = &self.to {
+            let hay = email
+                .to
+                .iter()
+                .chain(email.cc.iter())
+                .map(|c| format!("{} {}", c.name, c.email))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !hay.contains(to) {
+                return false;
+            }
+        }
+        if let Some(subject) = &self.subject {
+            if !email.subject.to_lowercase().contains(subject) {
+                return false;
+            }
+        }
+        if let Some(category) = &self.category {
+            if email.category.to_lowercase() != *category {
                 return false;
             }
         }
@@ -1735,6 +1851,107 @@ mod tests {
         assert!(inbox_deploy.from.email.contains("lucas"));
         let sent_deploy = sent.iter().find(|t| t.id == "t-deploy").unwrap();
         assert!(sent_deploy.from.is_me());
+    }
+
+    #[test]
+    fn category_filter_folder_scoped_ids_and_search_operators() {
+        let (_dir, store) = test_store();
+
+        // Category tabs filter the catalog end-to-end.
+        let primary = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            category: Some("primary".into()),
+            ..Default::default()
+        });
+        let updates = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            category: Some("updates".into()),
+            ..Default::default()
+        });
+        let social = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            category: Some("social".into()),
+            ..Default::default()
+        });
+        assert!(!primary.is_empty() && !updates.is_empty(), "seed should populate primary and updates");
+        assert!(primary.iter().all(|t| t.category == "primary"));
+        assert!(updates.iter().all(|t| t.category == "updates"));
+        assert!(social.iter().all(|t| t.category == "social"));
+        let combined = primary.len() + updates.len() + social.len();
+        let inbox = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
+        assert_eq!(combined, inbox.len(), "every inbox thread belongs to exactly one category");
+
+        // Bulk ids only cover messages matched by the current folder view.
+        let sent = store.list_threads(&ThreadQuery { folder: Some("sent".into()), ..Default::default() });
+        let deploy = store.get_thread("t-deploy").unwrap();
+        let inbox_deploy = inbox.iter().find(|t| t.id == "t-deploy").unwrap();
+        let sent_deploy = sent.iter().find(|t| t.id == "t-deploy").unwrap();
+        assert!(!inbox_deploy.email_ids.is_empty());
+        assert!(!sent_deploy.email_ids.is_empty());
+        assert!(inbox_deploy.email_ids.iter().all(|id| deploy
+            .messages
+            .iter()
+            .any(|m| &m.id == id && m.folder == "inbox")));
+        assert!(sent_deploy.email_ids.iter().all(|id| deploy
+            .messages
+            .iter()
+            .any(|m| &m.id == id && m.folder == "sent")));
+        assert!(inbox_deploy.email_ids.iter().all(|id| !sent_deploy.email_ids.contains(id)));
+
+        // Deleting a reply draft from Drafts removes only the draft, never the conversation.
+        let draft = store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec!["Maya Chen <maya@northstar.studio>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Re: Q4 設計衝刺回顧與下一步".into(),
+                body_md: "先存草稿".into(),
+                reply_to_thread_id: Some("t-q4-review".into()),
+                attachment_ids: None,
+            })
+            .unwrap();
+        let drafts = store.list_threads(&ThreadQuery { folder: Some("drafts".into()), ..Default::default() });
+        let draft_thread = drafts.iter().find(|t| t.id == "t-q4-review").unwrap();
+        assert_eq!(draft_thread.email_ids, vec![draft.id.clone()]);
+        let before = store.get_thread("t-q4-review").unwrap().messages.len();
+        store
+            .bulk(BulkRequest { ids: draft_thread.email_ids.clone(), action: "delete".into(), label: None })
+            .unwrap();
+        let after = store.get_thread("t-q4-review").unwrap().messages.len();
+        assert_eq!(after, before - 1);
+        assert!(after >= 2);
+        assert!(store.get_thread("t-q4-review").unwrap().messages.iter().all(|m| m.id != draft.id));
+
+        // Search operators.
+        let by_subject = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("subject:設計 is:read".into()),
+            ..Default::default()
+        });
+        assert!(by_subject.iter().all(|t| t.subject.contains("設計")));
+        assert!(by_subject.iter().all(|t| !t.unread));
+        let by_to = store.list_threads(&ThreadQuery {
+            folder: Some("sent".into()),
+            q: Some("to:northstar".into()),
+            ..Default::default()
+        });
+        assert!(!by_to.is_empty());
+        assert!(by_to.iter().all(|t| {
+            store.get_thread(&t.id).unwrap().messages.iter().any(|m| {
+                m.to
+                    .iter()
+                    .chain(m.cc.iter())
+                    .any(|c| format!("{} {}", c.name, c.email).to_lowercase().contains("northstar"))
+            })
+        }));
+        let by_category = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            q: Some("category:updates".into()),
+            ..Default::default()
+        });
+        assert!(!by_category.is_empty());
+        assert!(by_category.iter().all(|t| t.category == "updates"));
     }
 
     #[test]

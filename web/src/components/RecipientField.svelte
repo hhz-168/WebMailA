@@ -80,8 +80,10 @@
   }
 
   function commit(raw?: string): boolean {
-    const text = (raw ?? inputValue).trim().replace(/[,;]+$/g, '')
+    const text = (raw ?? inputValue).trim().replace(/^[,;\s]+|[,;\s]+$/g, '')
     if (!text) return true
+    // Support pasting / typing several addresses separated by commas, semicolons or newlines.
+    if (/[,;\n\r]/.test(text)) return commitMany(text)
     const parsed = parseRecipient(text)
     if (!parsed) {
       error = '請輸入完整的 Email，或從建議名單中挑選'
@@ -100,6 +102,53 @@
     activeIndex = -1
     onchange?.()
     return true
+  }
+
+  function commitMany(raw: string): boolean {
+    const parts = raw
+      .split(/[,;\n\r]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+    if (parts.length === 0) {
+      inputValue = ''
+      error = ''
+      return true
+    }
+    const seen = new Set(recipients.map(emailOf))
+    const additions: string[] = []
+    const invalid: string[] = []
+    for (const part of parts) {
+      const parsed = parseRecipient(part)
+      if (!parsed) {
+        invalid.push(part)
+        continue
+      }
+      const key = parsed.email.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      additions.push(parsed.name ? `${parsed.name} <${parsed.email}>` : parsed.email)
+    }
+    if (additions.length > 0) {
+      recipients = [...recipients, ...additions]
+      onchange?.()
+    }
+    activeIndex = -1
+    if (invalid.length > 0) {
+      inputValue = invalid.join(', ')
+      error = `無法辨識收件人：${invalid[0]}`
+      return false
+    }
+    inputValue = ''
+    error = ''
+    return true
+  }
+
+  function handlePaste(event: ClipboardEvent) {
+    const text = event.clipboardData?.getData('text/plain') ?? ''
+    if (!text || !/[,;\n\r]/.test(text)) return
+    event.preventDefault()
+    commitMany(`${inputValue} ${text}`)
+    inputEl?.focus()
   }
 
   function pick(c: Contact) {
@@ -223,6 +272,7 @@
       bind:value={inputValue}
       oninput={onInput}
       onkeydown={handleKeydown}
+      onpaste={handlePaste}
       onfocus={handleFocus}
       onblur={handleBlur}
       type="text"

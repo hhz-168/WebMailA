@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import {
     Bold,
     Code,
@@ -23,6 +23,7 @@
     Send,
     SquarePen,
     Strikethrough,
+    Trash2,
     UploadCloud,
     X
   } from '@lucide/svelte'
@@ -45,7 +46,17 @@
 
   interface ComposeAttachment extends UploadInfo {
     previewUrl: string
+    /** True for staged uploads; false for attachments already committed to a draft. */
+    staged: boolean
   }
+
+  interface OfficeTarget {
+    uploadId: string | null
+    emailId: string | null
+    attachment: Attachment | UploadInfo
+  }
+
+  const AUTO_SAVE_MS = 12_000
 
   interface Props {
     mode: ComposeMode
@@ -98,7 +109,8 @@
   let uploading = $state(0)
   let dragOver = $state(false)
   let previewAtt = $state<ComposeAttachment | null>(null)
-  let officePreviewAtt = $state<ComposeAttachment | null>(null)
+  let officeTarget = $state<OfficeTarget | null>(null)
+  let autoSaveTimer: ReturnType<typeof setTimeout> | undefined
 
   // ----- WYSIWYG editor state -----
   let sourceMode = $state(false)
@@ -128,9 +140,18 @@
       size: a.size,
       kind: a.kind,
       office: a.office,
+      staged: false,
       previewUrl: incomingDraftId ? attachmentUrl(incomingDraftId, a.id) : apiUrl(`/api/uploads/${a.id}`)
     }))
   )
+
+  // Snapshots used to detect edits after a save/auto-save; compared with current fields.
+  let baselineTo = [...initialTo]
+  let baselineCc = [...initialCc]
+  let baselineBcc = [...initialBcc]
+  let baselineSubject = initialSubject
+  let baselineBody = initialBody
+  let baselineAttachmentKey = initialAttachments.map((a) => a.id).join('|')
 
   let fileInput: HTMLInputElement | undefined = $state()
   let imageInput: HTMLInputElement | undefined = $state()
@@ -152,9 +173,44 @@
 
   const submitHint = $derived(`${MOD_KEY} ↵`)
 
+  function snapshotBaseline() {
+    baselineTo = [...to]
+    baselineCc = [...cc]
+    baselineBcc = [...bcc]
+    baselineSubject = subject
+    baselineBody = bodyMd
+    baselineAttachmentKey = attachments.map((a) => a.id).join('|')
+    touched = false
+  }
+
+  function hasContent(): boolean {
+    return (
+      to.length > 0 ||
+      subject.trim().length > 0 ||
+      bodyMd.trim().length > 0 ||
+      attachments.length > 0
+    )
+  }
+
+  function scheduleAutoSave() {
+    if (autoSaveTimer) clearTimeout(autoSaveTimer)
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = undefined
+      void autoSaveDraft()
+    }, AUTO_SAVE_MS)
+  }
+
+  async function autoSaveDraft() {
+    if (saving || sending || closing || uploading > 0) return
+    if (!sourceMode) syncFromEditor({ mark: false })
+    if (!hasContent() || !isDirty()) return
+    await saveDraft({ silent: true })
+  }
+
   function markTouched() {
     touched = true
     errorMessage = ''
+    scheduleAutoSave()
   }
 
   // ---------- WYSIWYG helpers ----------
@@ -215,6 +271,20 @@
     const range = document.createRange()
     range.selectNodeContents(editorEl)
     range.collapse(false)
+    sel.removeAllRanges()
+    sel.addRange(range)
+    savedRange = range.cloneRange()
+  }
+
+  /** Replies and forwards write above the quoted conversation, like Gmail/Hotmail. */
+  function placeCaretAtStart() {
+    if (!editorEl) return
+    editorEl.focus()
+    const sel = window.getSelection()
+    if (!sel) return
+    const range = document.createRange()
+    range.setStart(editorEl, 0)
+    range.collapse(true)
     sel.removeAllRanges()
     sel.addRange(range)
     savedRange = range.cloneRange()
@@ -551,7 +621,7 @@
     for (const file of list) {
       try {
         const info = await uploadAttachment(file)
-        const item: ComposeAttachment = { ...info, previewUrl: uploadUrl(info.id) }
+        const item: ComposeAttachment = { ...info, staged: true, previewUrl: uploadUrl(info.id) }
         attachments = [...attachments, item]
         const inline = mode === 'inline' || (mode === 'auto' && isImageFile(file))
         if (inline) {
@@ -769,9 +839,11 @@
     saving = true
     errorMessage = ''
     try {
-      if (toField) await toField.flush()
-      if (showCc && ccField) await ccField.flush()
-      if (showBcc && bccField) await bccField.flush()
+      if (!options?.silent) {
+        if (toField) await toField.flush()
+        if (showCc && ccField) await ccField.flush()
+        if (showBcc && bccField) await bccField.flush()
+      }
       const saved = await api.saveDraft({
         id: draftId,
         to,
@@ -783,7 +855,11 @@
         attachmentIds: attachments.map((a) => a.id)
       })
       draftId = saved.id
-      touched = false
+      snapshotBaseline()
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer)
+        autoSaveTimer = undefined
+      }
       saving = false
       if (!options?.silent) {
         pushToast('草稿已儲存', 'success', '草稿以 Markdown 存放於「草稿」資料夾')
@@ -802,29 +878,33 @@
 
   function isDirty(): boolean {
     if (touched) return true
-    if (to.join() !== initialTo.join()) return true
-    if (cc.join() !== initialCc.join()) return true
-    if (bcc.join() !== initialBcc.join()) return true
-    if (subject !== initialSubject) return true
-    if (bodyMd !== initialBody) return true
-    if (attachments.map((a) => a.id).join('|') !== initialAttachments.map((a) => a.id).join('|')) return true
+    if (to.join() !== baselineTo.join()) return true
+    if (cc.join() !== baselineCc.join()) return true
+    if (bcc.join() !== baselineBcc.join()) return true
+    if (subject !== baselineSubject) return true
+    if (bodyMd !== baselineBody) return true
+    if (attachments.map((a) => a.id).join('|') !== baselineAttachmentKey) return true
     return false
   }
 
   async function requestClose() {
     if (sending || closing) return
     if (!sourceMode) syncFromEditor({ mark: false })
-    const hasContent = to.length > 0 || subject.trim().length > 0 || bodyMd.trim().length > 0
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer)
+      autoSaveTimer = undefined
+    }
+    const content = hasContent()
     if (draftId) {
-      if (isDirty() && hasContent) {
+      if (isDirty() && content) {
         await saveDraft({ silent: true, closeAfter: true })
       } else {
         closing = true
-        onClosed({ draftSaved: false })
+        onClosed({ draftSaved: true })
       }
       return
     }
-    if (isDirty() && hasContent) {
+    if (isDirty() && content) {
       const ok = await saveDraft({ silent: true, closeAfter: false })
       if (ok) {
         closing = true
@@ -837,16 +917,35 @@
     onClosed({ draftSaved: false })
   }
 
-  function discardDraft() {
-    if (sending || closing) return
-    if (confirm('確定要捨棄這封草稿嗎？已儲存的草稿不會被刪除，但這次的修改會遺失。')) {
-      closing = true
-      onClosed({ draftSaved: false })
+  async function discardDraft() {
+    if (sending || closing || saving) return
+    const savedDraft = Boolean(draftId)
+    const message = savedDraft
+      ? '確定要捨棄這封草稿嗎？草稿會從「草稿」資料夾移除，無法復原。'
+      : '確定要捨棄這封尚未寄出的郵件嗎？'
+    if (!confirm(message)) return
+    if (draftId) {
+      saving = true
+      try {
+        await api.bulk([draftId], 'delete')
+      } catch (err) {
+        saving = false
+        errorMessage = (err as Error).message || '無法刪除草稿'
+        return
+      }
+      saving = false
     }
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer)
+      autoSaveTimer = undefined
+    }
+    closing = true
+    if (savedDraft) pushToast('草稿已捨棄', 'info')
+    onClosed({ draftSaved: savedDraft })
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (previewAtt || officePreviewAtt) return
+    if (previewAtt || officeTarget) return
     const mod = event.metaKey || event.ctrlKey
     if (mod && event.key === 'Enter') {
       event.preventDefault()
@@ -868,16 +967,27 @@
   onMount(() => {
     if (editorEl) {
       editorEl.innerHTML = markdownToEditorHtml(bodyMd)
-      editorEmpty = !bodyMd.trim()
+      // Normalize the initial Markdown so a pristine reply/forward does not look "dirty".
+      const normalized = editorHtmlToMarkdown(editorEl)
+      bodyMd = normalized
+      baselineBody = normalized
+      editorEmpty = !normalized.trim()
     }
-    if (mode === 'reply' || mode === 'replyAll') {
-      void tick().then(() => placeCaretAtEnd())
+    if (mode === 'reply' || mode === 'replyAll' || mode === 'forward') {
+      void tick().then(() => placeCaretAtStart())
     }
     const onSelectionChange = () => {
       if (document.activeElement === editorEl) refreshFormatState()
     }
     document.addEventListener('selectionchange', onSelectionChange)
-    return () => document.removeEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      if (autoSaveTimer) clearTimeout(autoSaveTimer)
+    }
+  })
+
+  onDestroy(() => {
+    if (autoSaveTimer) clearTimeout(autoSaveTimer)
   })
 </script>
 
@@ -915,6 +1025,16 @@
         </div>
       </div>
       <div class="compose-head-actions">
+        <button
+          type="button"
+          class="head-btn"
+          onclick={() => void discardDraft()}
+          disabled={sending || saving || uploading > 0}
+          title="捨棄草稿"
+          aria-label="捨棄草稿"
+        >
+          <Trash2 size={15} />
+        </button>
         <button
           type="button"
           class="head-btn"
@@ -1211,7 +1331,11 @@
                 class="attachment-office"
                 onclick={() => {
                   previewAtt = null
-                  officePreviewAtt = att
+                  officeTarget = {
+                    uploadId: att.staged ? att.id : null,
+                    emailId: att.staged ? null : draftId,
+                    attachment: att
+                  }
                 }}
                 aria-label={`以 OnlyOffice 檢視 ${att.name}`}
                 title="以 OnlyOffice 檢視（唯讀）"
@@ -1224,7 +1348,7 @@
                 type="button"
                 class="attachment-view"
                 onclick={() => {
-                  officePreviewAtt = null
+                  officeTarget = null
                   previewAtt = att
                 }}
                 aria-label={`檢視 ${att.name}`}
@@ -1271,7 +1395,7 @@
       <div class="foot-right">
         <span class="char-count">{bodyMd.length} 字</span>
         {#if draftId}
-          <button type="button" class="text-btn danger" onclick={discardDraft} disabled={sending || closing}>捨棄修改</button>
+          <button type="button" class="text-btn danger" onclick={discardDraft} disabled={sending || closing || saving}>捨棄草稿</button>
         {:else}
           <button type="button" class="text-btn" onclick={() => void requestClose()} disabled={sending || closing}>關閉</button>
         {/if}
@@ -1281,30 +1405,37 @@
 </div>
 
 {#if previewAtt}
+  {@const previewStaged = previewAtt.staged}
   {#key previewAtt.id}
     <AttachmentViewerModal
       attachment={previewAtt}
       url={previewAtt.previewUrl}
       downloadUrl={`${previewAtt.previewUrl}${previewAtt.previewUrl.includes('?') ? '&' : '?'}download=1`}
-      uploadId={previewAtt.id}
+      emailId={previewStaged ? null : draftId}
+      uploadId={previewStaged ? previewAtt.id : null}
       appInfo={appInfo}
+      onOpenOffice={(emailId, att) => {
+        previewAtt = null
+        officeTarget = { uploadId: null, emailId, attachment: att }
+      }}
       onOpenUploadOffice={(att) => {
         previewAtt = null
-        officePreviewAtt = att as ComposeAttachment
+        officeTarget = { uploadId: att.id, emailId: null, attachment: att }
       }}
       onClose={() => (previewAtt = null)}
     />
   {/key}
 {/if}
 
-{#if officePreviewAtt && appInfo}
-  {#key officePreviewAtt.id}
+{#if officeTarget && appInfo}
+  {#key `${officeTarget.emailId ?? ''}:${officeTarget.uploadId ?? ''}:${officeTarget.attachment.id}`}
     <OnlyOfficeModal
-      uploadId={officePreviewAtt.id}
-      attachment={officePreviewAtt}
+      emailId={officeTarget.emailId}
+      uploadId={officeTarget.uploadId}
+      attachment={officeTarget.attachment}
       mode="view"
       appInfo={appInfo}
-      onClose={() => (officePreviewAtt = null)}
+      onClose={() => (officeTarget = null)}
     />
   {/key}
 {/if}

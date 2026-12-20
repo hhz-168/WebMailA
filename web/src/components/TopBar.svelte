@@ -55,7 +55,14 @@
         bind:this={inputEl}
         type="text"
         bind:value={searchQuery}
-        placeholder="搜尋郵件、寄件人、標籤…  試試 is:unread from:maya"
+        onkeydown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            if (searchQuery) searchQuery = ''
+            else inputEl?.blur()
+          }
+        }}
+        placeholder="搜尋所有郵件、寄件人、標籤…  試試 is:unread from:maya"
         aria-label="搜尋郵件"
         autocomplete="off"
         spellcheck="false"

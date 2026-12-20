@@ -70,7 +70,6 @@
       title: '重新整理信箱',
       subtitle: '重新載入資料夾、聯絡人與統計',
       icon: RefreshCw,
-      hint: 'R',
       run: onRefresh
     },
     {

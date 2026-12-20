@@ -55,6 +55,20 @@ describe('computeVirtualWindow', () => {
     expect(win.totalHeight).toBe(25 * 110 - 10)
   })
 
+  it('renders the tail instead of an empty window when scrollTop is stale', () => {
+    const win = computeVirtualWindow({
+      scrollTop: 50_000,
+      viewportHeight: 400,
+      itemHeight: 100,
+      gap: 10,
+      itemCount: 12,
+      overscan: 1
+    })
+    expect(win.end).toBe(12)
+    expect(win.start).toBeLessThan(12)
+    expect(win.end - win.start).toBeGreaterThan(0)
+  })
+
   it('handles negative scroll positions and fractional gaps safely', () => {
     const win = computeVirtualWindow({ scrollTop: -200, viewportHeight: 250, itemHeight: 80.5, itemCount: 40, gap: 9.5, overscan: 1 })
     expect(win.start).toBe(0)

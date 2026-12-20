@@ -60,6 +60,10 @@ export async function openExternal(url: string): Promise<void> {
       console.error('[webmaila] open_external failed', err)
     }
   }
+  if (/^mailto:/i.test(url)) {
+    window.location.href = url
+    return
+  }
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
@@ -220,6 +224,7 @@ export const api = {
     if (params.q && params.q.trim()) qs.set('q', params.q.trim())
     if (params.view && params.view !== 'all') qs.set('view', params.view)
     if (params.sort) qs.set('sort', params.sort)
+    if (params.category && params.category !== 'all') qs.set('category', params.category)
     return request<ThreadSummary[]>(`/api/threads?${qs.toString()}`, { signal })
   },
 

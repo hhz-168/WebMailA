@@ -113,6 +113,11 @@
   let selectAllEl: HTMLInputElement | undefined = $state()
 
   const count = $derived(threads.length)
+  const isTrashLike = $derived(folder === 'trash' || folder === 'junk')
+  const isDraftsFolder = $derived(folder === 'drafts')
+  const isOutgoing = $derived(folder === 'sent' || folder === 'drafts')
+  const isArchiveFolder = $derived(folder === 'archive')
+  const showCategoryTabs = $derived(!labelId && (folder === 'inbox' || folder === 'all'))
   const labelInfo = $derived(labelId ? labels.find((l) => l.id === labelId) ?? null : null)
   const headerTitle = $derived(query.trim() ? '搜尋結果' : labelInfo ? labelInfo.name : folderLabel(folder))
   const hasActiveFilter = $derived(Boolean(query.trim()) || viewFilter !== 'all' || categoryFilter !== 'all')
@@ -308,7 +313,7 @@
   }
 
   function quickTrash(thread: ThreadSummary) {
-    onQuickAction(thread, folder === 'trash' ? 'delete' : 'trash')
+    onQuickAction(thread, isTrashLike || isDraftsFolder ? 'delete' : 'trash')
   }
 </script>
 
@@ -331,20 +336,22 @@
         <h1 class="list-title">{headerTitle}</h1>
         <span class="title-count">{count}</span>
       </div>
-      <div class="category-tabs" role="tablist" aria-label="郵件分類">
-        {#each ['all', 'primary', 'updates', 'social'] as const as cat (cat)}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={categoryFilter === cat}
-            class:active={categoryFilter === cat}
-            onclick={() => onCategoryChange(cat)}
-            title={cat === 'all' ? '顯示所有分類' : `只顯示「${CATEGORY_META[cat].label}」`}
-          >
-            {cat === 'all' ? '全部' : CATEGORY_META[cat].label}
-          </button>
-        {/each}
-      </div>
+      {#if showCategoryTabs}
+        <div class="category-tabs" role="tablist" aria-label="郵件分類">
+          {#each ['all', 'primary', 'updates', 'social'] as const as cat (cat)}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={categoryFilter === cat}
+              class:active={categoryFilter === cat}
+              onclick={() => onCategoryChange(cat)}
+              title={cat === 'all' ? '顯示所有分類' : `只顯示「${CATEGORY_META[cat].label}」`}
+            >
+              {cat === 'all' ? '全部' : CATEGORY_META[cat].label}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
 
     <div class="header-row-filters">
@@ -565,17 +572,60 @@
                     <div class="row-thumb">
                       <LazyImage src={mediaUrl(thread.cover, 176, 112)} alt={coverAlt(thread)} />
                       <div class="thumb-actions" onclick={stop}>
-                        {#if folder === 'trash' || folder === 'junk'}
+                        {#if isTrashLike}
                           <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="還原至收件匣" aria-label="還原至收件匣">
                             <RotateCcw size={14} />
                           </button>
-                          <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title={folder === 'trash' ? '永久刪除' : '刪除'} aria-label="刪除">
+                          <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title="永久刪除" aria-label="永久刪除">
                             <Trash2 size={14} />
                           </button>
                         {:else}
-                          <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'archive')} title="封存 (E)" aria-label="封存">
-                            <Archive size={14} />
+                          {#if !isOutgoing}
+                            {#if isArchiveFolder}
+                              <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="移回收件匣" aria-label="移回收件匣">
+                                <RotateCcw size={14} />
+                              </button>
+                            {:else}
+                              <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'archive')} title="封存 (E)" aria-label="封存">
+                                <Archive size={14} />
+                              </button>
+                            {/if}
+                            <button
+                              type="button"
+                              class="mini-action"
+                              onclick={() => onQuickAction(thread, unread ? 'markRead' : 'markUnread')}
+                              title={unread ? '標示為已讀' : '標示為未讀'}
+                              aria-label={unread ? '標示為已讀' : '標示為未讀'}
+                            >
+                              {#if unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
+                            </button>
+                          {/if}
+                          <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title={isDraftsFolder ? '刪除草稿' : '刪除 (#)'} aria-label={isDraftsFolder ? '刪除草稿' : '刪除'}>
+                            <Trash2 size={14} />
                           </button>
+                        {/if}
+                      </div>
+                    </div>
+                  {:else}
+                    <div class="inline-actions" onclick={stop}>
+                      {#if isTrashLike}
+                        <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="還原至收件匣" aria-label="還原至收件匣">
+                          <RotateCcw size={14} />
+                        </button>
+                        <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title="永久刪除" aria-label="永久刪除">
+                          <Trash2 size={14} />
+                        </button>
+                      {:else}
+                        {#if !isOutgoing}
+                          {#if isArchiveFolder}
+                            <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="移回收件匣" aria-label="移回收件匣">
+                              <RotateCcw size={14} />
+                            </button>
+                          {:else}
+                            <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'archive')} title="封存 (E)" aria-label="封存">
+                              <Archive size={14} />
+                            </button>
+                          {/if}
                           <button
                             type="button"
                             class="mini-action"
@@ -585,35 +635,8 @@
                           >
                             {#if unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
                           </button>
-                          <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title="刪除 (#)" aria-label="刪除">
-                            <Trash2 size={14} />
-                          </button>
                         {/if}
-                      </div>
-                    </div>
-                  {:else}
-                    <div class="inline-actions" onclick={stop}>
-                      {#if folder === 'trash' || folder === 'junk'}
-                        <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="還原至收件匣" aria-label="還原至收件匣">
-                          <RotateCcw size={14} />
-                        </button>
-                        <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title={folder === 'trash' ? '永久刪除' : '刪除'} aria-label="刪除">
-                          <Trash2 size={14} />
-                        </button>
-                      {:else}
-                        <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'archive')} title="封存 (E)" aria-label="封存">
-                          <Archive size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-action"
-                          onclick={() => onQuickAction(thread, unread ? 'markRead' : 'markUnread')}
-                          title={unread ? '標示為已讀' : '標示為未讀'}
-                          aria-label={unread ? '標示為已讀' : '標示為未讀'}
-                        >
-                          {#if unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
-                        </button>
-                        <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title="刪除 (#)" aria-label="刪除">
+                        <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title={isDraftsFolder ? '刪除草稿' : '刪除 (#)'} aria-label={isDraftsFolder ? '刪除草稿' : '刪除'}>
                           <Trash2 size={14} />
                         </button>
                       {/if}

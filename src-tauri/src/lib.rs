@@ -41,8 +41,9 @@ fn data_dir_hint() -> String {
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err("只允許開啟 http 或 https 連結".to_string());
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
+        return Err("只允許開啟 http、https 或 mailto 連結".to_string());
     }
     if trimmed.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err("連結包含不允許的字元".to_string());
