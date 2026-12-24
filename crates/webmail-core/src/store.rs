@@ -1,3 +1,4 @@
+use crate::keywords::{decode_label_keyword, encode_label_keyword, thunderbird_keyword_for_name, thunderbird_label};
 use crate::mailio::IncomingMessage;
 use crate::markdown::{make_snippet, render_email_markdown};
 use crate::model::*;
@@ -86,6 +87,122 @@ struct PersistedState {
     /// special-use move targets). Refreshed on discovery and every sync.
     #[serde(default)]
     server_folders: Vec<ServerFolderDef>,
+    /// Flag/keyword changes made locally that still have to be written
+    /// back to the IMAP server (local-first; flushed on the next sync or
+    /// immediately after the action when the server is reachable).
+    #[serde(default)]
+    pending_flag_ops: Vec<PendingFlagOp>,
+    /// Whether the IMAP server accepts custom keywords for label sync:
+    /// `None` = not probed yet, `Some(false)` = PERMANENTFLAGS has no
+    /// `\\*` (e.g. Gmail) or a keyword STORE was rejected, so labels
+    /// stay local-only. Read/star (\\Seen/\\Flagged) sync regardless.
+    #[serde(default)]
+    label_sync_supported: Option<bool>,
+    /// One-time migration: pre-keyword-sync local read/star/label state
+    /// has been pushed to the server, so server flags may now be treated
+    /// as authoritative without wiping labels applied before this feature.
+    #[serde(default)]
+    flags_migrated: bool,
+    /// Folders whose local flag state has been migration-pushed; the
+    /// global `flags_migrated` flips only once every checked folder is
+    /// covered, so a single-folder IDLE sync cannot mark migration done
+    /// while other folders still hold unpushed local labels.
+    #[serde(default)]
+    flags_migrated_folders: Vec<String>,
+}
+
+/// One queued flag write-back for a single message. Flags are wire names:
+/// `\\Seen`, `\\Flagged`, or keywords (`$WMA1-...`, `$label1`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingFlagOp {
+    pub email_id: String,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// Server-side flag state for one message, fetched during sync reconcile.
+#[derive(Clone, Debug)]
+pub struct ServerFlagEntry {
+    pub email_id: String,
+    pub seen: bool,
+    pub flagged: bool,
+    /// Custom keywords on the server copy (system flags excluded).
+    pub keywords: Vec<String>,
+}
+
+/// A keyword normalization write the sync layer should perform: the same
+/// label name exists on the server with a minority color variant.
+#[derive(Clone, Debug)]
+pub struct KeywordNormalizeOp {
+    pub email_id: String,
+    pub locations: Vec<ImapLocation>,
+    pub add: String,
+    pub remove: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FlagApplyReport {
+    /// Messages whose read/star/labels changed locally.
+    pub changed: usize,
+    pub normalize_ops: Vec<KeywordNormalizeOp>,
+}
+
+/// Queue (merge) a flag change for later server write-back. Local-only
+/// mail (demo/drafts/remote-deleted, no server location) never queues;
+/// keyword ops are dropped when the server is known not to support them.
+fn queue_flag_op(
+    state: &mut PersistedState,
+    email_id: &str,
+    has_locations: bool,
+    remote_deleted: bool,
+    add: &[String],
+    remove: &[String],
+) {
+    if !has_locations || remote_deleted {
+        return;
+    }
+    let keywords_supported = state.label_sync_supported != Some(false);
+    let keep = |flags: &[String]| -> Vec<String> {
+        flags
+            .iter()
+            .filter(|f| f.starts_with('\\') || keywords_supported)
+            .cloned()
+            .collect()
+    };
+    let add = keep(add);
+    let remove = keep(remove);
+    if add.is_empty() && remove.is_empty() {
+        return;
+    }
+    let op = match state.pending_flag_ops.iter_mut().find(|op| op.email_id == email_id) {
+        Some(op) => op,
+        None => {
+            state.pending_flag_ops.push(PendingFlagOp {
+                email_id: email_id.to_string(),
+                add: Vec::new(),
+                remove: Vec::new(),
+            });
+            state.pending_flag_ops.last_mut().unwrap()
+        }
+    };
+    for flag in add {
+        op.remove.retain(|f| f != &flag);
+        if !op.add.contains(&flag) {
+            op.add.push(flag);
+        }
+    }
+    for flag in remove {
+        op.add.retain(|f| f != &flag);
+        if !op.remove.contains(&flag) {
+            op.remove.push(flag);
+        }
+    }
+    if op.add.is_empty() && op.remove.is_empty() {
+        state.pending_flag_ops.retain(|op| op.email_id != email_id);
+    }
 }
 
 
@@ -219,7 +336,7 @@ impl Store {
             vault_dir,
             index_path,
             settings_path,
-            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![], labels: None, server_folders: Vec::new() }),
+            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![], labels: None, server_folders: Vec::new(), pending_flag_ops: Vec::new(), label_sync_supported: None, flags_migrated: false, flags_migrated_folders: Vec::new() }),
             settings: RwLock::new(loaded_settings),
             version: AtomicU64::new(0),
             list_cache: RwLock::new(None),
@@ -232,6 +349,7 @@ impl Store {
             let persisted: PersistedState = serde_json::from_slice(&raw)?;
             *store.state.write().unwrap() = persisted;
             store.migrate_labels()?;
+            store.migrate_locations()?;
             store.heal_markdown_files()?;
         } else {
             store.seed_initial()?;
@@ -252,7 +370,7 @@ impl Store {
         for email in &output.emails {
             self.write_md(email)?;
         }
-        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails, labels: Some(preset_label_defs()), server_folders: Vec::new() };
+        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails, labels: Some(preset_label_defs()), server_folders: Vec::new(), pending_flag_ops: Vec::new(), label_sync_supported: None, flags_migrated: false, flags_migrated_folders: Vec::new() };
         self.persist(&persisted)?;
         *self.state.write().unwrap() = persisted;
         Ok(())
@@ -282,6 +400,30 @@ impl Store {
         self.persist_locked(&state)
     }
 
+    /// Mail synced before multi-folder support recorded only
+    /// imap_uid/imap_folder; backfill the locations list so moves and
+    /// flag/label write-back cover those messages too.
+    fn migrate_locations(&self) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        let mut changed = false;
+        for email in state.emails.iter_mut() {
+            if email.imap_locations.is_empty() {
+                if let (Some(uid), Some(folder)) = (email.imap_uid, email.imap_folder.clone()) {
+                    email.imap_locations.push(ImapLocation {
+                        folder,
+                        uid: Some(uid),
+                        uid_validity: email.uid_validity,
+                    });
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist_locked(&state)?;
+        }
+        Ok(())
+    }
+
     fn label_info(state: &PersistedState, def: &LabelDef) -> LabelInfo {
         let mut all_threads: HashSet<&str> = HashSet::new();
         let mut unread_threads: HashSet<&str> = HashSet::new();
@@ -301,6 +443,7 @@ impl Store {
             color: def.color.clone(),
             total: all_threads.len() as u64,
             unread: unread_threads.len() as u64,
+            sync_error: None,
         }
     }
 
@@ -316,14 +459,39 @@ impl Store {
     }
 
     /// Rename / recolor. Emails reference the stable id, so no mail file is
-    /// rewritten; only the definition changes.
+    /// rewritten; only the definition changes. On the server the keyword
+    /// encodes name+color, so every mounted message gets a queued
+    /// old-keyword -> new-keyword rewrite (batched by UID set at flush).
     pub fn update_label(&self, id: &str, req: LabelRequest) -> Result<LabelInfo, StoreError> {
         let mut state = self.state.write().unwrap();
         let existing = label_defs(&state).to_vec();
-        if !existing.iter().any(|l| l.id == id) {
-            return Err(StoreError::Invalid("找不到這個標籤".into()));
-        }
+        let old = existing
+            .iter()
+            .find(|l| l.id == id)
+            .cloned()
+            .ok_or_else(|| StoreError::Invalid("找不到這個標籤".into()))?;
         let (name, color) = validate_label(&req.name, &req.color, &existing, Some(id))?;
+        if old.name != name || old.color != color {
+            let old_kw = encode_label_keyword(&old.name, &old.color);
+            let new_kw = encode_label_keyword(&name, &color);
+            let mut remove = vec![old_kw];
+            // Renaming a Thunderbird-imported label must also drop the
+            // $labelN keyword, or sync would resurrect the old name.
+            if let Some(tb) = thunderbird_keyword_for_name(&old.name) {
+                if !old.name.eq_ignore_ascii_case(&name) {
+                    remove.push(tb.to_string());
+                }
+            }
+            let mounted: Vec<Email> = state
+                .emails
+                .iter()
+                .filter(|e| e.labels.iter().any(|l| l == id))
+                .cloned()
+                .collect();
+            for email in &mounted {
+                queue_flag_op(&mut state, &email.id, !email.imap_locations.is_empty(), email.remote_deleted, std::slice::from_ref(&new_kw), &remove);
+            }
+        }
         let defs = state.labels.get_or_insert_with(Vec::new);
         let def = defs.iter_mut().find(|l| l.id == id).unwrap();
         def.name = name;
@@ -338,6 +506,7 @@ impl Store {
     /// never deleted; affected counts let the UI explain the impact.
     pub fn delete_label(&self, id: &str) -> Result<LabelDeleteResult, StoreError> {
         let mut state = self.state.write().unwrap();
+        let deleted_def = label_defs(&state).iter().find(|l| l.id == id).cloned();
         let defs = state.labels.get_or_insert_with(Vec::new);
         let before = defs.len();
         defs.retain(|l| l.id != id);
@@ -359,11 +528,23 @@ impl Store {
         for email in &touched {
             self.write_md(email)?;
         }
+        // Remove the keyword from the server copies too, or the next sync
+        // would rebuild the label from the surviving keywords.
+        if let Some(def) = &deleted_def {
+            let mut remove = vec![encode_label_keyword(&def.name, &def.color)];
+            if let Some(tb) = thunderbird_keyword_for_name(&def.name) {
+                remove.push(tb.to_string());
+            }
+            for email in &touched {
+                queue_flag_op(&mut state, &email.id, !email.imap_locations.is_empty(), email.remote_deleted, &[], &remove);
+            }
+        }
         self.persist_locked(&state)?;
         Ok(LabelDeleteResult {
             id: id.to_string(),
             affected_emails,
             affected_threads: affected_threads.len(),
+            sync_error: None,
         })
     }
 
@@ -430,7 +611,28 @@ impl Store {
 
     pub fn update_settings(&self, update: &SettingsUpdate) -> Result<PublicSettings, StoreError> {
         let next = self.merge_settings_update(update)?;
-        let bytes = serde_json::to_vec_pretty(&next)?;
+        {
+            let current = self.settings.read().unwrap();
+            let account_changed = current.imap_host != next.imap_host
+                || current.login_username() != next.login_username();
+            drop(current);
+            if account_changed {
+                // Queued flag ops belong to the old account's messages;
+                // never replay them against a different server.
+                let mut state = self.state.write().unwrap();
+                state.pending_flag_ops.clear();
+                state.label_sync_supported = None;
+                state.flags_migrated = false;
+                state.flags_migrated_folders.clear();
+                self.persist_locked(&state)?;
+            }
+        }
+        self.persist_settings(&next)?;
+        Ok(PublicSettings::from(&next))
+    }
+
+    fn persist_settings(&self, next: &AccountSettings) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(next)?;
         fs::write(&self.settings_path, bytes)?;
         #[cfg(unix)]
         {
@@ -439,7 +641,75 @@ impl Store {
         }
         *self.settings.write().unwrap() = next.clone();
         self.version.fetch_add(1, AtomicOrdering::Relaxed);
-        Ok(PublicSettings::from(&next))
+        Ok(())
+    }
+
+    /// Add a server folder (wire name) to the sync checklist. Returns true
+    /// when it was newly added. Legacy empty checklist is materialized
+    /// first so adding one folder does not silently drop the others.
+    pub fn add_sync_folder(&self, wire_name: &str) -> Result<bool, StoreError> {
+        let mut next = self.settings();
+        let current = next.sync_folders();
+        if current.iter().any(|f| folder_names_equal(f, wire_name)) {
+            if next.imap_folders.is_empty() {
+                next.imap_folders = current;
+                self.persist_settings(&next.normalized())?;
+            }
+            return Ok(false);
+        }
+        next.imap_folders = current;
+        next.imap_folders.push(wire_name.to_string());
+        self.persist_settings(&next.normalized())?;
+        Ok(true)
+    }
+
+    /// Rewrite sync-checklist entries under a renamed folder prefix
+    /// (display paths; entries may be wire or display form).
+    pub fn rename_sync_folder_prefix(
+        &self,
+        old_display: &str,
+        new_display: &str,
+        delimiter: &str,
+    ) -> Result<(), StoreError> {
+        let mut next = self.settings();
+        let mut changed = false;
+        let entries: Vec<String> = next
+            .sync_folders()
+            .iter()
+            .map(|entry| {
+                let display = decode_modified_utf7(entry);
+                match rewrite_path_prefix(&display, old_display, new_display, delimiter) {
+                    Some(rewritten) => {
+                        changed = true;
+                        encode_modified_utf7(&rewritten)
+                    }
+                    None => entry.clone(),
+                }
+            })
+            .collect();
+        if changed || next.imap_folders.is_empty() {
+            next.imap_folders = entries;
+            self.persist_settings(&next.normalized())?;
+        }
+        Ok(())
+    }
+
+    /// Drop sync-checklist entries inside a deleted folder subtree.
+    pub fn remove_sync_folder_subtree(
+        &self,
+        display_path: &str,
+        delimiter: &str,
+    ) -> Result<(), StoreError> {
+        let mut next = self.settings();
+        let entries: Vec<String> = next
+            .sync_folders()
+            .into_iter()
+            .filter(|entry| {
+                !path_is_in_subtree(&decode_modified_utf7(entry), display_path, delimiter)
+            })
+            .collect();
+        next.imap_folders = entries;
+        self.persist_settings(&next.normalized())
     }
 
     // ------------------------------------------------------------------
@@ -539,6 +809,7 @@ impl Store {
                 custom: false,
                 delimiter: None,
                 selectable: true,
+                synced: false,
             }
         };
 
@@ -551,6 +822,26 @@ impl Store {
         folders.push(folder_info("archive", &|e| e.folder == "archive"));
         folders.push(folder_info("junk", &|e| e.folder == "junk"));
         folders.push(folder_info("trash", &|e| e.folder == "trash"));
+        // Attach server identity to the standard views so the UI can offer
+        // "move to…", "new subfolder" and drop targets for them too.
+        {
+            let sync_selected_early = self.settings.read().unwrap().sync_folders();
+            for info in folders.iter_mut() {
+                if let Some(def) = state
+                    .server_folders
+                    .iter()
+                    .find(|d| d.local_id == info.id && !is_custom_folder_id(&d.local_id))
+                {
+                    info.imap_name = Some(def.display_name.clone());
+                    info.special_use = def.special_use.clone();
+                    info.delimiter = def.delimiter.clone();
+                    info.selectable = def.selectable;
+                    info.synced = sync_selected_early
+                        .iter()
+                        .any(|f| folder_names_equal(f, &def.name));
+                }
+            }
+        }
         // Custom server folders that are selected for sync (or still hold
         // local mail), in discovery order.
         let sync_selected = self.settings.read().unwrap().sync_folders();
@@ -600,6 +891,7 @@ impl Store {
             // A parent that is not synced has no local view to open even
             // if the server would allow SELECT: tree node only.
             info.selectable = def.selectable && (selected || info.total > 0);
+            info.synced = selected;
             folders.push(info);
         }
 
@@ -1136,11 +1428,22 @@ impl Store {
         let mut updated = 0usize;
         let mut deleted: Vec<String> = Vec::new();
         let mut to_delete: HashSet<String> = HashSet::new();
-        let label_known = req
+        let label_def = req
             .label
             .as_deref()
-            .map(|label| label_defs(&state).iter().any(|d| d.id == label))
-            .unwrap_or(false);
+            .and_then(|label| label_defs(&state).iter().find(|d| d.id == label).cloned());
+        let label_known = label_def.is_some();
+        // Flag write-backs queued after the loop (state is borrowed here).
+        let mut flag_ops: Vec<(String, bool, bool, Vec<String>, Vec<String>)> = Vec::new();
+        let mut queue = |email: &Email, add: Vec<String>, remove: Vec<String>| {
+            flag_ops.push((
+                email.id.clone(),
+                !email.imap_locations.is_empty(),
+                email.remote_deleted,
+                add,
+                remove,
+            ));
+        };
 
         for email in state.emails.iter_mut() {
             if !ids.contains(email.id.as_str()) {
@@ -1148,22 +1451,34 @@ impl Store {
             }
             match req.action.as_str() {
                 "markRead" => {
-                    email.read = true;
+                    if !email.read {
+                        email.read = true;
+                        queue(email, vec!["\\Seen".to_string()], vec![]);
+                    }
                     self.write_md(email)?;
                     updated += 1;
                 }
                 "markUnread" => {
-                    email.read = false;
+                    if email.read {
+                        email.read = false;
+                        queue(email, vec![], vec!["\\Seen".to_string()]);
+                    }
                     self.write_md(email)?;
                     updated += 1;
                 }
                 "star" => {
-                    email.starred = true;
+                    if !email.starred {
+                        email.starred = true;
+                        queue(email, vec!["\\Flagged".to_string()], vec![]);
+                    }
                     self.write_md(email)?;
                     updated += 1;
                 }
                 "unstar" => {
-                    email.starred = false;
+                    if email.starred {
+                        email.starred = false;
+                        queue(email, vec![], vec!["\\Flagged".to_string()]);
+                    }
                     self.write_md(email)?;
                     updated += 1;
                 }
@@ -1181,6 +1496,13 @@ impl Store {
                     if let Some(label) = req.label.as_deref() {
                         if label_known && !email.labels.iter().any(|l| l == label) {
                             email.labels.push(label.to_string());
+                            if let Some(def) = &label_def {
+                                queue(
+                                    email,
+                                    vec![encode_label_keyword(&def.name, &def.color)],
+                                    vec![],
+                                );
+                            }
                             self.write_md(email)?;
                             updated += 1;
                         }
@@ -1191,6 +1513,14 @@ impl Store {
                         let before = email.labels.len();
                         email.labels.retain(|l| l != label);
                         if email.labels.len() != before {
+                            if let Some(def) = &label_def {
+                                let mut remove =
+                                    vec![encode_label_keyword(&def.name, &def.color)];
+                                if let Some(tb) = thunderbird_keyword_for_name(&def.name) {
+                                    remove.push(tb.to_string());
+                                }
+                                queue(email, vec![], remove);
+                            }
                             self.write_md(email)?;
                             updated += 1;
                         }
@@ -1229,11 +1559,17 @@ impl Store {
         }
         if !to_delete.is_empty() {
             state.emails.retain(|e| !to_delete.contains(&e.id));
+            state
+                .pending_flag_ops
+                .retain(|op| !to_delete.contains(&op.email_id));
         }
-        if updated > 0 || !deleted.is_empty() {
+        for (email_id, has_locations, remote_deleted, add, remove) in &flag_ops {
+            queue_flag_op(&mut state, email_id, *has_locations, *remote_deleted, add, remove);
+        }
+        if updated > 0 || !deleted.is_empty() || !flag_ops.is_empty() {
             self.persist_locked(&state)?;
         }
-        Ok(BulkResult { updated, deleted, server_moved: 0, errors: Vec::new() })
+        Ok(BulkResult { updated, deleted, ..Default::default() })
     }
 
     // ------------------------------------------------------------------
@@ -1744,6 +2080,152 @@ impl Store {
         Ok(())
     }
 
+    /// After a successful server RENAME: rewrite every local reference to
+    /// the old path prefix — message locations (wire names), local view
+    /// ids (`imap:<display>`), folder defs and flag-migration coverage —
+    /// so nothing re-syncs as new mail and labels stay mounted.
+    pub fn rename_folder_paths(
+        &self,
+        old_display: &str,
+        new_display: &str,
+        delimiter: &str,
+    ) -> Result<usize, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let mut changed = 0usize;
+        for def in state.server_folders.iter_mut() {
+            if let Some(rewritten) =
+                rewrite_path_prefix(&def.display_name, old_display, new_display, delimiter)
+            {
+                def.display_name = rewritten.clone();
+                def.name = encode_modified_utf7(&rewritten);
+                if is_custom_folder_id(&def.local_id) {
+                    def.local_id = format!("imap:{rewritten}");
+                }
+                changed += 1;
+            }
+        }
+        for folder in state.flags_migrated_folders.iter_mut() {
+            let display = decode_modified_utf7(folder);
+            if let Some(rewritten) =
+                rewrite_path_prefix(&display, old_display, new_display, delimiter)
+            {
+                *folder = encode_modified_utf7(&rewritten);
+            }
+        }
+        let old_local_prefix = format!("imap:{old_display}");
+        for email in state.emails.iter_mut() {
+            let mut touched = false;
+            for loc in email.imap_locations.iter_mut() {
+                let display = decode_modified_utf7(&loc.folder);
+                if let Some(rewritten) =
+                    rewrite_path_prefix(&display, old_display, new_display, delimiter)
+                {
+                    loc.folder = encode_modified_utf7(&rewritten);
+                    touched = true;
+                }
+            }
+            if let Some(folder) = email.imap_folder.clone() {
+                let display = decode_modified_utf7(&folder);
+                if let Some(rewritten) =
+                    rewrite_path_prefix(&display, old_display, new_display, delimiter)
+                {
+                    email.imap_folder = Some(encode_modified_utf7(&rewritten));
+                    touched = true;
+                }
+            }
+            let new_local = if email.folder == old_local_prefix
+                || path_is_in_subtree(
+                    email.folder.strip_prefix("imap:").unwrap_or(""),
+                    old_display,
+                    delimiter,
+                ) && is_custom_folder_id(&email.folder)
+            {
+                let display = email.folder.strip_prefix("imap:").unwrap_or("");
+                rewrite_path_prefix(display, old_display, new_display, delimiter)
+                    .map(|p| format!("imap:{p}"))
+            } else {
+                None
+            };
+            match new_local {
+                Some(local) if local != email.folder => {
+                    self.move_email(email, &local)?;
+                    changed += 1;
+                }
+                _ if touched => {
+                    self.write_md(email)?;
+                    changed += 1;
+                }
+                _ => {}
+            }
+        }
+        if changed > 0 {
+            self.persist_locked(&state)?;
+        }
+        Ok(changed)
+    }
+
+    /// After a successful server folder DELETE (user confirmed, mail in
+    /// the folder is gone on the server): drop locations inside the
+    /// subtree. A message that only lived there is removed locally too —
+    /// keeping it would leave an orphan in a view that no longer exists,
+    /// and the confirm dialog says so. A message that also lives in
+    /// another folder keeps that copy and its view follows it.
+    /// Returns how many local copies were removed.
+    pub fn delete_folder_local(
+        &self,
+        display_path: &str,
+        delimiter: &str,
+    ) -> Result<usize, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let defs = state.server_folders.clone();
+        state.server_folders.retain(|def| {
+            !path_is_in_subtree(&def.display_name, display_path, delimiter)
+        });
+        state.flags_migrated_folders.retain(|folder| {
+            !path_is_in_subtree(&decode_modified_utf7(folder), display_path, delimiter)
+        });
+        let mut removed_ids: Vec<String> = Vec::new();
+        for email in state.emails.iter_mut() {
+            let had_location = email.imap_locations.iter().any(|loc| {
+                path_is_in_subtree(&decode_modified_utf7(&loc.folder), display_path, delimiter)
+            });
+            let in_view = is_custom_folder_id(&email.folder)
+                && path_is_in_subtree(
+                    email.folder.strip_prefix("imap:").unwrap_or(""),
+                    display_path,
+                    delimiter,
+                );
+            if !had_location && !in_view {
+                continue;
+            }
+            email.imap_locations.retain(|loc| {
+                !path_is_in_subtree(&decode_modified_utf7(&loc.folder), display_path, delimiter)
+            });
+            if email.imap_locations.is_empty() {
+                removed_ids.push(email.id.clone());
+            } else if in_view {
+                let next_local =
+                    local_id_for_server_folder(&defs, &email.imap_locations[0].folder.clone());
+                email.remote_deleted = false;
+                self.move_email(email, &next_local)?;
+            } else {
+                self.write_md(email)?;
+            }
+        }
+        let removed = removed_ids.len();
+        if removed > 0 {
+            for email in state.emails.iter().filter(|e| removed_ids.contains(&e.id)) {
+                self.remove_email_files(email);
+            }
+            state.emails.retain(|e| !removed_ids.contains(&e.id));
+            state
+                .pending_flag_ops
+                .retain(|op| !removed_ids.contains(&op.email_id));
+        }
+        self.persist_locked(&state)?;
+        Ok(removed)
+    }
+
     pub fn emails_by_ids(&self, ids: &[String]) -> Vec<Email> {
         let state = self.state.read().unwrap();
         ids.iter()
@@ -1864,6 +2346,367 @@ impl Store {
         Ok(changed)
     }
 
+
+    // ------------------------------------------------------------------
+    // Flag / label keyword sync (\\Seen, \\Flagged, $WMA1-* keywords)
+    // ------------------------------------------------------------------
+    pub fn label_sync_supported(&self) -> Option<bool> {
+        self.state.read().unwrap().label_sync_supported
+    }
+
+    /// Record the keyword-support probe result. When the server cannot
+    /// store custom keywords, queued keyword ops are dropped (labels stay
+    /// local-only) instead of erroring on every action.
+    pub fn set_label_sync_supported(&self, supported: Option<bool>) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        if state.label_sync_supported == supported {
+            return Ok(());
+        }
+        state.label_sync_supported = supported;
+        if supported == Some(false) {
+            for op in state.pending_flag_ops.iter_mut() {
+                op.add.retain(|f| f.starts_with('\\'));
+                op.remove.retain(|f| f.starts_with('\\'));
+            }
+            state
+                .pending_flag_ops
+                .retain(|op| !op.add.is_empty() || !op.remove.is_empty());
+        }
+        self.persist_locked(&state)
+    }
+
+    pub fn pending_flag_ops(&self) -> Vec<PendingFlagOp> {
+        self.state.read().unwrap().pending_flag_ops.clone()
+    }
+
+    pub fn pending_flag_op_count(&self) -> usize {
+        self.state.read().unwrap().pending_flag_ops.len()
+    }
+
+    /// Remove successfully written-back flags from the queue. Flags queued
+    /// again in the meantime (same email, newer action) are kept.
+    pub fn complete_flag_ops(
+        &self,
+        done: &[(String, Vec<String>, Vec<String>)],
+    ) -> Result<(), StoreError> {
+        if done.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.write().unwrap();
+        for (email_id, add, remove) in done {
+            if let Some(op) = state.pending_flag_ops.iter_mut().find(|op| &op.email_id == email_id) {
+                op.add.retain(|f| !add.contains(f));
+                op.remove.retain(|f| !remove.contains(f));
+            }
+        }
+        state
+            .pending_flag_ops
+            .retain(|op| !op.add.is_empty() || !op.remove.is_empty());
+        self.persist_locked(&state)
+    }
+
+    pub fn flags_migrated(&self) -> bool {
+        self.state.read().unwrap().flags_migrated
+    }
+
+    /// Record migration coverage for the folders synced in this run;
+    /// flips the global flag once every checked folder is covered.
+    pub fn mark_flags_migrated(
+        &self,
+        covered_folders: &[String],
+        checked_folders: &[String],
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        for folder in covered_folders {
+            if !state
+                .flags_migrated_folders
+                .iter()
+                .any(|f| folder_names_equal(f, folder))
+            {
+                state.flags_migrated_folders.push(folder.clone());
+            }
+        }
+        if checked_folders.iter().all(|checked| {
+            state
+                .flags_migrated_folders
+                .iter()
+                .any(|f| folder_names_equal(f, checked))
+        }) {
+            state.flags_migrated = true;
+        }
+        self.persist_locked(&state)
+    }
+
+    /// UID -> email id for messages known to live in one server folder,
+    /// so flag reconcile only fetches FLAGS for mail we actually hold.
+    pub fn known_uid_map(&self, server_folder: &str, uid_validity: Option<u32>) -> HashMap<u32, String> {
+        let state = self.state.read().unwrap();
+        let mut map = HashMap::new();
+        for email in &state.emails {
+            for loc in &email.imap_locations {
+                if !folder_names_equal(&loc.folder, server_folder) {
+                    continue;
+                }
+                if let (Some(saved), Some(current)) = (loc.uid_validity, uid_validity) {
+                    if saved != current {
+                        continue;
+                    }
+                }
+                if let Some(uid) = loc.uid {
+                    map.insert(uid, email.id.clone());
+                }
+            }
+        }
+        map
+    }
+
+    /// One-time migration diff: local read/star/label state that the
+    /// server does not have yet, queued as add-only ops (union semantics:
+    /// migration never removes server state another client may have set
+    /// more recently). Returns how many messages got queued ops.
+    pub fn queue_flag_migration(
+        &self,
+        entries: &[ServerFlagEntry],
+        include_labels: bool,
+    ) -> Result<usize, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let defs = label_defs(&state).to_vec();
+        let mut by_id: HashMap<&str, &ServerFlagEntry> = HashMap::new();
+        for entry in entries {
+            by_id.entry(entry.email_id.as_str()).or_insert(entry);
+        }
+        let mut queued = 0usize;
+        let emails: Vec<Email> = state
+            .emails
+            .iter()
+            .filter(|e| by_id.contains_key(e.id.as_str()))
+            .cloned()
+            .collect();
+        for email in &emails {
+            if email.imap_locations.is_empty() || email.remote_deleted {
+                continue;
+            }
+            let Some(entry) = by_id.get(email.id.as_str()) else {
+                continue;
+            };
+            let mut add: Vec<String> = Vec::new();
+            if email.read && !entry.seen {
+                add.push("\\Seen".to_string());
+            }
+            if email.starred && !entry.flagged {
+                add.push("\\Flagged".to_string());
+            }
+            if include_labels {
+                for label_id in &email.labels {
+                    if let Some(def) = defs.iter().find(|d| &d.id == label_id) {
+                        let kw = encode_label_keyword(&def.name, &def.color);
+                        let already = entry.keywords.iter().any(|k| {
+                            k == &kw
+                                || decode_label_keyword(k)
+                                    .map(|(name, _)| name.eq_ignore_ascii_case(&def.name))
+                                    .unwrap_or(false)
+                                || thunderbird_label(k)
+                                    .map(|(name, _)| name.eq_ignore_ascii_case(&def.name))
+                                    .unwrap_or(false)
+                        });
+                        if !already {
+                            add.push(kw);
+                        }
+                    }
+                }
+            }
+            if !add.is_empty() {
+                queued += 1;
+                queue_flag_op(
+                    &mut state,
+                    &email.id,
+                    true,
+                    false,
+                    &add,
+                    &[],
+                );
+            }
+        }
+        if queued > 0 {
+            self.persist_locked(&state)?;
+        }
+        Ok(queued)
+    }
+
+    /// Apply server flag state fetched during sync. Server is
+    /// authoritative for read/star, and for labels when
+    /// `labels_authoritative` (keyword-capable server; pending local ops
+    /// are flushed before this runs, so local changes are already on the
+    /// server). Label definitions are rebuilt from keywords: unknown
+    /// names are created, and when the same name exists with several
+    /// colors (two computers recolored it), the color carried by the
+    /// most messages wins (ties: smallest hex) and minority keyword
+    /// variants are returned as normalization writes so all copies
+    /// converge. Copies of one message in several folders are unioned.
+    pub fn apply_server_flags(
+        &self,
+        entries: &[ServerFlagEntry],
+        labels_authoritative: bool,
+    ) -> Result<FlagApplyReport, StoreError> {
+        // Merge duplicate entries (same message in several folders).
+        let mut merged: HashMap<String, ServerFlagEntry> = HashMap::new();
+        for entry in entries {
+            let slot = merged
+                .entry(entry.email_id.clone())
+                .or_insert_with(|| ServerFlagEntry {
+                    email_id: entry.email_id.clone(),
+                    seen: false,
+                    flagged: false,
+                    keywords: Vec::new(),
+                });
+            slot.seen |= entry.seen;
+            slot.flagged |= entry.flagged;
+            for kw in &entry.keywords {
+                if !slot.keywords.contains(kw) {
+                    slot.keywords.push(kw.clone());
+                }
+            }
+        }
+
+        // Canonical color per label name from our keywords.
+        let mut color_votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        for entry in merged.values() {
+            for kw in &entry.keywords {
+                if let Some((name, color)) = decode_label_keyword(kw) {
+                    *color_votes
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .entry(color)
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        let canonical_color = |name: &str| -> Option<String> {
+            color_votes.get(&name.to_ascii_lowercase()).and_then(|votes| {
+                votes
+                    .iter()
+                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                    .map(|(color, _)| color.clone())
+            })
+        };
+
+        let mut state = self.state.write().unwrap();
+        let mut report = FlagApplyReport::default();
+        let mut defs_changed = false;
+
+        // Ensure a definition for every label name the server carries.
+        let mut name_to_id: HashMap<String, String> = HashMap::new();
+        for entry in merged.values() {
+            for kw in &entry.keywords {
+                let decoded = decode_label_keyword(kw)
+                    .map(|(name, color)| (name, Some(color)))
+                    .or_else(|| {
+                        thunderbird_label(kw).map(|(name, color)| (name.to_string(), Some(color.to_string())))
+                    });
+                let Some((name, kw_color)) = decoded else { continue };
+                let key = name.to_ascii_lowercase();
+                if name_to_id.contains_key(&key) {
+                    continue;
+                }
+                let defs = state.labels.get_or_insert_with(Vec::new);
+                if let Some(def) = defs.iter_mut().find(|d| d.name.eq_ignore_ascii_case(&name)) {
+                    // Server keyword color wins over the local definition.
+                    if let Some(color) = canonical_color(&name) {
+                        if def.color != color {
+                            def.color = color;
+                            defs_changed = true;
+                        }
+                    }
+                    name_to_id.insert(key, def.id.clone());
+                } else {
+                    let color = canonical_color(&name)
+                        .or(kw_color)
+                        .unwrap_or_else(|| "#1E5B48".to_string());
+                    let def = LabelDef {
+                        id: new_id("lbl"),
+                        name: name.clone(),
+                        color,
+                    };
+                    name_to_id.insert(key, def.id.clone());
+                    defs.push(def);
+                    defs_changed = true;
+                }
+            }
+        }
+
+        for email in state.emails.iter_mut() {
+            let Some(entry) = merged.get(&email.id) else { continue };
+            if email.imap_locations.is_empty() || email.remote_deleted {
+                continue;
+            }
+            let mut touched = false;
+            if email.read != entry.seen {
+                email.read = entry.seen;
+                touched = true;
+            }
+            if email.starred != entry.flagged {
+                email.starred = entry.flagged;
+                touched = true;
+            }
+            // Label ids carried by the server keywords.
+            let mut server_label_ids: Vec<String> = Vec::new();
+            for kw in &entry.keywords {
+                let name = decode_label_keyword(kw)
+                    .map(|(name, _)| name)
+                    .or_else(|| thunderbird_label(kw).map(|(name, _)| name.to_string()));
+                if let Some(name) = name {
+                    if let Some(id) = name_to_id.get(&name.to_ascii_lowercase()) {
+                        if !server_label_ids.contains(id) {
+                            server_label_ids.push(id.clone());
+                        }
+                    }
+                }
+                // Minority color variant: normalize on the server.
+                if labels_authoritative {
+                    if let Some((name, color)) = decode_label_keyword(kw) {
+                        if let Some(canonical) = canonical_color(&name) {
+                            if canonical != color {
+                                report.normalize_ops.push(KeywordNormalizeOp {
+                                    email_id: email.id.clone(),
+                                    locations: email.imap_locations.clone(),
+                                    add: encode_label_keyword(&name, &canonical),
+                                    remove: kw.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let new_labels = if labels_authoritative {
+                server_label_ids
+            } else {
+                let mut union = email.labels.clone();
+                for id in server_label_ids {
+                    if !union.contains(&id) {
+                        union.push(id);
+                    }
+                }
+                union
+            };
+            let mut sorted_old = email.labels.clone();
+            let mut sorted_new = new_labels.clone();
+            sorted_old.sort();
+            sorted_new.sort();
+            if sorted_old != sorted_new {
+                email.labels = new_labels;
+                touched = true;
+            }
+            if touched {
+                self.write_md(email)?;
+                report.changed += 1;
+            }
+        }
+        if report.changed > 0 || defs_changed {
+            self.persist_locked(&state)?;
+        }
+        Ok(report)
+    }
+
     // ------------------------------------------------------------------
     // IMAP import
     // ------------------------------------------------------------------
@@ -1935,6 +2778,28 @@ impl Store {
                 continue;
             }
 
+            // Rebuild label mounts (and definitions) from server keywords,
+            // so a fresh vault on a new computer gets its labels back.
+            let mut imported_labels: Vec<String> = Vec::new();
+            for kw in &msg.keywords {
+                let decoded = decode_label_keyword(kw)
+                    .or_else(|| thunderbird_label(kw).map(|(name, color)| (name.to_string(), color.to_string())));
+                if let Some((name, color)) = decoded {
+                    let defs = state.labels.get_or_insert_with(Vec::new);
+                    let id = match defs.iter().find(|d| d.name.eq_ignore_ascii_case(&name)) {
+                        Some(def) => def.id.clone(),
+                        None => {
+                            let def = LabelDef { id: new_id("lbl"), name, color };
+                            let id = def.id.clone();
+                            defs.push(def);
+                            id
+                        }
+                    };
+                    if !imported_labels.contains(&id) {
+                        imported_labels.push(id);
+                    }
+                }
+            }
             let thread_id = resolve_import_thread_id(&state.emails, &msg);
             let body = msg.body_md.trim().to_string();
             let snippet = if body.is_empty() { "（無內文）".to_string() } else { make_snippet(&body) };
@@ -1957,7 +2822,7 @@ impl Store {
                 read: msg.read,
                 starred: msg.starred,
                 important: false,
-                labels: vec![],
+                labels: imported_labels,
                 attachments: vec![],
                 category: "primary".to_string(),
                 cover: None,
@@ -3513,6 +4378,7 @@ mod tests {
             date: Utc::now(),
             read: false,
             starred: false,
+            keywords: vec![],
             body_md: "body".to_string(),
             attachments: vec![],
             imap_uid: Some(uid),
@@ -3594,4 +4460,220 @@ mod tests {
         assert_eq!(email.imap_locations.len(), 1);
         assert_eq!(email.folder, "inbox");
     }
+
+    #[test]
+    fn server_flags_rebuild_labels_and_converge_color_conflicts() {
+        let (_dir, store) = test_store();
+        // Two synced messages; server carries a Chinese label keyword on
+        // both but with different colors (two computers recolored it),
+        // plus a Thunderbird keyword and a foreign keyword.
+        let mut a = incoming("INBOX", "inbox", 10);
+        a.keywords = vec![
+            encode_label_keyword("客戶報價", "#FF0000"),
+            "$label4".to_string(),
+            "$NotPhishing".to_string(),
+        ];
+        let mut b = incoming("INBOX", "inbox", 11);
+        b.dedupe_key = "multi-2@example.com".to_string();
+        b.message_id = Some("multi-2@example.com".to_string());
+        b.keywords = vec![encode_label_keyword("客戶報價", "#0000FF")];
+        store.import_incoming(vec![a, b]).unwrap();
+        let id_a = format!("m-{}", short_hash("multi-1@example.com"));
+        let id_b = format!("m-{}", short_hash("multi-2@example.com"));
+
+        // Import alone rebuilt the label definition + mounts.
+        let boot = store.bootstrap();
+        let label = boot.labels.iter().find(|l| l.name == "客戶報價").expect("label rebuilt");
+        assert!(store.email_by_id(&id_a).unwrap().labels.contains(&label.id));
+        assert!(boot.labels.iter().any(|l| l.name == "待辦"), "thunderbird label imported");
+
+        // Flag reconcile: read/star from server; color conflict 1 vs 1
+        // resolves to the smaller hex and asks to normalize the minority.
+        let entries = vec![
+            ServerFlagEntry {
+                email_id: id_a.clone(),
+                seen: true,
+                flagged: true,
+                keywords: vec![
+                    encode_label_keyword("客戶報價", "#FF0000"),
+                    "$label4".to_string(),
+                    "$NotPhishing".to_string(),
+                ],
+            },
+            ServerFlagEntry {
+                email_id: id_b.clone(),
+                seen: false,
+                flagged: false,
+                keywords: vec![encode_label_keyword("客戶報價", "#0000FF")],
+            },
+        ];
+        let applied = store.apply_server_flags(&entries, true).unwrap();
+        let email_a = store.email_by_id(&id_a).unwrap();
+        assert!(email_a.read && email_a.starred);
+        let boot = store.bootstrap();
+        let label = boot.labels.iter().find(|l| l.name == "客戶報價").unwrap();
+        assert_eq!(label.color, "#0000FF", "tie -> smallest hex wins");
+        assert_eq!(applied.normalize_ops.len(), 1);
+        assert_eq!(applied.normalize_ops[0].email_id, id_a);
+        assert_eq!(applied.normalize_ops[0].add, encode_label_keyword("客戶報價", "#0000FF"));
+
+        // Server removes the keyword -> mount disappears locally.
+        let entries = vec![ServerFlagEntry {
+            email_id: id_b.clone(),
+            seen: true,
+            flagged: false,
+            keywords: vec![],
+        }];
+        store.apply_server_flags(&entries, true).unwrap();
+        assert!(store.email_by_id(&id_b).unwrap().labels.is_empty());
+        assert!(store.email_by_id(&id_b).unwrap().read);
+
+        // Unsupported server: labels are union-only, never wiped.
+        let entries = vec![ServerFlagEntry {
+            email_id: id_a.clone(),
+            seen: false,
+            flagged: false,
+            keywords: vec![],
+        }];
+        store.apply_server_flags(&entries, false).unwrap();
+        assert!(!store.email_by_id(&id_a).unwrap().labels.is_empty());
+    }
+
+    #[test]
+    fn local_flag_actions_queue_writeback_and_migration_unions() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+
+        // Local actions on synced mail queue server write-backs.
+        let label = store
+            .create_label(LabelRequest { name: "追蹤".into(), color: "#123456".into() })
+            .unwrap();
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: Some(label.id.clone()) })
+            .unwrap();
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "markRead".into(), label: None })
+            .unwrap();
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "star".into(), label: None })
+            .unwrap();
+        let ops = store.pending_flag_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].add.contains(&encode_label_keyword("追蹤", "#123456")));
+        assert!(ops[0].add.contains(&"\\Seen".to_string()));
+        assert!(ops[0].add.contains(&"\\Flagged".to_string()));
+
+        // Rename queues old->new keyword rewrite; unstar cancels star.
+        store
+            .update_label(&label.id, LabelRequest { name: "追蹤中".into(), color: "#654321".into() })
+            .unwrap();
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "unstar".into(), label: None })
+            .unwrap();
+        let ops = store.pending_flag_ops();
+        assert!(ops[0].add.contains(&encode_label_keyword("追蹤中", "#654321")));
+        assert!(ops[0].remove.contains(&encode_label_keyword("追蹤", "#123456")));
+        assert!(!ops[0].add.contains(&"\\Flagged".to_string()));
+        assert!(ops[0].remove.contains(&"\\Flagged".to_string()));
+
+        // Completing ops clears them; unsupported server drops keywords.
+        store
+            .complete_flag_ops(&[(id.clone(), ops[0].add.clone(), ops[0].remove.clone())])
+            .unwrap();
+        assert_eq!(store.pending_flag_op_count(), 0);
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "removeLabel".into(), label: Some(label.id.clone()) })
+            .unwrap();
+        assert_eq!(store.pending_flag_op_count(), 1);
+        store.set_label_sync_supported(Some(false)).unwrap();
+        assert_eq!(store.pending_flag_op_count(), 0, "keyword ops dropped when unsupported");
+
+        // Migration: local read/label missing on server queues add-only.
+        store.set_label_sync_supported(Some(true)).unwrap();
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: Some(label.id.clone()) })
+            .unwrap();
+        let _ = store.complete_flag_ops(&[(
+            id.clone(),
+            store.pending_flag_ops()[0].add.clone(),
+            vec![],
+        )]);
+        let entries = vec![ServerFlagEntry {
+            email_id: id.clone(),
+            seen: false,
+            flagged: false,
+            keywords: vec![],
+        }];
+        let queued = store.queue_flag_migration(&entries, true).unwrap();
+        assert_eq!(queued, 1);
+        let ops = store.pending_flag_ops();
+        assert!(ops[0].add.contains(&"\\Seen".to_string()));
+        assert!(ops[0].add.contains(&encode_label_keyword("追蹤中", "#654321")));
+        assert!(ops[0].remove.is_empty(), "migration never removes server state");
+    }
+    #[test]
+    fn folder_rename_and_delete_rewrite_local_references() {
+        let (_dir, store) = test_store();
+        store
+            .save_server_folders(vec![
+                ServerFolderDef {
+                    name: encode_modified_utf7("專案/曜星"),
+                    display_name: "專案/曜星".into(),
+                    delimiter: Some("/".into()),
+                    special_use: None,
+                    local_id: "imap:專案/曜星".into(),
+                    selectable: true,
+                },
+                ServerFolderDef {
+                    name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    delimiter: Some("/".into()),
+                    special_use: None,
+                    local_id: "inbox".into(),
+                    selectable: true,
+                },
+            ])
+            .unwrap();
+        // One message only in the custom folder, one also in INBOX.
+        store
+            .import_incoming(vec![incoming(&encode_modified_utf7("專案/曜星"), "imap:專案/曜星", 3)])
+            .unwrap();
+        let mut both = incoming("INBOX", "inbox", 10);
+        both.dedupe_key = "multi-2@example.com".into();
+        both.message_id = Some("multi-2@example.com".into());
+        store.import_incoming(vec![both]).unwrap();
+        let mut both_custom = incoming(&encode_modified_utf7("專案/曜星"), "imap:專案/曜星", 4);
+        both_custom.dedupe_key = "multi-2@example.com".into();
+        both_custom.message_id = Some("multi-2@example.com".into());
+        store.import_incoming(vec![both_custom]).unwrap();
+        let only_id = format!("m-{}", short_hash("multi-1@example.com"));
+        let both_id = format!("m-{}", short_hash("multi-2@example.com"));
+
+        // Rename 專案/曜星 -> 客戶/曜星: view id + locations follow.
+        store.rename_folder_paths("專案/曜星", "客戶/曜星", "/").unwrap();
+        let only = store.email_by_id(&only_id).unwrap();
+        assert_eq!(only.folder, "imap:客戶/曜星");
+        assert_eq!(
+            decode_modified_utf7(&only.imap_locations[0].folder),
+            "客戶/曜星"
+        );
+        assert!(store
+            .server_folders()
+            .iter()
+            .any(|d| d.local_id == "imap:客戶/曜星"));
+
+        // Delete the folder: only-copy removed, INBOX copy survives.
+        let removed = store.delete_folder_local("客戶/曜星", "/").unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.email_by_id(&only_id).is_err());
+        let both = store.email_by_id(&both_id).unwrap();
+        assert_eq!(both.imap_locations.len(), 1);
+        assert_eq!(both.folder, "inbox");
+        assert!(!store
+            .server_folders()
+            .iter()
+            .any(|d| d.display_name.starts_with("客戶")));
+    }
+
 }

@@ -5,6 +5,7 @@
     Check,
     ChevronDown,
     Flag,
+    FolderInput,
     LayoutGrid,
     LayoutList,
     Mail,
@@ -38,6 +39,8 @@
     busy?: boolean
     refreshing?: boolean
     onBulk: (action: BulkAction, label?: string) => void
+    /** Open the move-to-folder tree menu anchored at the button. */
+    onMoveTo: (anchor: HTMLElement) => void
     /** Create a label definition; resolves null on failure (toast shown by caller). */
     onCreateLabel: (name: string, color: string) => Promise<LabelInfo | null>
     onClearSelection: () => void
@@ -57,6 +60,7 @@
     busy = false,
     refreshing = false,
     onBulk,
+    onMoveTo,
     onCreateLabel,
     onClearSelection,
     onCloseReader,
@@ -114,6 +118,12 @@
   })
 
   const labelBlocked = $derived(reason(caps.canLabel, caps.labelReason))
+  const moveBlocked = $derived(
+    reason(
+      !(caps.folders.length === 1 && caps.folders[0] === 'drafts'),
+      '草稿不能搬到其他資料夾，請先寄出或刪除草稿'
+    )
+  )
 
   function run(action: BulkAction, label?: string) {
     labelMenuOpen = false
@@ -262,6 +272,21 @@
     )}
 
     <span class="divider-v"></span>
+    <button
+      type="button"
+      class="cmd-btn"
+      class:is-disabled={moveBlocked !== null}
+      aria-disabled={moveBlocked !== null}
+      aria-haspopup="menu"
+      onclick={(e) => {
+        if (!moveBlocked) onMoveTo(e.currentTarget as HTMLElement)
+      }}
+      title={moveBlocked ?? '移動到其他資料夾'}
+    >
+      <FolderInput size={16} />
+      <span class="action-text">移動到</span>
+      <ChevronDown size={13} class="chev" />
+    </button>
     <div class="label-menu" bind:this={labelMenuEl}>
       <button
         type="button"

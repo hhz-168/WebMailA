@@ -3,11 +3,12 @@
 use crate::markdown::{html_to_markdown, make_snippet};
 use crate::calendar::parse_calendar_invite;
 use crate::model::{
-    decode_modified_utf7, folder_names_equal, local_folder_id, normalize_subject, Attachment, AuthMethodResult, AuthResults, CalendarInvite,
-    Contact, Email, ImapLocation, ServerFolderDef,
+    decode_modified_utf7, encode_modified_utf7, folder_names_equal, local_folder_id, normalize_subject,
+    path_is_in_subtree, rewrite_path_prefix, validate_folder_segment, Attachment, AuthMethodResult,
+    AuthResults, CalendarInvite, Contact, Email, FolderOpResult, ImapLocation, ServerFolderDef,
 };
 use crate::settings::AccountSettings;
-use crate::store::Store;
+use crate::store::{ServerFlagEntry, Store};
 use chrono::{DateTime, TimeZone, Utc};
 use imap::types::Flag;
 use imap::{ClientBuilder, ConnectionMode, TlsKind};
@@ -55,6 +56,9 @@ pub struct IncomingMessage {
     pub date: DateTime<Utc>,
     pub read: bool,
     pub starred: bool,
+    /// Custom IMAP keywords on the server copy (label sync: $WMA1-*,
+    /// Thunderbird $labelN, foreign keywords kept for reference).
+    pub keywords: Vec<String>,
     pub body_md: String,
     pub attachments: Vec<IncomingAttachment>,
     /// IMAP UID / UIDVALIDITY on the source server (for incremental sync and for
@@ -82,6 +86,9 @@ pub struct FolderSyncReport {
     pub skipped: usize,
     /// Records changed by server-side move/delete reconciliation.
     pub reconciled: usize,
+    /// Messages whose read/star/labels changed from server flag reconcile.
+    #[serde(default)]
+    pub flags_changed: usize,
     pub errors: Vec<String>,
     /// True when this run only fetched UIDs newer than the saved sync state.
     pub incremental: bool,
@@ -103,6 +110,12 @@ pub struct SyncReport {
     pub errors: Vec<String>,
     pub incremental: bool,
     pub last_uid: u32,
+    /// Messages whose read/star/labels changed from server flag reconcile.
+    #[serde(default)]
+    pub flags_changed: usize,
+    /// Keyword label-sync support on this server (None = not probed).
+    #[serde(default)]
+    pub label_sync_supported: Option<bool>,
     #[serde(default)]
     pub folders: Vec<FolderSyncReport>,
 }
@@ -123,6 +136,8 @@ impl SyncReport {
             errors: folders.iter().flat_map(|f| f.errors.clone()).collect(),
             incremental: !folders.is_empty() && folders.iter().all(|f| f.incremental),
             last_uid: folders.iter().map(|f| f.last_uid).max().unwrap_or(0),
+            flags_changed: folders.iter().map(|f| f.flags_changed).sum(),
+            label_sync_supported: None,
             folders,
         };
         if report.folder.is_empty() {
@@ -491,10 +506,20 @@ pub fn sync_folders(
     };
 
     let mut state = load_sync_state(store, &account);
+
+    // Flush queued local flag changes (read/star/label keywords) BEFORE
+    // treating server flags as authoritative below, so offline edits are
+    // not reverted by the reconcile. Failures keep the ops queued and
+    // skip the flag reconcile this run (import still proceeds).
+    let flush = push_flag_ops_on_session(store, &mut session);
+    let flush_failed = !flush.errors.is_empty();
+
     let mut reports: Vec<FolderSyncReport> = Vec::new();
+    let mut synced_folders: Vec<(String, Option<u32>)> = Vec::new();
+    let mut support_probe: Option<bool> = None;
     for target in &targets {
         let (folder, local_folder) = resolve(target);
-        let report = sync_one_folder(
+        let outcome = sync_one_folder(
             store,
             &mut session,
             &folder,
@@ -502,13 +527,167 @@ pub fn sync_folders(
             limit,
             &mut state,
         );
-        reports.push(report);
+        // PERMANENTFLAGS probe: any folder without \* means the server
+        // cannot create keywords (e.g. Gmail); any with \* means it can.
+        match (support_probe, outcome.keyword_support) {
+            (_, Some(false)) => support_probe = Some(false),
+            (None, Some(true)) => support_probe = Some(true),
+            _ => {}
+        }
+        if outcome.report.errors.is_empty() || outcome.uid_validity.is_some() {
+            synced_folders.push((folder.clone(), outcome.uid_validity));
+        }
+        reports.push(outcome.report);
         // Persist after each folder so one failure keeps the others' state.
         state.updated_at = Utc::now().to_rfc3339();
         save_sync_state(store, &state);
     }
+    if let Some(supported) = support_probe {
+        let _ = store.set_label_sync_supported(Some(supported));
+    }
+    let label_sync_supported = store.label_sync_supported();
+
+    // Flag reconcile: fetch FLAGS (never bodies) for messages we hold in
+    // each synced folder, in UID-set chunks. Cost is one small response
+    // line per message (~50 bytes), independent of body/attachment size;
+    // it runs on every sync (manual, IDLE-triggered, poll) so other
+    // clients' read/star/label changes show up without a full refetch.
+    // CONDSTORE/QRESYNC would trim this further but the imap crate does
+    // not expose mod-sequence fetching, so chunked UID FETCH is used.
+    if !flush_failed {
+        let fetch_entries = |session: &mut imap::Session<imap::Connection>,
+                             reports: &mut Vec<FolderSyncReport>|
+         -> Vec<ServerFlagEntry> {
+            let mut entries = Vec::new();
+            for (idx, (folder, uid_validity)) in synced_folders.iter().enumerate() {
+                match fetch_folder_flags(store, session, folder, *uid_validity) {
+                    Ok(mut folder_entries) => entries.append(&mut folder_entries),
+                    Err(message) => {
+                        if let Some(report) = reports.get_mut(idx) {
+                            report.errors.push(message);
+                        }
+                    }
+                }
+            }
+            entries
+        };
+        let mut entries = fetch_entries(&mut session, &mut reports);
+
+        // One-time migration: push pre-existing local read/star/label
+        // state up (union only) before server flags become authoritative,
+        // so labels applied before keyword sync existed are not wiped.
+        if !store.flags_migrated() {
+            let include_labels = label_sync_supported != Some(false);
+            match store.queue_flag_migration(&entries, include_labels) {
+                Ok(_) => {
+                    let migration_flush = push_flag_ops_on_session(store, &mut session);
+                    if migration_flush.errors.is_empty() {
+                        let covered: Vec<String> =
+                            synced_folders.iter().map(|(f, _)| f.clone()).collect();
+                        let _ = store.mark_flags_migrated(&covered, &settings.sync_folders());
+                        // Server state changed under us; re-read flags.
+                        entries = fetch_entries(&mut session, &mut reports);
+                    } else if let Some(report) = reports.first_mut() {
+                        report.errors.extend(migration_flush.errors);
+                    }
+                }
+                Err(e) => {
+                    if let Some(report) = reports.first_mut() {
+                        report.errors.push(format!("標籤同步遷移失敗：{e}"));
+                    }
+                }
+            }
+        }
+
+        let authoritative = store.label_sync_supported() != Some(false);
+        match store.apply_server_flags(&entries, authoritative) {
+            Ok(applied) => {
+                if let Some(report) = reports.first_mut() {
+                    report.flags_changed = applied.changed;
+                }
+                // Converge minority color variants of the same label name.
+                for op in &applied.normalize_ops {
+                    for loc in &op.locations {
+                        if let Some(uid) = loc.uid {
+                            if session.select(&loc.folder).is_ok() {
+                                let _ = session
+                                    .uid_store(uid.to_string(), format!("+FLAGS ({})", op.add));
+                                let _ = session
+                                    .uid_store(uid.to_string(), format!("-FLAGS ({})", op.remove));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(report) = reports.first_mut() {
+                    report.errors.push(format!("已讀/星號/標籤狀態校正失敗：{e}"));
+                }
+            }
+        }
+    } else if let Some(report) = reports.first_mut() {
+        report.errors.extend(flush.errors);
+    }
+
     let _ = session.logout();
-    Ok(SyncReport::aggregate(reports))
+    let mut report = SyncReport::aggregate(reports);
+    report.label_sync_supported = store.label_sync_supported();
+    Ok(report)
+}
+
+struct FolderSyncOutcome {
+    report: FolderSyncReport,
+    uid_validity: Option<u32>,
+    /// Keyword support from PERMANENTFLAGS: Some(true) = `\*` present,
+    /// Some(false) = permanent flags listed without it, None = unknown.
+    keyword_support: Option<bool>,
+}
+
+/// Fetch FLAGS for every locally held message in one folder.
+fn fetch_folder_flags(
+    store: &Store,
+    session: &mut imap::Session<imap::Connection>,
+    folder: &str,
+    uid_validity: Option<u32>,
+) -> Result<Vec<ServerFlagEntry>, String> {
+    let known = store.known_uid_map(folder, uid_validity);
+    if known.is_empty() {
+        return Ok(Vec::new());
+    }
+    session
+        .select(folder)
+        .map_err(|e| format!("無法開啟 IMAP 資料夾「{folder}」讀取旗標：{e}"))?;
+    let mut uids: Vec<u32> = known.keys().cloned().collect();
+    uids.sort_unstable();
+    let mut entries = Vec::new();
+    for chunk in uids.chunks(500) {
+        let set = chunk
+            .iter()
+            .map(|uid| uid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches = session
+            .uid_fetch(&set, "(UID FLAGS)")
+            .map_err(|e| format!("讀取郵件旗標失敗（{folder}）：{e}"))?;
+        for fetch in fetches.iter() {
+            let Some(uid) = fetch.uid else { continue };
+            let Some(email_id) = known.get(&uid) else { continue };
+            entries.push(ServerFlagEntry {
+                email_id: email_id.clone(),
+                seen: fetch.flags().iter().any(|f| matches!(f, Flag::Seen)),
+                flagged: fetch.flags().iter().any(|f| matches!(f, Flag::Flagged)),
+                keywords: fetch
+                    .flags()
+                    .iter()
+                    .filter_map(|f| match f {
+                        Flag::Custom(name) => Some(name.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    Ok(entries)
 }
 
 fn sync_one_folder(
@@ -518,7 +697,7 @@ fn sync_one_folder(
     local_folder: &str,
     limit: u32,
     state: &mut SyncState,
-) -> FolderSyncReport {
+) -> FolderSyncOutcome {
     let mut report = FolderSyncReport {
         folder: folder.to_string(),
         local_folder: local_folder.to_string(),
@@ -528,6 +707,7 @@ fn sync_one_folder(
         updated: 0,
         skipped: 0,
         reconciled: 0,
+        flags_changed: 0,
         errors: Vec::new(),
         incremental: false,
         last_uid: 0,
@@ -536,8 +716,23 @@ fn sync_one_folder(
         Ok(mailbox) => mailbox,
         Err(e) => {
             report.errors.push(format!("無法開啟 IMAP 資料夾「{folder}」：{e}"));
-            return report;
+            return FolderSyncOutcome {
+                report,
+                uid_validity: None,
+                keyword_support: None,
+            };
         }
+    };
+    let keyword_support = if mailbox
+        .permanent_flags
+        .iter()
+        .any(|f| matches!(f, Flag::MayCreate | Flag::Custom(_)))
+    {
+        Some(true)
+    } else if mailbox.permanent_flags.is_empty() {
+        None
+    } else {
+        Some(false)
     };
     let exists = mailbox.exists;
     let uid_validity = mailbox.uid_validity;
@@ -585,6 +780,14 @@ fn sync_one_folder(
                     };
                     let seen = fetch.flags().iter().any(|f| matches!(f, Flag::Seen));
                     let flagged = fetch.flags().iter().any(|f| matches!(f, Flag::Flagged));
+                    let keywords: Vec<String> = fetch
+                        .flags()
+                        .iter()
+                        .filter_map(|f| match f {
+                            Flag::Custom(name) => Some(name.to_string()),
+                            _ => None,
+                        })
+                        .collect();
                     let internal_date = fetch.internal_date().map(|d| d.with_timezone(&Utc));
                     match parse_fetched_message(
                         raw,
@@ -592,6 +795,7 @@ fn sync_one_folder(
                         local_folder,
                         seen,
                         flagged,
+                        keywords,
                         internal_date,
                         uid,
                         uid_validity,
@@ -614,13 +818,21 @@ fn sync_one_folder(
                     }
                     Err(e) => {
                         report.errors.push(format!("寫入 Markdown 郵件庫失敗：{e}"));
-                        return report;
+                        return FolderSyncOutcome {
+                            report,
+                            uid_validity,
+                            keyword_support,
+                        };
                     }
                 }
             }
             Err(e) => {
                 report.errors.push(format!("下載郵件失敗（{folder}）：{e}"));
-                return report;
+                return FolderSyncOutcome {
+                    report,
+                    uid_validity,
+                    keyword_support,
+                };
             }
         }
     }
@@ -639,6 +851,242 @@ fn sync_one_folder(
             last_uid: max_parsed_uid,
         },
     );
+    FolderSyncOutcome {
+        report,
+        uid_validity,
+        keyword_support,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Flag write-back (read / star / label keywords)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct FlagPushReport {
+    /// Messages whose queued ops were fully written back.
+    pub pushed: usize,
+    /// Human-readable failures; those ops stay queued for the next sync.
+    pub errors: Vec<String>,
+}
+
+/// Flush queued local flag changes to the IMAP server on a fresh
+/// connection. Local state already reflects the change (local-first);
+/// failures leave the ops queued and are reported, never faked.
+pub fn push_flag_ops(store: &Store, settings: &AccountSettings) -> Result<FlagPushReport, String> {
+    if store.pending_flag_op_count() == 0 {
+        return Ok(FlagPushReport::default());
+    }
+    let mut session = connect_imap(settings)?;
+    let report = push_flag_ops_on_session(store, &mut session);
+    let _ = session.logout();
+    Ok(report)
+}
+
+/// Batched write-back: ops are grouped by (folder, add-set, remove-set)
+/// and applied with UID STORE over UID sets (chunked), so renaming a
+/// label mounted on thousands of messages is a handful of commands per
+/// folder. Non-silent STORE responses are verified: if a keyword does
+/// not stick (or the server rejects it with NO/BAD), the server is
+/// marked keyword-unsupported and label sync degrades to local-only
+/// instead of erroring on every action.
+fn push_flag_ops_on_session(
+    store: &Store,
+    session: &mut imap::Session<imap::Connection>,
+) -> FlagPushReport {
+    let mut report = FlagPushReport::default();
+    let ops = store.pending_flag_ops();
+    if ops.is_empty() {
+        return report;
+    }
+    let ids: Vec<String> = ops.iter().map(|op| op.email_id.clone()).collect();
+    let emails: std::collections::HashMap<String, Email> = store
+        .emails_by_ids(&ids)
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect();
+
+    // (folder, add, remove) -> [(email_id, uid)]
+    type GroupKey = (String, Vec<String>, Vec<String>);
+    let mut groups: std::collections::HashMap<GroupKey, Vec<(String, u32)>> =
+        std::collections::HashMap::new();
+    let mut done: std::collections::HashMap<String, (Vec<String>, Vec<String>)> =
+        std::collections::HashMap::new();
+    let mut failed_emails: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for op in &ops {
+        let Some(email) = emails.get(&op.email_id) else {
+            // Message deleted locally; drop the op.
+            done.insert(op.email_id.clone(), (op.add.clone(), op.remove.clone()));
+            continue;
+        };
+        if email.imap_locations.is_empty() || email.remote_deleted {
+            done.insert(op.email_id.clone(), (op.add.clone(), op.remove.clone()));
+            continue;
+        }
+        for loc in &email.imap_locations {
+            match loc.uid {
+                Some(uid) => {
+                    groups
+                        .entry((loc.folder.clone(), op.add.clone(), op.remove.clone()))
+                        .or_default()
+                        .push((op.email_id.clone(), uid));
+                }
+                None => {
+                    failed_emails.insert(op.email_id.clone());
+                    report.errors.push(format!(
+                        "「{}」在資料夾「{}」沒有 IMAP UID，旗標同步待下次同步校正",
+                        email.subject, loc.folder
+                    ));
+                }
+            }
+        }
+    }
+
+    let flag_present = |flags: &[Flag], wanted: &str| -> bool {
+        flags.iter().any(|f| match f {
+            Flag::Seen => wanted == "\\Seen",
+            Flag::Flagged => wanted == "\\Flagged",
+            Flag::Custom(name) => name.eq_ignore_ascii_case(wanted),
+            _ => false,
+        })
+    };
+    let is_keyword = |flag: &str| !flag.starts_with('\\');
+
+    let mut selected: Option<String> = None;
+    let mut keyword_unsupported = false;
+    for ((folder, add, remove), members) in groups {
+        if selected.as_deref() != Some(folder.as_str()) {
+            match session.select(&folder) {
+                Ok(_) => selected = Some(folder.clone()),
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("無法開啟 IMAP 資料夾「{folder}」同步旗標：{e}"));
+                    for (email_id, _) in &members {
+                        failed_emails.insert(email_id.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+        // Split system flags from keywords: keywords may be dropped on
+        // unsupported servers while \\Seen/\\Flagged still sync.
+        let add_system: Vec<&String> = add.iter().filter(|f| !is_keyword(f)).collect();
+        let add_keywords: Vec<&String> = add.iter().filter(|f| is_keyword(f)).collect();
+        let remove_system: Vec<&String> = remove.iter().filter(|f| !is_keyword(f)).collect();
+        let remove_keywords: Vec<&String> = remove.iter().filter(|f| is_keyword(f)).collect();
+        let mut member_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let run_store = |session: &mut imap::Session<imap::Connection>,
+                             members: &[(String, u32)],
+                             sign: char,
+                             flags: &[&String],
+                             expect_present: bool,
+                             member_failed: &mut std::collections::HashSet<String>,
+                             keyword_unsupported: &mut bool,
+                             report: &mut FlagPushReport| {
+            if flags.is_empty() {
+                return;
+            }
+            let flag_list = flags
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for chunk in members.chunks(200) {
+                let set = chunk
+                    .iter()
+                    .map(|(_, uid)| uid.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                match session.uid_store(&set, format!("{sign}FLAGS ({flag_list})")) {
+                    Ok(fetches) => {
+                        // Verify the change stuck (some servers silently
+                        // ignore keywords they do not support).
+                        let mut by_uid: std::collections::HashMap<u32, Vec<Flag>> =
+                            std::collections::HashMap::new();
+                        for fetch in fetches.iter() {
+                            if let Some(uid) = fetch.uid {
+                                by_uid.insert(uid, fetch.flags().to_vec());
+                            }
+                        }
+                        for (email_id, uid) in chunk {
+                            if let Some(flags_now) = by_uid.get(uid) {
+                                for flag in flags {
+                                    if flag_present(flags_now, flag) != expect_present {
+                                        if is_keyword(flag) {
+                                            *keyword_unsupported = true;
+                                        } else {
+                                            member_failed.insert(email_id.clone());
+                                            report.errors.push(format!(
+                                                "伺服器未接受旗標 {flag} 的變更（資料夾「{folder}」）"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let rejected = matches!(e, imap::Error::Bad(_) | imap::Error::No(_));
+                        if rejected && flags.iter().any(|f| is_keyword(f)) {
+                            *keyword_unsupported = true;
+                        } else {
+                            for (email_id, _) in chunk {
+                                member_failed.insert(email_id.clone());
+                            }
+                            report.errors.push(format!(
+                                "同步旗標到伺服器失敗（資料夾「{folder}」）：{e}"
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        run_store(session, &members, '+', &add_system, true, &mut member_failed, &mut keyword_unsupported, &mut report);
+        run_store(session, &members, '-', &remove_system, false, &mut member_failed, &mut keyword_unsupported, &mut report);
+        if !keyword_unsupported {
+            run_store(session, &members, '+', &add_keywords, true, &mut member_failed, &mut keyword_unsupported, &mut report);
+            run_store(session, &members, '-', &remove_keywords, false, &mut member_failed, &mut keyword_unsupported, &mut report);
+        }
+
+        for (email_id, _) in &members {
+            if member_failed.contains(email_id) {
+                failed_emails.insert(email_id.clone());
+            } else {
+                let entry = done.entry(email_id.clone()).or_default();
+                for flag in &add {
+                    if !entry.0.contains(flag) {
+                        entry.0.push(flag.clone());
+                    }
+                }
+                for flag in &remove {
+                    if !entry.1.contains(flag) {
+                        entry.1.push(flag.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if keyword_unsupported {
+        // Degrade once, quietly: labels stay local-only from now on and
+        // queued keyword ops are dropped by the store.
+        let _ = store.set_label_sync_supported(Some(false));
+    }
+    // Only complete ops that succeeded in every folder they live in.
+    let done_list: Vec<(String, Vec<String>, Vec<String>)> = done
+        .into_iter()
+        .filter(|(email_id, _)| !failed_emails.contains(email_id))
+        .map(|(email_id, (add, remove))| (email_id, add, remove))
+        .collect();
+    report.pushed = done_list.len();
+    if let Err(e) = store.complete_flag_ops(&done_list) {
+        report.errors.push(format!("清除已同步旗標佇列失敗：{e}"));
+    }
     report
 }
 
@@ -651,8 +1099,11 @@ fn sync_one_folder(
 pub struct ServerMoveItem {
     pub email: Email,
     /// Target local view (archive/trash/junk/inbox) or "delete" for
-    /// permanent deletion.
+    /// permanent deletion. For move-to-arbitrary-folder this is the
+    /// target's local id and `target_folder` carries the exact server
+    /// folder (wire name).
     pub target: String,
+    pub target_folder: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -747,6 +1198,24 @@ fn move_one_on_server(
             ));
         }
     }
+    // Snapshot the target's highest UID before the move so the moved
+    // message's new UID can be identified afterwards even when it has no
+    // Message-ID (the imap crate does not expose COPYUID). Without this,
+    // a second move of the same message would fail for lack of a UID.
+    let target_max_uid_before = session
+        .examine(target_folder)
+        .ok()
+        .and_then(|_| {
+            session
+                .uid_search("ALL")
+                .ok()
+                .and_then(|set| set.into_iter().max())
+        })
+        .unwrap_or(0);
+    // Re-select the source (examine switched the selected mailbox).
+    session
+        .select(&source.folder)
+        .map_err(|e| format!("無法開啟來源資料夾「{}」：{e}", source.folder))?;
     if has_move {
         session
             .uid_mv(uid.to_string(), target_folder)
@@ -771,7 +1240,36 @@ fn move_one_on_server(
     // Find the new UID in the target folder (best effort; sync reconciles).
     let target_mailbox = session.examine(target_folder).ok();
     let target_validity = target_mailbox.and_then(|m| m.uid_validity);
-    let new_uid = email.message_id.as_deref().and_then(|mid| {
+    // Candidates: UIDs that appeared in the target during the move.
+    let mut candidates: Vec<u32> = session
+        .uid_search("ALL")
+        .map(|set| {
+            set.into_iter()
+                .filter(|u| *u > target_max_uid_before)
+                .collect()
+        })
+        .unwrap_or_default();
+    candidates.sort_unstable();
+    let candidate_uid = if candidates.len() == 1
+        && email.raw_size.map(|size| size > 8 * 1024 * 1024).unwrap_or(false)
+    {
+        // Single arrival and a huge message: accept without downloading
+        // the original just to hash it.
+        candidates.first().copied()
+    } else if let Some(expected) = email.raw_sha256.as_deref().filter(|h| !h.is_empty()) {
+        // Definitive: the candidate whose raw bytes hash to the recorded
+        // SHA-256 is the moved message.
+        candidates.iter().copied().find(|candidate| {
+            fetch_uid_raw(session, *candidate)
+                .map(|raw| hex::encode(Sha256::digest(&raw)).eq_ignore_ascii_case(expected))
+                .unwrap_or(false)
+        })
+    } else if candidates.len() == 1 {
+        candidates.first().copied()
+    } else {
+        None
+    };
+    let new_uid = candidate_uid.or_else(|| email.message_id.as_deref().and_then(|mid| {
         let query = message_id_search_query(mid);
         let mut uids: Vec<u32> = session
             .uid_search(&query)
@@ -783,7 +1281,7 @@ fn move_one_on_server(
             }
         }
         uids.into_iter().max()
-    });
+    }));
     Ok(Some(ImapLocation {
         folder: target_folder.to_string(),
         uid: new_uid,
@@ -868,7 +1366,22 @@ pub fn apply_server_moves(
             }
             first_error.map_or(Ok(None), Err)
         } else {
-            match resolve_target_folder(&mut session, &defs, &item.target) {
+            let resolved = match &item.target_folder {
+                // Move to an arbitrary folder: it must exist on the server
+                // (never silently create a typo'd target).
+                Some(folder) => defs
+                    .iter()
+                    .find(|d| folder_names_equal(&d.name, folder))
+                    .map(|d| d.name.clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "目標資料夾「{}」不存在於伺服器（可能已被刪除或改名），請重新整理後再試",
+                            decode_modified_utf7(folder)
+                        )
+                    }),
+                None => resolve_target_folder(&mut session, &defs, &item.target),
+            };
+            match resolved {
                 Ok(target_folder) => {
                     if folder_names_equal(&target_folder, &source.folder) {
                         Ok(Some(source.clone()))
@@ -907,6 +1420,300 @@ pub fn apply_server_moves(
     Ok(outcomes)
 }
 
+// ---------------------------------------------------------------------------
+// Server folder management (CREATE / RENAME / DELETE)
+// ---------------------------------------------------------------------------
+
+fn server_delimiter(folders: &[ImapFolderInfo]) -> String {
+    folders
+        .iter()
+        .find_map(|f| f.delimiter.clone())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/".to_string())
+}
+
+fn find_folder<'a>(folders: &'a [ImapFolderInfo], display_path: &str) -> Option<&'a ImapFolderInfo> {
+    folders
+        .iter()
+        .find(|f| f.display_name.eq_ignore_ascii_case(display_path))
+}
+
+fn is_protected_folder(folder: &ImapFolderInfo) -> Option<String> {
+    if folder.name.eq_ignore_ascii_case("INBOX") {
+        return Some("收件匣（INBOX）是系統資料夾，不能改名、搬移或刪除".to_string());
+    }
+    if let Some(special) = &folder.special_use {
+        let label = match special.as_str() {
+            "sent" => "已寄出",
+            "drafts" => "草稿",
+            "trash" => "垃圾桶",
+            "junk" => "垃圾郵件",
+            "archive" => "封存",
+            "all" => "全部郵件",
+            "flagged" => "已加星號",
+            _ => "系統",
+        };
+        return Some(format!(
+            "「{}」是系統資料夾（{label}），不能改名、搬移或刪除；但可以在它底下新增子資料夾",
+            folder.display_name
+        ));
+    }
+    None
+}
+
+/// Rewrite sync-state keys under a renamed prefix / drop a deleted subtree.
+fn rewrite_sync_state(
+    store: &Store,
+    settings: &AccountSettings,
+    old_display: &str,
+    new_display: Option<&str>,
+    delimiter: &str,
+) {
+    let account = settings.email.trim().to_ascii_lowercase();
+    let mut state = load_sync_state(store, &account);
+    let mut folders = std::collections::HashMap::new();
+    for (name, value) in state.folders.drain() {
+        let display = decode_modified_utf7(&name);
+        match rewrite_path_prefix(&display, old_display, new_display.unwrap_or(""), delimiter) {
+            Some(rewritten) if new_display.is_some() => {
+                folders.insert(encode_modified_utf7(&rewritten), value);
+            }
+            Some(_) => { /* deleted subtree: drop state */ }
+            None => {
+                folders.insert(name, value);
+            }
+        }
+    }
+    state.folders = folders;
+    state.updated_at = Utc::now().to_rfc3339();
+    save_sync_state(store, &state);
+}
+
+/// Create a server folder (root or under `parent_path`, display form),
+/// add it to the sync checklist and refresh folder defs. The caller syncs
+/// it (through the coordinator) so IDLE/poll pick it up with fresh settings.
+pub fn create_server_folder(
+    store: &Store,
+    settings: &AccountSettings,
+    parent_path: Option<&str>,
+    name: &str,
+) -> Result<FolderOpResult, String> {
+    let mut session = connect_imap(settings)?;
+    let folders = list_folders_on_session(&mut session, settings)?;
+    let delimiter = server_delimiter(&folders);
+    let leaf = validate_folder_segment(name, &delimiter)?;
+    let parent = parent_path.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(parent) = parent {
+        if find_folder(&folders, parent).is_none() {
+            let _ = session.logout();
+            return Err(format!("父資料夾「{parent}」不存在於伺服器，請重新整理後再試"));
+        }
+    }
+    let display_path = match parent {
+        Some(parent) => format!("{parent}{delimiter}{leaf}"),
+        None => leaf.clone(),
+    };
+    if find_folder(&folders, &display_path).is_some() {
+        let _ = session.logout();
+        return Err(format!("已經有同名資料夾「{display_path}」"));
+    }
+    let wire = encode_modified_utf7(&display_path);
+    let created = session
+        .create(&wire)
+        .map_err(|e| format!("在伺服器建立資料夾「{display_path}」失敗：{e}"));
+    if let Err(message) = created {
+        let _ = session.logout();
+        return Err(message);
+    }
+    // Refresh defs from the server so the sidebar tree is authoritative.
+    let folders = list_folders_on_session(&mut session, settings)?;
+    let _ = session.logout();
+    let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
+    store
+        .save_server_folders(defs)
+        .map_err(|e| e.to_string())?;
+    let def = find_folder(&folders, &display_path);
+    let wire_name = def.map(|f| f.name.clone()).unwrap_or(wire);
+    let local_id = def
+        .map(|f| f.local_id.clone())
+        .unwrap_or_else(|| local_folder_id(&wire_name, None));
+    let added_to_sync = store.add_sync_folder(&wire_name).map_err(|e| e.to_string())?;
+    Ok(FolderOpResult {
+        path: display_path.clone(),
+        local_id,
+        added_to_sync,
+        removed_emails: 0,
+        message: format!("已建立資料夾「{display_path}」並加入同步"),
+    })
+}
+
+/// Rename and/or re-parent a server folder (whole subtree follows).
+/// Local references (sync checklist, sync state, message locations, view
+/// ids) are rewritten to the new prefix; UIDs and labels are untouched.
+pub fn rename_server_folder(
+    store: &Store,
+    settings: &AccountSettings,
+    old_display: &str,
+    new_display: &str,
+) -> Result<FolderOpResult, String> {
+    let old_display = old_display.trim();
+    let new_display = new_display.trim();
+    let mut session = connect_imap(settings)?;
+    let folders = list_folders_on_session(&mut session, settings)?;
+    let delimiter = server_delimiter(&folders);
+    let Some(folder) = find_folder(&folders, old_display) else {
+        let _ = session.logout();
+        return Err(format!("資料夾「{old_display}」不存在於伺服器，請重新整理後再試"));
+    };
+    if let Some(reason) = is_protected_folder(folder) {
+        let _ = session.logout();
+        return Err(reason);
+    }
+    // Validate every segment of the new path.
+    let segments: Vec<&str> = new_display.split(&delimiter).collect();
+    if segments.iter().any(|s| s.trim().is_empty()) {
+        let _ = session.logout();
+        return Err("新路徑不能有空白的層級".to_string());
+    }
+    for segment in &segments {
+        if let Err(message) = validate_folder_segment(segment, &delimiter) {
+            let _ = session.logout();
+            return Err(message);
+        }
+    }
+    let new_display = segments
+        .iter()
+        .map(|s| s.trim())
+        .collect::<Vec<_>>()
+        .join(&delimiter);
+    if new_display.eq_ignore_ascii_case(old_display) {
+        let _ = session.logout();
+        return Err("新名稱與目前相同，沒有變更".to_string());
+    }
+    if path_is_in_subtree(&new_display, old_display, &delimiter) {
+        let _ = session.logout();
+        return Err("不能把資料夾搬到它自己的子資料夾底下".to_string());
+    }
+    if find_folder(&folders, &new_display).is_some() {
+        let _ = session.logout();
+        return Err(format!("已經有同名資料夾「{new_display}」"));
+    }
+    if segments.len() > 1 {
+        let parent = segments[..segments.len() - 1].join(&delimiter);
+        if find_folder(&folders, &parent).is_none() {
+            let _ = session.logout();
+            return Err(format!("目標父資料夾「{parent}」不存在於伺服器"));
+        }
+    }
+    let old_wire = folder.name.clone();
+    let new_wire = encode_modified_utf7(&new_display);
+    let renamed = session
+        .rename(&old_wire, &new_wire)
+        .map_err(|e| format!("在伺服器改名/搬移資料夾「{old_display}」失敗：{e}"));
+    if let Err(message) = renamed {
+        let _ = session.logout();
+        return Err(message);
+    }
+    let folders = list_folders_on_session(&mut session, settings)?;
+    let _ = session.logout();
+    // Local bookkeeping follows the new prefix.
+    store
+        .rename_sync_folder_prefix(old_display, &new_display, &delimiter)
+        .map_err(|e| e.to_string())?;
+    rewrite_sync_state(store, settings, old_display, Some(&new_display), &delimiter);
+    store
+        .rename_folder_paths(old_display, &new_display, &delimiter)
+        .map_err(|e| e.to_string())?;
+    let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
+    store
+        .save_server_folders(defs)
+        .map_err(|e| e.to_string())?;
+    let local_id = find_folder(&folders, &new_display)
+        .map(|f| f.local_id.clone())
+        .unwrap_or_else(|| format!("imap:{new_display}"));
+    Ok(FolderOpResult {
+        path: new_display.clone(),
+        local_id,
+        added_to_sync: false,
+        removed_emails: 0,
+        message: format!("資料夾已改為「{new_display}」，子資料夾與郵件位置已跟著更新"),
+    })
+}
+
+/// Delete a server folder and its whole subtree (deepest first; mail in
+/// them is deleted on the server — standard IMAP DELETE semantics, the UI
+/// confirms with counts first). Local copies that only lived there are
+/// removed too; copies in other folders survive.
+pub fn delete_server_folder(
+    store: &Store,
+    settings: &AccountSettings,
+    display_path: &str,
+) -> Result<FolderOpResult, String> {
+    let display_path = display_path.trim();
+    let mut session = connect_imap(settings)?;
+    let folders = list_folders_on_session(&mut session, settings)?;
+    let delimiter = server_delimiter(&folders);
+    let Some(folder) = find_folder(&folders, display_path) else {
+        let _ = session.logout();
+        return Err(format!("資料夾「{display_path}」不存在於伺服器，請重新整理後再試"));
+    };
+    if let Some(reason) = is_protected_folder(folder) {
+        let _ = session.logout();
+        return Err(reason);
+    }
+    let mut subtree: Vec<&ImapFolderInfo> = folders
+        .iter()
+        .filter(|f| path_is_in_subtree(&f.display_name, display_path, &delimiter))
+        .collect();
+    // Deepest first: many servers refuse to delete a folder that still
+    // has inferior hierarchical names.
+    subtree.sort_by_key(|f| std::cmp::Reverse(f.display_name.matches(&delimiter).count()));
+    let mut errors: Vec<String> = Vec::new();
+    for target in &subtree {
+        if let Err(e) = session.delete(&target.name) {
+            errors.push(format!("刪除「{}」失敗：{e}", target.display_name));
+        }
+    }
+    // Re-list: local cleanup follows what actually disappeared.
+    let folders_after = list_folders_on_session(&mut session, settings)?;
+    let _ = session.logout();
+    let still_there = find_folder(&folders_after, display_path).is_some();
+    let mut removed_emails = 0usize;
+    if !still_there {
+        store
+            .remove_sync_folder_subtree(display_path, &delimiter)
+            .map_err(|e| e.to_string())?;
+        rewrite_sync_state(store, settings, display_path, None, &delimiter);
+        removed_emails = store
+            .delete_folder_local(display_path, &delimiter)
+            .map_err(|e| e.to_string())?;
+    }
+    let defs: Vec<ServerFolderDef> = folders_after.iter().map(|f| f.def()).collect();
+    store
+        .save_server_folders(defs)
+        .map_err(|e| e.to_string())?;
+    if !errors.is_empty() {
+        return Err(format!(
+            "刪除資料夾未完全成功：{}。{}",
+            errors.join("；"),
+            if still_there {
+                "資料夾仍在伺服器上，本機資料未變更"
+            } else {
+                "資料夾已刪除，本機已同步清理"
+            }
+        ));
+    }
+    Ok(FolderOpResult {
+        path: display_path.to_string(),
+        local_id: format!("imap:{display_path}"),
+        added_to_sync: false,
+        removed_emails,
+        message: format!(
+            "已刪除資料夾「{display_path}」及其子資料夾，本機移除 {removed_emails} 封只存在該處的郵件副本"
+        ),
+    })
+}
+
 /// Parse one raw RFC 822 message fetched from IMAP. Returns `None` when the parser cannot
 /// make sense of the payload at all.
 pub fn parse_fetched_message(
@@ -915,6 +1722,7 @@ pub fn parse_fetched_message(
     local_folder: &str,
     seen: bool,
     flagged: bool,
+    keywords: Vec<String>,
     internal_date: Option<DateTime<Utc>>,
     imap_uid: Option<u32>,
     uid_validity: Option<u32>,
@@ -1060,6 +1868,7 @@ pub fn parse_fetched_message(
         date,
         read: seen,
         starred: flagged,
+        keywords,
         body_md,
         attachments,
         imap_uid,
@@ -1908,7 +2717,7 @@ JVBERi0xLjQ=\r\n\
 
     #[test]
     fn parses_headers_body_and_attachments() {
-        let msg = parse_fetched_message(SAMPLE, "INBOX", "inbox", false, true, None, Some(42), Some(7)).unwrap();
+        let msg = parse_fetched_message(SAMPLE, "INBOX", "inbox", false, true, vec![], None, Some(42), Some(7)).unwrap();
         assert_eq!(msg.message_id.as_deref(), Some("msg-123@example.com"));
         assert_eq!(msg.dedupe_key, "msg-123@example.com");
         assert_eq!(msg.subject, "測試郵件");
@@ -1937,14 +2746,14 @@ JVBERi0xLjQ=\r\n\
     #[test]
     fn plain_text_fallback_and_content_hash_dedupe() {
         let raw = b"From: bob@example.com\r\nTo: alex.lin@webmaila.app\r\nSubject: Plain\r\nDate: Tue, 15 Dec 2026 10:00:00 +0000\r\n\r\nJust text body\r\n";
-        let msg = parse_fetched_message(raw, "INBOX", "inbox", true, false, None, None, None).unwrap();
+        let msg = parse_fetched_message(raw, "INBOX", "inbox", true, false, vec![], None, None, None).unwrap();
         assert_eq!(msg.message_id, None);
         assert!(msg.dedupe_key.starts_with("raw-"));
         assert_eq!(msg.body_md, "Just text body");
         assert!(msg.read);
         assert_eq!(msg.from.email, "bob@example.com");
         // Same content gives the same dedupe key.
-        let again = parse_fetched_message(raw, "INBOX", "inbox", true, false, None, None, None).unwrap();
+        let again = parse_fetched_message(raw, "INBOX", "inbox", true, false, vec![], None, None, None).unwrap();
         assert_eq!(again.dedupe_key, msg.dedupe_key);
     }
 
@@ -2038,7 +2847,7 @@ JVBERi0xLjQ=\r\n\
         let raw = format!(
             "From: hua.li@webmaila.test\r\nTo: ming.wang@webmaila.test\r\nSubject: 邀請\r\nMessage-ID: <inv-1@webmaila.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n請參加會議\r\n--b1\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n{ics}--b1--\r\n"
         );
-        let msg = parse_fetched_message(raw.as_bytes(), "INBOX", "inbox", false, false, None, Some(5), Some(9)).unwrap();
+        let msg = parse_fetched_message(raw.as_bytes(), "INBOX", "inbox", false, false, vec![], None, Some(5), Some(9)).unwrap();
         let cal = msg.calendar.expect("calendar parsed");
         assert_eq!(cal.uid, "evt-1@webmaila.test");
         assert_eq!(cal.method, "REQUEST");
@@ -2058,6 +2867,31 @@ JVBERi0xLjQ=\r\n\
         assert_eq!(decode_modified_utf7("&XAhoSA-"), "專案");
         assert_eq!(decode_modified_utf7("A &- B"), "A & B");
         assert_eq!(decode_modified_utf7("專案/曜星"), "專案/曜星");
+    }
+
+    #[test]
+    fn encodes_modified_utf7_folder_names() {
+        assert_eq!(encode_modified_utf7("INBOX"), "INBOX");
+        assert_eq!(encode_modified_utf7("專案"), "&XAhoSA-");
+        assert_eq!(encode_modified_utf7("A & B"), "A &- B");
+        for name in ["專案/曜星/2027", "客戶/鼎峰/報價", "Archive/2024 封存", "emoji 📁 資料夾"] {
+            assert_eq!(decode_modified_utf7(&encode_modified_utf7(name)), name);
+        }
+    }
+
+    #[test]
+    fn folder_path_prefix_rewrite_and_validation() {
+        assert!(path_is_in_subtree("專案/曜星/2027", "專案/曜星", "/"));
+        assert!(!path_is_in_subtree("專案2/曜星", "專案", "/"));
+        assert_eq!(
+            rewrite_path_prefix("專案/曜星/2027", "專案/曜星", "客戶/曜星", "/").as_deref(),
+            Some("客戶/曜星/2027")
+        );
+        assert_eq!(rewrite_path_prefix("客戶/報價", "專案", "新專案", "/"), None);
+        assert!(validate_folder_segment("  ", "/").is_err());
+        assert!(validate_folder_segment("a/b", "/").is_err());
+        assert_eq!(validate_folder_segment(" 2024.01 ", "/").unwrap(), "2024.01");
+        assert!(validate_folder_segment("INBOX", "/").is_err());
     }
 
     #[test]

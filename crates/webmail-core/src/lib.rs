@@ -5,6 +5,7 @@
 
 pub mod calendar;
 pub mod idle;
+pub mod keywords;
 pub mod mailio;
 pub mod markdown;
 pub mod media;

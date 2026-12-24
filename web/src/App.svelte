@@ -12,6 +12,10 @@
   import CommandPalette from './components/CommandPalette.svelte'
   import SettingsModal from './components/SettingsModal.svelte'
   import ToastHost from './components/ToastHost.svelte'
+  import ContextMenu, { type ContextMenuItem } from './components/ContextMenu.svelte'
+  import FolderTreeMenu from './components/FolderTreeMenu.svelte'
+  import FolderNameDialog from './components/FolderNameDialog.svelte'
+  import type { SidebarFolderRef } from './components/Sidebar.svelte'
   import BrandMark from './components/BrandMark.svelte'
   import type {
     Attachment,
@@ -26,6 +30,7 @@
     SettingsPublic,
     SortMode,
     SyncReport,
+    ImapFolderInfo,
     ThreadDetail,
     ThreadSummary,
     ThreadView
@@ -44,8 +49,18 @@
     singleSelection,
     selectionRange,
     targetCapabilities,
+    threadQuickActions,
     toggleChecked
   } from './lib/actions'
+  import {
+    folderPathExists,
+    isInSubtree,
+    joinPath,
+    leafName,
+    parentPath,
+    rewritePathPrefix,
+    subtreeStats
+  } from './lib/folderOps'
 
   interface ComposeState {
     key: number
@@ -294,11 +309,14 @@
       }
       if (status.lastSyncAt && status.lastSyncAt !== lastSeenSyncAt) {
         lastSeenSyncAt = status.lastSyncAt
-        if (status.lastAdded > 0) {
+        if (status.lastAdded > 0 || (status.lastChanged ?? 0) > 0) {
           // Refresh list + folder unread counts only; do not disturb the reader
-          // or an in-progress compose.
+          // or an in-progress compose. Flag-only changes (read/star/label
+          // from another client) refresh silently.
           await refreshAll({ closeIfMissing: false })
-          pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
+          if (status.lastAdded > 0) {
+            pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
+          }
         }
       }
     } catch {
@@ -920,7 +938,11 @@
       if (boot) {
         boot = { ...boot, labels: boot.labels.map((l) => (l.id === updated.id ? updated : l)) }
       }
-      pushToast(`標籤已更新為「${updated.name}」`, 'success')
+      if (updated.syncError) {
+        pushToast(`標籤已更新為「${updated.name}」`, 'info', updated.syncError)
+      } else {
+        pushToast(`標籤已更新為「${updated.name}」`, 'success')
+      }
       void refreshLabels()
       return true
     } catch (err) {
@@ -942,12 +964,344 @@
       pushToast(
         `已刪除標籤「${label.name}」`,
         'info',
-        `已從 ${result.affectedThreads} 個對話移除標記，郵件未刪除`
+        result.syncError ??
+          `已從 ${result.affectedThreads} 個對話移除標記，郵件未刪除`
       )
       return true
     } catch (err) {
       pushToast('刪除標籤失敗', 'error', (err as Error).message)
       return false
+    }
+  }
+
+// ---------- Server folder management ----------
+  let serverFolders = $state<ImapFolderInfo[]>([])
+  let serverFoldersLoading = $state(false)
+  let serverFoldersError = $state('')
+  let folderBusy = $state(false)
+  const folderDelimiter = $derived(
+    serverFolders.find((f) => f.delimiter)?.delimiter ||
+      boot?.folders.find((f) => f.delimiter)?.delimiter ||
+      '/'
+  )
+
+  interface FolderContextState {
+    x: number
+    y: number
+    folder: SidebarFolderRef
+  }
+  interface ThreadContextState {
+    x: number
+    y: number
+    thread: ThreadSummary
+  }
+  let folderContext = $state<FolderContextState | null>(null)
+  let threadContext = $state<ThreadContextState | null>(null)
+  let moveMenu = $state<{
+    anchor: HTMLElement | null
+    point: { x: number; y: number } | null
+    threadIds: string[]
+    summaries: ThreadSummary[]
+  } | null>(null)
+  let parentMenu = $state<{ path: string; point: { x: number; y: number } } | null>(null)
+  let nameDialog = $state<
+    | { mode: 'create'; parentPath: string | null }
+    | { mode: 'rename'; path: string }
+    | null
+  >(null)
+
+  async function loadServerFolders(): Promise<ImapFolderInfo[]> {
+    serverFoldersLoading = true
+    serverFoldersError = ''
+    try {
+      serverFolders = await api.imapFoldersSaved()
+      return serverFolders
+    } catch (err) {
+      serverFoldersError = (err as Error).message
+      return []
+    } finally {
+      serverFoldersLoading = false
+    }
+  }
+
+  function summariesFor(threadIds: string[]): ThreadSummary[] {
+    return threadIds
+      .map(
+        (id) =>
+          checkedSummaries.find((t) => t.id === id) ??
+          threads.find((t) => t?.id === id) ??
+          (readerSummary?.id === id ? readerSummary : null)
+      )
+      .filter((t): t is ThreadSummary => t !== null)
+  }
+
+  /** Move threads to an arbitrary folder; reader advances like archive. */
+  async function performMoveToFolder(
+    threadIds: string[],
+    summaries: ThreadSummary[],
+    targetPath: string | null,
+    targetLocalId: string | null,
+    targetLabel: string
+  ) {
+    if (threadIds.length === 0) return
+    if (bulkBusy || folderBusy) {
+      pushToast('上一項操作處理中，請稍候', 'info')
+      return
+    }
+    const emailIds = resolveEmailIds(threadIds, summaries[0] ?? null)
+    const openedAffected = selectedThreadId !== null && threadIds.includes(selectedThreadId)
+    const removesOpened =
+      openedAffected &&
+      !activeLabel &&
+      activeFolder !== 'starred' &&
+      targetLocalId !== null &&
+      targetLocalId !== activeFolder
+    const neighbour = removesOpened
+      ? nextThreadCandidate(threads, selectedThreadId, threadIds)
+      : null
+    bulkBusy = true
+    try {
+      const result = await api.moveToFolder(emailIds, targetPath, targetLocalId)
+      setChecked(checkedSummaries.filter((t) => !threadIds.includes(t.id)))
+      await refreshAll({ closeIfMissing: false })
+      if (removesOpened) {
+        if (neighbour) {
+          setChecked(singleSelection(neighbour))
+          const neighbourIndex = threads.findIndex((t) => t?.id === neighbour.id)
+          if (neighbourIndex !== -1) selectionAnchor = neighbourIndex
+          selectThread(neighbour)
+        } else closeReader()
+      }
+      const moved = result.updated
+      if (moved > 0) {
+        pushToast(
+          `已將 ${moved} 封郵件移至「${targetLabel}」`,
+          'success',
+          result.addedToSync
+            ? '目標資料夾原本未同步，已自動加入同步清單並完成首次同步'
+            : result.serverMoved
+              ? '已同步搬移伺服器上的郵件，標籤與已讀/星號不受影響'
+              : undefined
+        )
+      }
+      if (result.errors && result.errors.length > 0) {
+        pushToast(
+          moved > 0 ? `有 ${result.errors.length} 封未能搬移` : '搬移失敗，郵件保留原位置',
+          'error',
+          result.errors[0]
+        )
+      }
+      void loadServerFolders()
+    } catch (err) {
+      pushToast('搬移失敗，郵件保留原位置', 'error', (err as Error).message)
+    } finally {
+      bulkBusy = false
+    }
+  }
+
+  function openMoveMenu(
+    anchor: HTMLElement | null,
+    point: { x: number; y: number } | null,
+    threadIds: string[],
+    summaries: ThreadSummary[]
+  ) {
+    if (threadIds.length === 0) {
+      pushToast('先點選一封郵件，或選取要搬移的對話', 'info')
+      return
+    }
+    moveMenu = { anchor, point, threadIds, summaries }
+    void loadServerFolders()
+  }
+
+  function handleMoveFromBar(anchor: HTMLElement) {
+    openMoveMenu(anchor, null, actionTargets.ids, targetSummaries)
+  }
+
+  function handleDropThreads(target: SidebarFolderRef, threadIds: string[]) {
+    const summaries = summariesFor(threadIds)
+    if (
+      summaries.length > 0 &&
+      summaries.every((t) => t.latestFolder === target.localId)
+    ) {
+      pushToast('郵件已經在這個資料夾裡了', 'info')
+      return
+    }
+    const label =
+      target.path ??
+      boot?.folders.find((f) => f.id === target.localId)?.imapName ??
+      target.localId
+    void performMoveToFolder(threadIds, summaries, target.path, target.localId, label)
+  }
+
+  async function doCreateFolder(parentPath: string | null, name: string): Promise<boolean> {
+    const result = await api.createFolder(parentPath, name)
+    await refreshAll({ closeIfMissing: false })
+    void loadServerFolders()
+    pushToast(result.message, 'success')
+    return true
+  }
+
+  async function doRenameFolder(path: string, newPath: string): Promise<boolean> {
+    const result = await api.renameFolder(path, newPath)
+    // Keep viewing the same folder under its new path.
+    if (activeFolder.startsWith('imap:')) {
+      const current = activeFolder.slice('imap:'.length)
+      const rewritten = rewritePathPrefix(current, path, newPath, folderDelimiter)
+      if (rewritten) activeFolder = `imap:${rewritten}`
+    }
+    await refreshAll({ closeIfMissing: false })
+    void loadServerFolders()
+    pushToast(result.message, 'success')
+    return true
+  }
+
+  function handleDropFolder(sourcePath: string, targetParentPath: string | null) {
+    const currentParent = parentPath(sourcePath, folderDelimiter)
+    if ((currentParent ?? null) === (targetParentPath ?? null)) {
+      pushToast('資料夾已經在這個位置了', 'info')
+      return
+    }
+    if (targetParentPath && isInSubtree(targetParentPath, sourcePath, folderDelimiter)) {
+      pushToast('不能把資料夾搬到它自己的子資料夾底下', 'error')
+      return
+    }
+    const newPath = joinPath(
+      targetParentPath,
+      leafName(sourcePath, folderDelimiter),
+      folderDelimiter
+    )
+    folderBusy = true
+    doRenameFolder(sourcePath, newPath)
+      .catch((err) => pushToast('搬移資料夾失敗', 'error', (err as Error).message))
+      .finally(() => (folderBusy = false))
+  }
+
+  async function handleDeleteFolder(ref: SidebarFolderRef) {
+    if (!ref.path || folderBusy) return
+    const folders = await loadServerFolders()
+    const stats = subtreeStats(folders, ref.path, folderDelimiter)
+    const ok = window.confirm(
+      `確定要刪除伺服器資料夾「${ref.path}」嗎？\n\n` +
+        `・子資料夾：${stats.children} 個（會一併刪除）\n` +
+        `・伺服器上的郵件：共 ${stats.messages} 封，將從伺服器永久刪除，無法復原\n` +
+        `・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響`
+    )
+    if (!ok) return
+    folderBusy = true
+    try {
+      const result = await api.deleteFolder(ref.path)
+      if (
+        activeFolder.startsWith('imap:') &&
+        isInSubtree(activeFolder.slice('imap:'.length), ref.path, folderDelimiter)
+      ) {
+        selectFolder('inbox')
+      }
+      await refreshAll({ closeIfMissing: false })
+      void loadServerFolders()
+      pushToast(result.message, 'success')
+    } catch (err) {
+      pushToast('刪除資料夾失敗', 'error', (err as Error).message)
+      await refreshAll({ closeIfMissing: false })
+    } finally {
+      folderBusy = false
+    }
+  }
+
+  function folderContextItems(ref: SidebarFolderRef): ContextMenuItem[] {
+    const isStarred = ref.localId === 'starred'
+    const isSpecial = !ref.custom
+    const protectedReason = isStarred
+      ? '不是伺服器資料夾'
+      : isSpecial
+        ? '系統資料夾'
+        : !ref.exists
+          ? '伺服器上不存在'
+          : undefined
+    return [
+      {
+        id: 'create-child',
+        label: '新增子資料夾',
+        disabled: isStarred || !ref.path,
+        reason: isStarred ? '不是伺服器資料夾' : !ref.path ? '資料夾尚未建立' : undefined
+      },
+      {
+        id: 'rename',
+        label: '重新命名',
+        disabled: Boolean(protectedReason),
+        reason: protectedReason
+      },
+      {
+        id: 'move',
+        label: '搬移到…',
+        disabled: Boolean(protectedReason),
+        reason: protectedReason
+      },
+      {
+        id: 'delete',
+        label: '刪除資料夾',
+        danger: true,
+        separatorBefore: true,
+        disabled: Boolean(protectedReason),
+        reason: protectedReason
+      }
+    ]
+  }
+
+  function handleFolderContextPick(id: string) {
+    const ctx = folderContext
+    folderContext = null
+    if (!ctx) return
+    const ref = ctx.folder
+    if (id === 'create-child' && ref.path) {
+      nameDialog = { mode: 'create', parentPath: ref.path }
+    } else if (id === 'rename' && ref.path) {
+      nameDialog = { mode: 'rename', path: ref.path }
+    } else if (id === 'move' && ref.path) {
+      parentMenu = { path: ref.path, point: { x: ctx.x, y: ctx.y } }
+      void loadServerFolders()
+    } else if (id === 'delete') {
+      void handleDeleteFolder(ref)
+    }
+  }
+
+  function threadContextItems(thread: ThreadSummary): ContextMenuItem[] {
+    const inSelection = selectedIds.includes(thread.id) && selectedIds.length > 1
+    const count = inSelection ? selectedIds.length : 1
+    const qa = threadQuickActions(thread.latestFolder)
+    const items: ContextMenuItem[] = [
+      { id: 'move-to', label: count > 1 ? `移動 ${count} 個對話到資料夾…` : '移動到資料夾…' }
+    ]
+    if (qa.archiveAction) {
+      items.push({ id: qa.archiveAction, label: qa.archiveLabel, separatorBefore: true })
+    }
+    if (qa.canJunk) items.push({ id: 'junk', label: '回報為垃圾郵件' })
+    if (qa.canMarkReadToggle) {
+      items.push({
+        id: thread.unread ? 'markRead' : 'markUnread',
+        label: thread.unread ? '標示為已讀' : '標示為未讀'
+      })
+    }
+    if (qa.canStar) {
+      items.push({ id: thread.starred ? 'unstar' : 'star', label: thread.starred ? '移除星號' : '加上星號' })
+    }
+    items.push({ id: qa.deleteAction, label: qa.deleteLabel, danger: true, separatorBefore: true })
+    return items
+  }
+
+  function handleThreadContextPick(id: string) {
+    const ctx = threadContext
+    threadContext = null
+    if (!ctx) return
+    const thread = ctx.thread
+    const inSelection = selectedIds.includes(thread.id)
+    const threadIds = inSelection ? [...selectedIds] : [thread.id]
+    const summaries = inSelection ? checkedSummaries : [thread]
+    if (id === 'move-to') {
+      openMoveMenu(null, { x: ctx.x, y: ctx.y }, threadIds, summaries)
+    } else {
+      void performBulk(threadIds, summaries[0] ?? null, id as BulkAction, undefined, {
+        consumeSelection: inSelection
+      })
     }
   }
 
@@ -1510,6 +1864,14 @@
         onCompose={() => openCompose()}
         onClose={() => (sidebarOpen = false)}
         onToggleCollapsed={toggleSidebar}
+        onFolderContextMenu={(folder, event) =>
+          (folderContext = { x: event.clientX, y: event.clientY, folder })}
+        onCreateFolder={(parentPath) => {
+          nameDialog = { mode: 'create', parentPath }
+          void loadServerFolders()
+        }}
+        onDropThreads={handleDropThreads}
+        onDropFolder={handleDropFolder}
         onCreateLabel={handleCreateLabel}
         onUpdateLabel={handleUpdateLabel}
         onDeleteLabel={handleDeleteLabel}
@@ -1553,6 +1915,7 @@
           busy={bulkBusy}
           {refreshing}
           onBulk={handleBulkFromBar}
+          onMoveTo={handleMoveFromBar}
           onCreateLabel={handleCreateLabel}
           onClearSelection={clearChecked}
           onCloseReader={() => {
@@ -1595,6 +1958,8 @@
             onClearSelection={clearChecked}
             onToggleStar={handleToggleStar}
             onQuickAction={handleQuickAction}
+            onThreadContextMenu={(thread, event) =>
+              (threadContext = { x: event.clientX, y: event.clientY, thread })}
             onFilterChange={handleFilterChange}
             onCategoryChange={handleCategoryChange}
             onClearFilters={clearFilters}
@@ -1720,6 +2085,115 @@
       onSaved={handleSettingsSaved}
       onSynced={handleMailSynced}
     />
+  {/if}
+
+  {#if folderContext}
+    <ContextMenu
+      items={folderContextItems(folderContext.folder)}
+      x={folderContext.x}
+      y={folderContext.y}
+      onPick={handleFolderContextPick}
+      onClose={() => (folderContext = null)}
+    />
+  {/if}
+
+  {#if threadContext}
+    <ContextMenu
+      items={threadContextItems(threadContext.thread)}
+      x={threadContext.x}
+      y={threadContext.y}
+      onPick={handleThreadContextPick}
+      onClose={() => (threadContext = null)}
+    />
+  {/if}
+
+  {#if moveMenu}
+    <FolderTreeMenu
+      folders={serverFolders}
+      title={moveMenu.threadIds.length > 1
+        ? `移動 ${moveMenu.threadIds.length} 個對話到…`
+        : '移動到資料夾…'}
+      mode="move"
+      currentLocalId={!activeLabel && activeFolder !== 'starred' ? activeFolder : null}
+      loading={serverFoldersLoading}
+      error={serverFoldersError}
+      anchor={moveMenu.anchor}
+      point={moveMenu.point}
+      onPick={(path, info) => {
+        const menu = moveMenu
+        moveMenu = null
+        if (menu && path) {
+          void performMoveToFolder(
+            menu.threadIds,
+            menu.summaries,
+            path,
+            info?.localId ?? null,
+            path
+          )
+        }
+      }}
+      onClose={() => (moveMenu = null)}
+    />
+  {/if}
+
+  {#if parentMenu}
+    <FolderTreeMenu
+      folders={serverFolders}
+      title={`搬移「${parentMenu.path}」到…`}
+      mode="parent"
+      excludeSubtreePath={parentMenu.path}
+      currentParentPath={parentPath(parentMenu.path, folderDelimiter)}
+      allowRoot
+      loading={serverFoldersLoading}
+      error={serverFoldersError}
+      point={parentMenu.point}
+      onPick={(path) => {
+        const menu = parentMenu
+        parentMenu = null
+        if (menu) handleDropFolder(menu.path, path)
+      }}
+      onClose={() => (parentMenu = null)}
+    />
+  {/if}
+
+  {#if nameDialog}
+    {#if nameDialog.mode === 'create'}
+      {@const parent = nameDialog.parentPath}
+      <FolderNameDialog
+        title="新增伺服器資料夾"
+        subtitle={parent
+          ? `建立在「${parent}」底下，建立後自動加入同步。`
+          : '建立在根目錄，建立後自動加入同步。'}
+        delimiter={folderDelimiter}
+        submitLabel="建立"
+        validate={(name) =>
+          folderPathExists(serverFolders, joinPath(parent, name, folderDelimiter))
+            ? '已經有同名資料夾'
+            : null}
+        onSubmit={(name) => doCreateFolder(parent, name)}
+        onClose={() => (nameDialog = null)}
+      />
+    {:else}
+      {@const path = nameDialog.path}
+      <FolderNameDialog
+        title="重新命名資料夾"
+        subtitle={`目前路徑：${path}（子資料夾與郵件位置會跟著更新）`}
+        initialName={leafName(path, folderDelimiter)}
+        delimiter={folderDelimiter}
+        submitLabel="儲存"
+        validate={(name) => {
+          const newPath = joinPath(parentPath(path, folderDelimiter), name, folderDelimiter)
+          if (newPath.toLowerCase() === path.toLowerCase()) return '新名稱與目前相同'
+          return folderPathExists(serverFolders, newPath, path) ? '已經有同名資料夾' : null
+        }}
+        onSubmit={(name) =>
+          doRenameFolder(
+            path,
+            joinPath(parentPath(path, folderDelimiter), name, folderDelimiter)
+          )}
+        onClose={() => (nameDialog = null)}
+      />
+    {/if}
   {/if}
 
   {#if shortcutsOpen}

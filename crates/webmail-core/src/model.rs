@@ -45,6 +45,10 @@ pub struct LabelDeleteResult {
     /// Messages that had the label removed (mail itself is never deleted).
     pub affected_emails: usize,
     pub affected_threads: usize,
+    /// Set when the local change succeeded but writing the keyword change
+    /// back to the IMAP server failed; the op stays queued for retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -326,6 +330,105 @@ pub fn decode_modified_utf7(input: &str) -> String {
     out
 }
 
+/// Encode a display folder name to IMAP modified UTF-7 (RFC 3501 §5.1.3)
+/// for CREATE/RENAME/MOVE. Printable ASCII passes through (so hierarchy
+/// delimiters stay intact), `&` becomes `&-`, and runs of other characters
+/// become `&<base64 of UTF-16BE, ',' for '/'>-` without padding.
+pub fn encode_modified_utf7(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    let mut out = String::new();
+    let mut run: Vec<u16> = Vec::new();
+    let flush = |out: &mut String, run: &mut Vec<u16>| {
+        if run.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = run.iter().flat_map(|u| u.to_be_bytes()).collect();
+        out.push('&');
+        for chunk in bytes.chunks(3) {
+            let mut acc: u32 = 0;
+            for (i, b) in chunk.iter().enumerate() {
+                acc |= (*b as u32) << (16 - 8 * i);
+            }
+            let chars = match chunk.len() {
+                1 => 2,
+                2 => 3,
+                _ => 4,
+            };
+            for i in 0..chars {
+                out.push(TABLE[((acc >> (18 - 6 * i)) & 0x3f) as usize] as char);
+            }
+        }
+        out.push('-');
+        run.clear();
+    };
+    for ch in input.chars() {
+        if ch == '&' {
+            flush(&mut out, &mut run);
+            out.push_str("&-");
+        } else if (' '..='~').contains(&ch) {
+            flush(&mut out, &mut run);
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            run.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    flush(&mut out, &mut run);
+    out
+}
+
+/// True when `path` equals `ancestor` or lives under it (display names,
+/// case-insensitive, delimiter-aware so 專案2 is not under 專案).
+pub fn path_is_in_subtree(path: &str, ancestor: &str, delimiter: &str) -> bool {
+    let path_l = path.to_lowercase();
+    let ancestor_l = ancestor.to_lowercase();
+    path_l == ancestor_l
+        || (!delimiter.is_empty()
+            && path_l.starts_with(&format!("{ancestor_l}{delimiter}")))
+}
+
+/// Rewrite a display path prefix (folder rename/move): `專案/曜星/2027`
+/// under old `專案/曜星` renamed to `客戶/曜星` becomes `客戶/曜星/2027`.
+/// Returns None when `path` is outside the renamed subtree.
+pub fn rewrite_path_prefix(
+    path: &str,
+    old_prefix: &str,
+    new_prefix: &str,
+    delimiter: &str,
+) -> Option<String> {
+    if !path_is_in_subtree(path, old_prefix, delimiter) {
+        return None;
+    }
+    // Slice by chars of the old prefix; case may differ but lengths of the
+    // matched prefix in chars are the same for the names we handle.
+    let suffix: String = path.chars().skip(old_prefix.chars().count()).collect();
+    Some(format!("{new_prefix}{suffix}"))
+}
+
+/// Validate one folder name segment (a leaf, not a path). Returns the
+/// trimmed name or a user-facing error.
+pub fn validate_folder_segment(name: &str, delimiter: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("資料夾名稱不能是空的".to_string());
+    }
+    if name.chars().count() > 100 {
+        return Err("資料夾名稱太長（最多 100 個字）".to_string());
+    }
+    if !delimiter.is_empty() && name.contains(delimiter) {
+        return Err(format!(
+            "資料夾名稱不能包含階層分隔符「{delimiter}」；要建子資料夾請在父資料夾上按右鍵選「新增子資料夾」"
+        ));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("資料夾名稱不能包含控制字元".to_string());
+    }
+    if name.eq_ignore_ascii_case("INBOX") {
+        return Err("INBOX 是系統保留名稱，不能使用".to_string());
+    }
+    Ok(name.to_string())
+}
+
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut values = Vec::with_capacity(input.len());
@@ -558,6 +661,9 @@ pub struct FolderInfo {
     /// tree for hierarchy, but clicking only expands/collapses.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub selectable: bool,
+    /// True when this server folder is checked for sync in settings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub synced: bool,
 }
 
 fn is_true(v: &bool) -> bool {
@@ -572,6 +678,10 @@ pub struct LabelInfo {
     pub color: String,
     pub total: u64,
     pub unread: u64,
+    /// Set on rename/recolor responses when the local change succeeded but
+    /// the IMAP keyword write-back failed (queued for retry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -599,7 +709,7 @@ pub struct Bootstrap {
     pub app: AppInfo,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkResult {
     pub updated: usize,
@@ -611,6 +721,13 @@ pub struct BulkResult {
     /// locally as well (no pretending the move succeeded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Move-to-folder: target was not checked for sync and has been added
+    /// (so moved mail stays visible instead of vanishing from local views).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub added_to_sync: bool,
+    /// Move-to-folder: display path of the target folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -658,4 +775,62 @@ pub struct DraftRequest {
     /// Upload ids staged via `POST /api/uploads` plus ids of attachments kept from a draft.
     #[serde(default)]
     pub attachment_ids: Option<Vec<String>>,
+}
+
+// ---------------------------------------------------------------------------
+// Server folder management (create / rename / move / delete / move mail)
+// ---------------------------------------------------------------------------
+
+/// Create a server folder. `parent_path` is the display path of the parent
+/// (None/empty = root); `name` is one leaf segment.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderCreateRequest {
+    #[serde(default)]
+    pub parent_path: Option<String>,
+    pub name: String,
+}
+
+/// Rename and/or re-parent a server folder: display paths, whole subtree
+/// follows (IMAP RENAME).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRenameRequest {
+    pub path: String,
+    pub new_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderDeleteRequest {
+    pub path: String,
+}
+
+/// Move messages to an arbitrary server folder. `target_path` is the
+/// display path; `target_local_id` (inbox/archive/trash/junk/sent/drafts/
+/// imap:…) disambiguates special views and lets the server create a
+/// missing special folder (e.g. Archive) like the fixed move actions do.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveToFolderRequest {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub target_local_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderOpResult {
+    /// Display path after the operation (deleted path for delete).
+    pub path: String,
+    pub local_id: String,
+    /// The folder was not checked for sync and has been added.
+    #[serde(default)]
+    pub added_to_sync: bool,
+    /// Local copies removed (folder delete only).
+    #[serde(default)]
+    pub removed_emails: usize,
+    pub message: String,
 }

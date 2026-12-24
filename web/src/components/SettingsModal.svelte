@@ -262,6 +262,21 @@
     }
   })
 
+  const labelSyncText = $derived.by(() => {
+    if (!idleStatus) return ''
+    const pending =
+      (idleStatus.pendingFlagOps ?? 0) > 0
+        ? `（${idleStatus.pendingFlagOps} 項待同步）`
+        : ''
+    if (idleStatus.labelSyncSupported === false) {
+      return `伺服器不支援標籤同步，標籤僅存本機；已讀/星號仍會同步${pending}`
+    }
+    if (idleStatus.labelSyncSupported === true) {
+      return `標籤、已讀、星號會同步到伺服器（IMAP keyword），換電腦同步後標籤自動重建${pending}`
+    }
+    return `標籤同步支援將於下次同步時確認${pending}`
+  })
+
   const idleLastSyncText = $derived.by(() => {
     if (!idleStatus?.lastSyncAt) return ''
     const when = new Date(idleStatus.lastSyncAt)
@@ -714,6 +729,7 @@
                 已勾選 {form.imapFolders.length} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。
                 勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。
                 封存/刪除/垃圾郵件會同步移動伺服器上的郵件。
+                {#if labelSyncText}<br />{labelSyncText}{/if}
               </p>
             {/if}
           </div>

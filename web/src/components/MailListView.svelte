@@ -37,6 +37,7 @@
   import { mediaUrl } from '@/lib/api'
   import { threadQuickActions } from '@/lib/actions'
   import { perfStats } from '@/lib/stats.svelte'
+  import { DRAG_THREADS } from '@/lib/drag'
   import {
     computeGridMetrics,
     computeVirtualGrid,
@@ -69,6 +70,7 @@
     onClearSelection: () => void
     onToggleStar: (thread: ThreadSummary) => void
     onQuickAction: (thread: ThreadSummary, action: BulkAction) => void
+    onThreadContextMenu: (thread: ThreadSummary, event: MouseEvent) => void
     onFilterChange: (view: ThreadView) => void
     onCategoryChange: (category: CategoryFilter) => void
     onClearFilters: () => void
@@ -100,6 +102,7 @@
     onClearSelection,
     onToggleStar,
     onQuickAction,
+    onThreadContextMenu,
     onFilterChange,
     onCategoryChange,
     onClearFilters,
@@ -366,6 +369,26 @@
     event.stopPropagation()
   }
 
+  /** Dragging a selected row drags the whole selection; dragging an
+   *  unselected row drags just it (selection itself is left alone). */
+  function rowDragStart(event: DragEvent, thread: ThreadSummary) {
+    if (busy || !event.dataTransfer) {
+      event.preventDefault()
+      return
+    }
+    if ((event.target as HTMLElement).closest('button, input, a')) {
+      event.preventDefault()
+      return
+    }
+    const threadIds = selectedIds.includes(thread.id) ? [...selectedIds] : [thread.id]
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(DRAG_THREADS, JSON.stringify({ threadIds }))
+    event.dataTransfer.setData(
+      'text/plain',
+      threadIds.length > 1 ? `${threadIds.length} 個對話` : thread.subject
+    )
+  }
+
   function rowKeydown(event: KeyboardEvent, thread: ThreadSummary, index: number) {
     if (event.target !== event.currentTarget) return
     if (event.key === 'Enter' || event.key === ' ') {
@@ -619,8 +642,14 @@
                 style:height={`${ROW_H}px`}
                 onclick={(e) => onRowClick(thread, item.index, e)}
                 onkeydown={(e) => rowKeydown(e, thread, item.index)}
+                draggable={!busy}
+                ondragstart={(e) => rowDragStart(e, thread)}
+                oncontextmenu={(e) => {
+                  e.preventDefault()
+                  onThreadContextMenu(thread, e)
+                }}
                 tabindex="0"
-                aria-label={`開啟對話「${thread.subject}」`}
+                aria-label={`開啟對話「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
                 aria-current={selected ? 'true' : undefined}
                 data-thread-id={thread.id}
               >
@@ -773,8 +802,14 @@
                     class:checked
                     onclick={(e) => onRowClick(thread, item.index, e)}
                     onkeydown={(e) => rowKeydown(e, thread, item.index)}
+                    draggable={!busy}
+                    ondragstart={(e) => rowDragStart(e, thread)}
+                    oncontextmenu={(e) => {
+                      e.preventDefault()
+                      onThreadContextMenu(thread, e)
+                    }}
                     tabindex="0"
-                    aria-label={`開啟對話「${thread.subject}」`}
+                    aria-label={`開啟對話「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
                     aria-current={selected ? 'true' : undefined}
                     data-thread-id={thread.id}
                   >

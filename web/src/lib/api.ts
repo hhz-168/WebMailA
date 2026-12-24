@@ -3,6 +3,7 @@ import type {
   BulkAction,
   BulkResult,
   DraftRequest,
+  FolderOpResult,
   ForwardOriginalRequest,
   ImapFolderInfo,
   LabelDeleteResult,
@@ -309,6 +310,43 @@ export const api = {
   deleteLabel(id: string): Promise<LabelDeleteResult> {
     return request<LabelDeleteResult>(`/api/labels/${encodeURIComponent(id)}`, {
       method: 'DELETE'
+    })
+  },
+
+  /** All server folders (LIST + STATUS) using saved settings. */
+  imapFoldersSaved(): Promise<ImapFolderInfo[]> {
+    return request<ImapFolderInfo[]>('/api/imap/folders')
+  },
+
+  createFolder(parentPath: string | null, name: string): Promise<FolderOpResult> {
+    return request<FolderOpResult>('/api/imap/folders/create', {
+      method: 'POST',
+      body: JSON.stringify({ parentPath, name })
+    })
+  },
+
+  renameFolder(path: string, newPath: string): Promise<FolderOpResult> {
+    return request<FolderOpResult>('/api/imap/folders/rename', {
+      method: 'POST',
+      body: JSON.stringify({ path, newPath })
+    })
+  },
+
+  deleteFolder(path: string): Promise<FolderOpResult> {
+    return request<FolderOpResult>('/api/imap/folders/delete', {
+      method: 'POST',
+      body: JSON.stringify({ path })
+    })
+  },
+
+  moveToFolder(
+    ids: string[],
+    targetPath: string | null,
+    targetLocalId: string | null
+  ): Promise<BulkResult> {
+    return request<BulkResult>('/api/emails/move-to-folder', {
+      method: 'POST',
+      body: JSON.stringify({ ids, targetPath, targetLocalId })
     })
   },
 

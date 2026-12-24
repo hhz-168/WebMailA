@@ -163,6 +163,16 @@ export interface FolderInfo {
   delimiter?: string | null
   /** False for \Noselect / unsynced intermediate tree nodes. */
   selectable?: boolean
+  /** Checked for sync in settings. */
+  synced?: boolean
+}
+
+export interface FolderOpResult {
+  path: string
+  localId: string
+  addedToSync?: boolean
+  removedEmails?: number
+  message: string
 }
 
 export interface ImapFolderInfo {
@@ -183,12 +193,15 @@ export interface LabelInfo {
   color: string
   total: number
   unread: number
+  /** Local change ok but IMAP keyword write-back failed (queued). */
+  syncError?: string | null
 }
 
 export interface LabelDeleteResult {
   id: string
   affectedEmails: number
   affectedThreads: number
+  syncError?: string | null
 }
 
 export interface AppInfo {
@@ -265,6 +278,12 @@ export interface SyncStatus {
   folder: string
   lastSyncAt: string | null
   lastAdded: number
+  /** Any change in last sync (new/moved/read/star/label), for UI refresh. */
+  lastChanged?: number
+  /** IMAP keyword label sync support; null = not probed yet. */
+  labelSyncSupported?: boolean | null
+  /** Local flag changes queued for server write-back. */
+  pendingFlagOps?: number
   lastError: string | null
   folders: FolderSyncStatus[]
 }
@@ -278,6 +297,7 @@ export interface FolderSyncReport {
   updated: number
   skipped: number
   reconciled: number
+  flagsChanged?: number
   errors: string[]
   incremental: boolean
   lastUid: number
@@ -293,6 +313,8 @@ export interface SyncReport {
   errors: string[]
   incremental?: boolean
   lastUid?: number
+  flagsChanged?: number
+  labelSyncSupported?: boolean | null
   folders: FolderSyncReport[]
 }
 
@@ -309,6 +331,9 @@ export interface BulkResult {
   deleted: string[]
   serverMoved?: number
   errors?: string[]
+  /** Move-to-folder: target was unsynced and has been added + synced. */
+  addedToSync?: boolean
+  targetPath?: string | null
 }
 
 export interface DraftRequest {

@@ -28,6 +28,20 @@
   import { LABEL_COLORS, nextLabelColor } from '@/lib/labels'
   import { popover } from '@/lib/popover'
   import { ancestorPaths, buildFolderTree, flattenFolderTree } from '@/lib/folderTree'
+  import { DRAG_FOLDER, DRAG_THREADS, dragKind } from '@/lib/drag'
+  import { isInSubtree } from '@/lib/folderOps'
+
+  export interface SidebarFolderRef {
+    /** Display path on the server (null when the special folder does not exist yet). */
+    path: string | null
+    localId: string
+    custom: boolean
+    specialUse: string | null
+    selectable: boolean
+    synced: boolean
+    /** False for synthetic hierarchy nodes that do not exist on the server. */
+    exists: boolean
+  }
 
   interface Props {
     folders: FolderInfo[]
@@ -43,6 +57,10 @@
     onCompose: () => void
     onClose: () => void
     onToggleCollapsed: () => void
+    onFolderContextMenu: (folder: SidebarFolderRef, event: MouseEvent) => void
+    onCreateFolder: (parentPath: string | null) => void
+    onDropThreads: (target: SidebarFolderRef, threadIds: string[]) => void
+    onDropFolder: (sourcePath: string, targetParentPath: string | null) => void
     onCreateLabel: (name: string, color: string) => Promise<LabelInfo | null>
     onUpdateLabel: (label: LabelInfo, name: string, color: string) => Promise<boolean>
     onDeleteLabel: (label: LabelInfo) => Promise<boolean>
@@ -61,6 +79,10 @@
     onCompose,
     onClose,
     onToggleCollapsed,
+    onFolderContextMenu,
+    onCreateFolder,
+    onDropThreads,
+    onDropFolder,
     onCreateLabel,
     onUpdateLabel,
     onDeleteLabel
@@ -192,6 +214,66 @@
     onClose()
   }
 
+  // ---- Drag & drop targets (mail rows/cards, folder tree nodes) ----
+  let dropKey = $state<string | null>(null)
+  const delimiter = $derived(customFolders.find((f) => f.delimiter)?.delimiter || '/')
+
+  function canDropOn(target: SidebarFolderRef, event: DragEvent): boolean {
+    const kind = dragKind(event)
+    if (!kind) return false
+    if (kind === 'threads') {
+      // Mail can land on any real mailbox view except starred/drafts.
+      return target.localId !== 'starred' && target.localId !== 'drafts' && target.selectable
+    }
+    // Folder drag: re-parent under target (must exist on the server).
+    return target.path !== null && target.exists
+  }
+
+  function handleDragOver(key: string, target: SidebarFolderRef, event: DragEvent) {
+    if (!canDropOn(target, event)) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    dropKey = key
+  }
+
+  function handleDrop(target: SidebarFolderRef, event: DragEvent) {
+    const kind = dragKind(event)
+    dropKey = null
+    if (!kind || !canDropOn(target, event)) return
+    event.preventDefault()
+    try {
+      if (kind === 'threads') {
+        const payload = JSON.parse(event.dataTransfer?.getData(DRAG_THREADS) || '{}')
+        if (Array.isArray(payload.threadIds) && payload.threadIds.length > 0) {
+          onDropThreads(target, payload.threadIds)
+        }
+      } else {
+        const payload = JSON.parse(event.dataTransfer?.getData(DRAG_FOLDER) || '{}')
+        if (typeof payload.path === 'string' && target.path) {
+          // Dropping on itself / its own subtree is a no-op (App also guards).
+          if (!isInSubtree(target.path, payload.path, delimiter)) {
+            onDropFolder(payload.path, target.path)
+          }
+        }
+      }
+    } catch {
+      // malformed payload: ignore the drop
+    }
+  }
+
+  function specialRef(rowId: string): SidebarFolderRef {
+    const info = folders.find((f) => f.id === rowId)
+    return {
+      path: info?.imapName ?? null,
+      localId: rowId,
+      custom: false,
+      specialUse: info?.specialUse ?? (rowId === 'inbox' ? null : rowId),
+      selectable: info?.selectable !== false,
+      synced: info?.synced === true,
+      exists: (info?.imapName ?? null) !== null
+    }
+  }
+
   // Label editor (create / rename / recolor). Rendered as a floating
   // popover portalled to <body>: inline inside the sidebar scroll area it
   // was clipped by the compose block above and the vault card below
@@ -299,7 +381,17 @@
           <button
             class="nav-item"
             class:active
+            class:drop-target={dropKey === `special:${row.id}`}
             onclick={() => pickFolder(row.id)}
+            oncontextmenu={(e) => {
+              e.preventDefault()
+              onFolderContextMenu(specialRef(row.id), e)
+            }}
+            ondragover={(e) => handleDragOver(`special:${row.id}`, specialRef(row.id), e)}
+            ondragleave={() => {
+              if (dropKey === `special:${row.id}`) dropKey = null
+            }}
+            ondrop={(e) => handleDrop(specialRef(row.id), e)}
             title={collapsed ? `${row.label}（${row.hint}）` : row.hint}
             aria-label={row.label}
             aria-current={active ? 'page' : undefined}
@@ -314,8 +406,47 @@
       {/each}
     </ul>
 
-    {#if customFolders.length > 0}
-      <div class="side-section-label">伺服器資料夾</div>
+    {#if customFolders.length > 0 || appInfo.imapConfigured}
+      <div class="side-section-head">
+        <span
+          class="side-section-label"
+          class:drop-target-label={dropKey === 'root'}
+          title="拖拉資料夾到這裡可搬到根目錄"
+          ondragover={(e) => {
+            if (dragKind(e) === 'folder') {
+              e.preventDefault()
+              dropKey = 'root'
+            }
+          }}
+          ondragleave={() => {
+            if (dropKey === 'root') dropKey = null
+          }}
+          ondrop={(e) => {
+            dropKey = null
+            try {
+              const payload = JSON.parse(e.dataTransfer?.getData(DRAG_FOLDER) || '{}')
+              if (typeof payload.path === 'string') {
+                e.preventDefault()
+                onDropFolder(payload.path, null)
+              }
+            } catch {
+              // ignore malformed payload
+            }
+          }}>伺服器資料夾</span
+        >
+        <button
+          type="button"
+          class="side-add-btn"
+          onclick={() => onCreateFolder(null)}
+          title="在根目錄新增伺服器資料夾"
+          aria-label="新增伺服器資料夾"
+        >
+          <Plus size={13} strokeWidth={2.4} />
+        </button>
+      </div>
+      {#if customFolders.length === 0}
+        <div class="labels-empty">尚無自訂伺服器資料夾，點 + 建立，或在資料夾上按右鍵建子資料夾。</div>
+      {/if}
       {#if collapsed}
         <!-- Icon rail: hierarchy cannot be drawn at 64px, so list the
              selectable folders flat; the tooltip carries the full path
@@ -327,7 +458,53 @@
               <button
                 class="nav-item"
                 class:active
+                class:drop-target={dropKey === `rail:${folder.id}`}
                 onclick={() => pickFolder(folder.id)}
+                oncontextmenu={(e) => {
+                  e.preventDefault()
+                  onFolderContextMenu(
+                    {
+                      path: folder.imapName ?? null,
+                      localId: folder.id,
+                      custom: true,
+                      specialUse: folder.specialUse ?? null,
+                      selectable: folder.selectable !== false,
+                      synced: folder.synced === true,
+                      exists: true
+                    },
+                    e
+                  )
+                }}
+                ondragover={(e) =>
+                  handleDragOver(
+                    `rail:${folder.id}`,
+                    {
+                      path: folder.imapName ?? null,
+                      localId: folder.id,
+                      custom: true,
+                      specialUse: folder.specialUse ?? null,
+                      selectable: true,
+                      synced: folder.synced === true,
+                      exists: true
+                    },
+                    e
+                  )}
+                ondragleave={() => {
+                  if (dropKey === `rail:${folder.id}`) dropKey = null
+                }}
+                ondrop={(e) =>
+                  handleDrop(
+                    {
+                      path: folder.imapName ?? null,
+                      localId: folder.id,
+                      custom: true,
+                      specialUse: folder.specialUse ?? null,
+                      selectable: true,
+                      synced: folder.synced === true,
+                      exists: true
+                    },
+                    e
+                  )}
                 title={`${folder.imapName ?? folder.name ?? folder.id}：${folder.unread} 封未讀 · 共 ${folder.total} 封`}
                 aria-label={`資料夾 ${folder.imapName ?? folder.name ?? folder.id}`}
                 aria-current={active ? 'page' : undefined}
@@ -352,7 +529,63 @@
                 class="tree-row"
                 class:active
                 class:intermediate={!node.selectable}
+                class:drop-target={dropKey === `tree:${node.path}`}
                 style:padding-left="{4 + node.depth * 15}px"
+                draggable={node.folderId !== null}
+                ondragstart={(e) => {
+                  if (!e.dataTransfer) return
+                  e.dataTransfer.effectAllowed = 'move'
+                  e.dataTransfer.setData(
+                    DRAG_FOLDER,
+                    JSON.stringify({ path: node.path, localId: node.folderId })
+                  )
+                }}
+                ondragend={() => (dropKey = null)}
+                oncontextmenu={(e) => {
+                  e.preventDefault()
+                  onFolderContextMenu(
+                    {
+                      path: node.path,
+                      localId: node.folderId ?? `imap:${node.path}`,
+                      custom: true,
+                      specialUse: null,
+                      selectable: node.selectable,
+                      synced: customFolders.find((f) => f.id === node.folderId)?.synced === true,
+                      exists: node.folderId !== null
+                    },
+                    e
+                  )
+                }}
+                ondragover={(e) =>
+                  handleDragOver(
+                    `tree:${node.path}`,
+                    {
+                      path: node.path,
+                      localId: node.folderId ?? `imap:${node.path}`,
+                      custom: true,
+                      specialUse: null,
+                      selectable: node.folderId !== null,
+                      synced: false,
+                      exists: node.folderId !== null
+                    },
+                    e
+                  )}
+                ondragleave={() => {
+                  if (dropKey === `tree:${node.path}`) dropKey = null
+                }}
+                ondrop={(e) =>
+                  handleDrop(
+                    {
+                      path: node.path,
+                      localId: node.folderId ?? `imap:${node.path}`,
+                      custom: true,
+                      specialUse: null,
+                      selectable: node.folderId !== null,
+                      synced: false,
+                      exists: node.folderId !== null
+                    },
+                    e
+                  )}
               >
                 {#if row.hasChildren}
                   <button
@@ -874,6 +1107,18 @@
   .tree-row.active :global(.nav-icon) {
     opacity: 1;
     color: var(--forest);
+  }
+
+  .tree-row.drop-target,
+  .nav-item.drop-target {
+    background: rgba(242, 107, 58, 0.28) !important;
+    color: #fffaf0;
+    box-shadow: inset 0 0 0 1.5px var(--ember);
+  }
+
+  .side-section-label.drop-target-label {
+    color: #ffb98f;
+    text-decoration: underline;
   }
 
   .tree-row.active .nav-count {

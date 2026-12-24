@@ -66,6 +66,14 @@ pub struct SyncStatus {
     pub folder: String,
     pub last_sync_at: Option<String>,
     pub last_added: usize,
+    /// Messages changed by the last sync in any way (new, moved,
+    /// read/star/label flag reconcile) — lets the UI refresh on
+    /// flag-only changes from other clients, not just new mail.
+    pub last_changed: usize,
+    /// Keyword label-sync support (None = not probed yet).
+    pub label_sync_supported: Option<bool>,
+    /// Local flag changes still queued for server write-back.
+    pub pending_flag_ops: usize,
     pub last_error: Option<String>,
     pub folders: Vec<FolderSyncStatus>,
 }
@@ -78,6 +86,9 @@ impl Default for SyncStatus {
             folder: String::new(),
             last_sync_at: None,
             last_added: 0,
+            last_changed: 0,
+            label_sync_supported: None,
+            pending_flag_ops: 0,
             last_error: None,
             folders: Vec::new(),
         }
@@ -202,6 +213,13 @@ impl SyncCoordinator {
         let mut status = self.status.lock().unwrap();
         status.last_sync_at = Some(Utc::now().to_rfc3339());
         status.last_added = report.added;
+        status.last_changed = report.added
+            + report.updated
+            + report.flags_changed
+            + report.folders.iter().map(|f| f.reconciled).sum::<usize>();
+        if report.label_sync_supported.is_some() {
+            status.label_sync_supported = report.label_sync_supported;
+        }
         if report.errors.is_empty() {
             status.last_error = None;
         } else {
@@ -246,6 +264,26 @@ impl SyncCoordinator {
     ) -> Result<SyncReport, String> {
         let _guard = self.sync_lock.lock().unwrap();
         self.run_sync_locked(store, settings, None)
+    }
+
+    /// Sync specific folders, waiting for in-flight syncs (folder create /
+    /// move-to-folder follow-up sync).
+    pub fn run_sync_folders_blocking(
+        &self,
+        store: &Store,
+        settings: &AccountSettings,
+        folders: &[String],
+    ) -> Result<SyncReport, String> {
+        let _guard = self.sync_lock.lock().unwrap();
+        self.run_sync_locked(store, settings, Some(folders))
+    }
+
+    /// Run a server folder operation (CREATE/RENAME/DELETE/move) under the
+    /// sync lock so a watcher sync cannot reconcile against a half-moved
+    /// folder tree.
+    pub fn run_exclusive_blocking<T, F: FnOnce() -> T>(&self, f: F) -> T {
+        let _guard = self.sync_lock.lock().unwrap();
+        f()
     }
 
     /// Watcher-triggered sync of specific folders; `None` when another sync

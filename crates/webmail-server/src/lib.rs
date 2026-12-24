@@ -17,7 +17,10 @@ use webmail_core::idle::SyncCoordinator;
 use webmail_core::mailio;
 use webmail_core::media::render_media;
 use webmail_core::mailio::{RawEml, RawEmlError};
-use webmail_core::model::{Attachment, Bootstrap, LabelInfo, LabelRequest, ThreadDetail};
+use webmail_core::model::{
+    Attachment, Bootstrap, FolderCreateRequest, FolderDeleteRequest, FolderOpResult,
+    FolderRenameRequest, LabelInfo, LabelRequest, MoveToFolderRequest, ThreadDetail,
+};
 use webmail_core::office::{OfficeError, OnlyOfficeConfig};
 use webmail_core::settings::{PublicSettings, SettingsUpdate};
 use webmail_core::store::StoreError;
@@ -123,6 +126,10 @@ fn api_router() -> Router<AppState> {
         .route("/sync", post(sync_mailbox))
         .route("/sync/status", get(sync_status))
         .route("/imap/folders", get(imap_folders_saved).post(imap_folders_for_settings))
+        .route("/imap/folders/create", post(create_imap_folder))
+        .route("/imap/folders/rename", post(rename_imap_folder))
+        .route("/imap/folders/delete", post(delete_imap_folder))
+        .route("/emails/move-to-folder", post(move_to_folder))
         .route("/emails/{id}/markdown", get(email_markdown))
         .route("/emails/{id}/eml", get(email_eml))
         .route("/emails/{id}/forward-original", post(forward_original))
@@ -156,12 +163,19 @@ fn store_error_response(err: StoreError) -> Response {
 // ---------------------------------------------------------------------------
 // Core API
 // ---------------------------------------------------------------------------
+fn enriched_sync_status(state: &AppState) -> webmail_core::idle::SyncStatus {
+    let mut status = state.sync.status();
+    status.label_sync_supported = state.store.label_sync_supported();
+    status.pending_flag_ops = state.store.pending_flag_op_count();
+    status
+}
+
 async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "onlyoffice": state.store.onlyoffice_enabled(),
-        "idle": state.sync.status(),
+        "idle": enriched_sync_status(&state),
         "vault": state.store.vault_dir().to_string_lossy(),
     }))
 }
@@ -180,20 +194,56 @@ async fn create_label(State(state): State<AppState>, Json(req): Json<LabelReques
     }
 }
 
+/// Flush queued flag write-backs after a local mutation. Returns an
+/// error message for the UI when the server write failed (the ops stay
+/// queued and retry on the next sync; local state is already updated).
+async fn flush_flag_ops(state: &AppState) -> Option<String> {
+    let settings = state.store.settings();
+    if !settings.imap_configured() || settings.password.is_empty() {
+        return None;
+    }
+    if state.store.pending_flag_op_count() == 0 {
+        return None;
+    }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || mailio::push_flag_ops(&store, &settings)).await {
+        Ok(Ok(report)) => {
+            if report.errors.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "本機已更新，但同步到伺服器失敗，將於下次同步重試：{}",
+                    report.errors[0]
+                ))
+            }
+        }
+        Ok(Err(message)) => Some(format!(
+            "本機已更新，但同步到伺服器失敗，將於下次同步重試：{message}"
+        )),
+        Err(err) => Some(format!("旗標同步工作失敗：{err}")),
+    }
+}
+
 async fn update_label(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<LabelRequest>,
 ) -> Response {
     match state.store.update_label(&id, req) {
-        Ok(info) => Json::<LabelInfo>(info).into_response(),
+        Ok(mut info) => {
+            info.sync_error = flush_flag_ops(&state).await;
+            Json::<LabelInfo>(info).into_response()
+        }
         Err(err) => store_error_response(err),
     }
 }
 
 async fn delete_label(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.store.delete_label(&id) {
-        Ok(result) => Json(result).into_response(),
+        Ok(mut result) => {
+            result.sync_error = flush_flag_ops(&state).await;
+            Json(result).into_response()
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -211,7 +261,12 @@ async fn list_threads(State(state): State<AppState>, Query(query): Query<ThreadQ
 
 async fn bulk_query(State(state): State<AppState>, Json(req): Json<BulkQueryRequest>) -> Response {
     match state.store.bulk_query(req) {
-        Ok(result) => Json(result).into_response(),
+        Ok(mut result) => {
+            if let Some(message) = flush_flag_ops(&state).await {
+                result.errors.push(message);
+            }
+            Json(result).into_response()
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -242,7 +297,14 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
         && !settings.password.is_empty();
     if !server_sync {
         return match state.store.bulk(req) {
-            Ok(result) => Json(result).into_response(),
+            Ok(mut result) => {
+                // Read/star/label changes write back to the server
+                // (\\Seen/\\Flagged/keywords); failures stay queued.
+                if let Some(message) = flush_flag_ops(&state).await {
+                    result.errors.push(message);
+                }
+                Json(result).into_response()
+            }
             Err(err) => store_error_response(err),
         };
     }
@@ -278,6 +340,8 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
         deleted: Vec::new(),
         server_moved: 0,
         errors: Vec::new(),
+        added_to_sync: false,
+        target_path: None,
     };
     if !synced.is_empty() {
         let items: Vec<mailio::ServerMoveItem> = synced
@@ -295,6 +359,7 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
                 mailio::ServerMoveItem {
                     email: email.clone(),
                     target: item_target,
+                    target_folder: None,
                 }
             })
             .collect();
@@ -613,8 +678,322 @@ async fn discover_folders(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Server folder management + move to arbitrary folder
+// ---------------------------------------------------------------------------
+
+fn require_imap_settings(
+    state: &AppState,
+) -> Result<webmail_core::settings::AccountSettings, Response> {
+    let settings = state.store.settings();
+    if !settings.imap_configured() {
+        return Err(error_json(
+            StatusCode::BAD_REQUEST,
+            "尚未設定 IMAP 收信伺服器，資料夾管理需要連線到郵件伺服器",
+        ));
+    }
+    if settings.password.is_empty() {
+        return Err(error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼）"));
+    }
+    Ok(settings)
+}
+
+fn folder_op_error(message: String) -> Response {
+    let validation = ["不能", "已經有", "不存在", "相同", "空白", "太長", "保留名稱"]
+        .iter()
+        .any(|needle| message.contains(needle));
+    error_json(
+        if validation { StatusCode::BAD_REQUEST } else { StatusCode::BAD_GATEWAY },
+        message,
+    )
+}
+
+async fn create_imap_folder(
+    State(state): State<AppState>,
+    Json(req): Json<FolderCreateRequest>,
+) -> Response {
+    let settings = match require_imap_settings(&state) {
+        Ok(settings) => settings,
+        Err(resp) => return resp,
+    };
+    let store = state.store.clone();
+    let coordinator = state.sync.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let created = coordinator.run_exclusive_blocking(|| {
+            mailio::create_server_folder(&store, &settings, req.parent_path.as_deref(), &req.name)
+        })?;
+        // First sync of the new (empty) folder so defs/state/IDLE agree.
+        let fresh = store.settings();
+        if let Some(def) = store
+            .server_folders()
+            .into_iter()
+            .find(|d| d.display_name.eq_ignore_ascii_case(&created.path))
+        {
+            if let Err(message) =
+                coordinator.run_sync_folders_blocking(&store, &fresh, &[def.name])
+            {
+                let mut created = created;
+                created.message = format!("{}（首次同步失敗：{message}）", created.message);
+                return Ok(created);
+            }
+        }
+        Ok::<FolderOpResult, String>(created)
+    })
+    .await;
+    match result {
+        Ok(Ok(created)) => {
+            state.sync.notify_settings_changed();
+            (StatusCode::CREATED, Json(created)).into_response()
+        }
+        Ok(Err(message)) => folder_op_error(message),
+        Err(err) => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("建立資料夾工作失敗：{err}"),
+        ),
+    }
+}
+
+async fn rename_imap_folder(
+    State(state): State<AppState>,
+    Json(req): Json<FolderRenameRequest>,
+) -> Response {
+    let settings = match require_imap_settings(&state) {
+        Ok(settings) => settings,
+        Err(resp) => return resp,
+    };
+    let store = state.store.clone();
+    let coordinator = state.sync.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        coordinator.run_exclusive_blocking(|| {
+            mailio::rename_server_folder(&store, &settings, &req.path, &req.new_path)
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => {
+            state.sync.notify_settings_changed();
+            Json(result).into_response()
+        }
+        Ok(Err(message)) => folder_op_error(message),
+        Err(err) => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("改名/搬移資料夾工作失敗：{err}"),
+        ),
+    }
+}
+
+async fn delete_imap_folder(
+    State(state): State<AppState>,
+    Json(req): Json<FolderDeleteRequest>,
+) -> Response {
+    let settings = match require_imap_settings(&state) {
+        Ok(settings) => settings,
+        Err(resp) => return resp,
+    };
+    let store = state.store.clone();
+    let coordinator = state.sync.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        coordinator.run_exclusive_blocking(|| {
+            mailio::delete_server_folder(&store, &settings, &req.path)
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => {
+            state.sync.notify_settings_changed();
+            Json(result).into_response()
+        }
+        Ok(Err(message)) => folder_op_error(message),
+        Err(err) => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("刪除資料夾工作失敗：{err}"),
+        ),
+    }
+}
+
+/// Move messages to an arbitrary server folder (toolbar "移動到", row
+/// context menu, drag-and-drop). Synced mail moves on the server first
+/// (UID MOVE); local-only mail can only move between local views.
+/// A target that is not checked for sync is added (and synced) after a
+/// successful move so the mail stays visible and reconciled.
+async fn move_to_folder(
+    State(state): State<AppState>,
+    Json(req): Json<MoveToFolderRequest>,
+) -> Response {
+    if req.ids.is_empty() {
+        return error_json(StatusCode::BAD_REQUEST, "沒有選取要搬移的郵件");
+    }
+    let settings = state.store.settings();
+    let defs = state.store.server_folders();
+    let target_def = defs.iter().find(|d| {
+        req.target_path
+            .as_deref()
+            .map(|p| d.display_name.eq_ignore_ascii_case(p.trim()))
+            .unwrap_or(false)
+            || req
+                .target_local_id
+                .as_deref()
+                .map(|id| d.local_id == id)
+                .unwrap_or(false)
+    }).cloned();
+    let target_local_id = target_def
+        .as_ref()
+        .map(|d| d.local_id.clone())
+        .or_else(|| req.target_local_id.clone())
+        .unwrap_or_default();
+    if target_local_id.is_empty() && req.target_path.is_none() {
+        return error_json(StatusCode::BAD_REQUEST, "沒有指定目標資料夾");
+    }
+    let target_display = target_def
+        .as_ref()
+        .map(|d| d.display_name.clone())
+        .or_else(|| req.target_path.clone())
+        .unwrap_or_default();
+    let emails = state.store.emails_by_ids(&req.ids);
+    let (synced, local): (Vec<_>, Vec<_>) = emails
+        .into_iter()
+        .partition(|e| !e.imap_locations.is_empty() && !e.remote_deleted);
+    let mut result = webmail_core::model::BulkResult {
+        updated: 0,
+        deleted: Vec::new(),
+        server_moved: 0,
+        errors: Vec::new(),
+        added_to_sync: false,
+        target_path: Some(target_display.clone()),
+    };
+    // Local-only mail: only local views make sense (no APPEND upload).
+    let local_action = match target_local_id.as_str() {
+        "inbox" => Some("inbox"),
+        "archive" => Some("archive"),
+        "trash" => Some("trash"),
+        "junk" => Some("junk"),
+        _ => None,
+    };
+    if !local.is_empty() {
+        match local_action {
+            Some(action) => {
+                let ids: Vec<String> = local.iter().map(|e| e.id.clone()).collect();
+                match state.store.bulk(BulkRequest {
+                    ids,
+                    action: action.to_string(),
+                    label: None,
+                }) {
+                    Ok(local_result) => result.updated += local_result.updated,
+                    Err(err) => result.errors.push(err.to_string()),
+                }
+            }
+            None => {
+                for email in &local {
+                    result.errors.push(format!(
+                        "「{}」是本機郵件（未同步自伺服器），不能搬到伺服器資料夾「{target_display}」",
+                        email.subject
+                    ));
+                }
+            }
+        }
+    }
+    if !synced.is_empty() {
+        if !settings.imap_configured() || settings.password.is_empty() {
+            result
+                .errors
+                .push("尚未設定 IMAP 伺服器或密碼，無法在伺服器上搬移郵件".to_string());
+            return Json(result).into_response();
+        }
+        let items: Vec<mailio::ServerMoveItem> = synced
+            .iter()
+            .map(|email| mailio::ServerMoveItem {
+                email: email.clone(),
+                target: target_local_id.clone(),
+                // Exact folder when known; a missing special folder
+                // (Archive) falls back to resolve/create by local id.
+                target_folder: target_def.as_ref().map(|d| d.name.clone()).or_else(|| {
+                    req.target_path
+                        .as_deref()
+                        .map(webmail_core::model::encode_modified_utf7)
+                }),
+            })
+            .collect();
+        let coordinator = state.sync.clone();
+        let task_settings = settings.clone();
+        let outcomes = tokio::task::spawn_blocking(move || {
+            coordinator.run_exclusive_blocking(|| {
+                mailio::apply_server_moves(&task_settings, &defs, &items)
+            })
+        })
+        .await;
+        match outcomes {
+            Ok(Ok(outcomes)) => {
+                for outcome in outcomes {
+                    if let Some(message) = outcome.error {
+                        result.errors.push(message);
+                        continue;
+                    }
+                    result.server_moved += 1;
+                    match state.store.apply_remote_move(
+                        &outcome.email_id,
+                        &outcome.target,
+                        &outcome.source_folder,
+                        outcome.new_location,
+                    ) {
+                        Ok(()) => result.updated += 1,
+                        Err(err) => result.errors.push(err.to_string()),
+                    }
+                }
+            }
+            Ok(Err(message)) => result.errors.push(message),
+            Err(err) => result.errors.push(format!("伺服器搬移工作失敗：{err}")),
+        }
+    }
+    // Auto-add an unsynced target after a successful move, then sync it so
+    // its other mail and flags reconcile too.
+    if result.server_moved > 0 {
+        if let Some(def) = &target_def {
+            let was_synced = settings
+                .sync_folders()
+                .iter()
+                .any(|f| webmail_core::model::folder_names_equal(f, &def.name));
+            if !was_synced && def.selectable {
+                match state.store.add_sync_folder(&def.name) {
+                    Ok(true) => {
+                        result.added_to_sync = true;
+                        state.sync.notify_settings_changed();
+                        let store = state.store.clone();
+                        let coordinator = state.sync.clone();
+                        let fresh = state.store.settings();
+                        let folder = def.name.clone();
+                        let sync_result = tokio::task::spawn_blocking(move || {
+                            coordinator.run_sync_folders_blocking(&store, &fresh, &[folder])
+                        })
+                        .await;
+                        match sync_result {
+                            Ok(Ok(report)) => {
+                                for message in report.errors {
+                                    result.errors.push(format!(
+                                        "郵件已搬移，目標資料夾已加入同步，但首次同步有錯誤：{message}"
+                                    ));
+                                }
+                            }
+                            Ok(Err(message)) => result.errors.push(format!(
+                                "郵件已搬移，目標資料夾已加入同步，但首次同步失敗：{message}"
+                            )),
+                            Err(err) => result
+                                .errors
+                                .push(format!("首次同步工作失敗：{err}")),
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => result
+                        .errors
+                        .push(format!("加入同步清單失敗：{err}")),
+                }
+            }
+        }
+    }
+    Json(result).into_response()
+}
+
 async fn sync_status(State(state): State<AppState>) -> Json<webmail_core::idle::SyncStatus> {
-    Json(state.sync.status())
+    Json(enriched_sync_status(&state))
 }
 
 async fn email_markdown(State(state): State<AppState>, Path(id): Path<String>) -> Response {
