@@ -59,8 +59,8 @@
     {
       id: 'read-all',
       group: '指令',
-      title: '將目前資料夾全部標示為已讀',
-      subtitle: '一次清除未讀標記',
+      title: '將目前篩選範圍全部標示為已讀',
+      subtitle: '包含尚未載入的對話，一次清除未讀標記',
       icon: MailOpen,
       run: onMarkAllRead
     },

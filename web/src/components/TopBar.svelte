@@ -36,7 +36,7 @@
 
 <header class="topbar">
   <div class="topbar-left">
-    <button class="icon-btn topbar-menu" onclick={onOpenSidebar} aria-label="開啟導覽選單">
+    <button class="icon-btn topbar-menu" onclick={onOpenSidebar} aria-label="折疊或展開左欄" title="折疊／展開左欄">
       <Menu size={20} />
     </button>
     <div class="brand" title="WebMailA — Markdown 郵件客戶端">
@@ -167,7 +167,7 @@
   }
 
   .topbar-menu {
-    display: none;
+    display: inline-flex;
   }
 
   .brand {

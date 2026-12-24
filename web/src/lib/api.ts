@@ -4,6 +4,8 @@ import type {
   BulkResult,
   DraftRequest,
   ForwardOriginalRequest,
+  LabelDeleteResult,
+  LabelInfo,
   SendRequest,
   SettingsPublic,
   SettingsTestResult,
@@ -12,6 +14,7 @@ import type {
   SyncStatus,
   ThreadDetail,
   ThreadQueryParams,
+  ThreadPage,
   ThreadSummary,
   UploadInfo
 } from './types'
@@ -230,6 +233,40 @@ export const api = {
     return request<ThreadSummary[]>(`/api/threads?${qs.toString()}`, { signal })
   },
 
+  /** Paged list for the virtualized UI: server-side filter/search/sort,
+   *  only the requested slice of summaries crosses the wire. */
+  listThreadPage(params: ThreadQueryParams, signal?: AbortSignal): Promise<ThreadPage> {
+    const qs = new URLSearchParams()
+    qs.set('folder', params.folder)
+    if (params.label) qs.set('label', params.label)
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    if (params.view && params.view !== 'all') qs.set('view', params.view)
+    if (params.sort) qs.set('sort', params.sort)
+    if (params.category && params.category !== 'all') qs.set('category', params.category)
+    qs.set('limit', String(params.limit ?? 100))
+    if (params.cursor) qs.set('cursor', params.cursor)
+    if (params.offset) qs.set('offset', String(params.offset))
+    return request<ThreadPage>(`/api/threads?${qs.toString()}`, { signal })
+  },
+
+  /** Apply a read/star toggle to the whole filtered set server-side. */
+  bulkQuery(params: ThreadQueryParams, action: BulkAction): Promise<BulkResult> {
+    return request<BulkResult>('/api/emails/bulk-query', {
+      method: 'POST',
+      body: JSON.stringify({
+        query: {
+          folder: params.folder,
+          label: params.label ?? null,
+          q: params.q ?? null,
+          view: params.view ?? null,
+          sort: params.sort ?? null,
+          category: params.category ?? null
+        },
+        action
+      })
+    })
+  },
+
   getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
     return request<ThreadDetail>(`/api/threads/${encodeURIComponent(threadId)}`, { signal })
   },
@@ -252,6 +289,26 @@ export const api = {
       throw new ApiError(message, res.status)
     }
     return res.text()
+  },
+
+  createLabel(name: string, color: string): Promise<LabelInfo> {
+    return request<LabelInfo>('/api/labels', {
+      method: 'POST',
+      body: JSON.stringify({ name, color })
+    })
+  },
+
+  updateLabel(id: string, name: string, color: string): Promise<LabelInfo> {
+    return request<LabelInfo>(`/api/labels/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ name, color })
+    })
+  },
+
+  deleteLabel(id: string): Promise<LabelDeleteResult> {
+    return request<LabelDeleteResult>(`/api/labels/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    })
   },
 
   bulk(ids: string[], action: BulkAction, label?: string): Promise<BulkResult> {

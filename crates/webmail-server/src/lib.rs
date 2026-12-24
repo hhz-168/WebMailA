@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,11 @@ use webmail_core::idle::SyncCoordinator;
 use webmail_core::mailio;
 use webmail_core::media::render_media;
 use webmail_core::mailio::{RawEml, RawEmlError};
-use webmail_core::model::{Attachment, Bootstrap, ThreadDetail, ThreadSummary};
+use webmail_core::model::{Attachment, Bootstrap, LabelInfo, LabelRequest, ThreadDetail};
 use webmail_core::office::{OfficeError, OnlyOfficeConfig};
 use webmail_core::settings::{PublicSettings, SettingsUpdate};
 use webmail_core::store::StoreError;
-use webmail_core::{BulkRequest, DraftRequest, SendRequest, Store, ThreadQuery};
+use webmail_core::{BulkQueryRequest, BulkRequest, DraftRequest, SendRequest, Store, ThreadQuery};
 
 mod office_page;
 
@@ -108,9 +108,12 @@ fn api_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/bootstrap", get(bootstrap))
+        .route("/labels", post(create_label))
+        .route("/labels/{id}", put(update_label).delete(delete_label))
         .route("/threads", get(list_threads))
         .route("/threads/{id}", get(get_thread))
         .route("/emails/bulk", post(bulk))
+        .route("/emails/bulk-query", post(bulk_query))
         .route("/emails/send", post(send_mail))
         .route("/emails/draft", post(save_draft))
         .route("/uploads", post(upload_file).layer(DefaultBodyLimit::max(50 * 1024 * 1024)))
@@ -166,8 +169,50 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Bootstrap> {
     Json(state.store.bootstrap())
 }
 
-async fn list_threads(State(state): State<AppState>, Query(query): Query<ThreadQuery>) -> Json<Vec<ThreadSummary>> {
-    Json(state.store.list_threads(&query))
+/// With `limit`/`cursor`/`offset` present, returns a ThreadPage
+/// ({threads,total,nextCursor,hasMore}) for the virtualized list;
+/// without them, the legacy bare array of all summaries.
+async fn create_label(State(state): State<AppState>, Json(req): Json<LabelRequest>) -> Response {
+    match state.store.create_label(req) {
+        Ok(info) => (StatusCode::CREATED, Json::<LabelInfo>(info)).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn update_label(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LabelRequest>,
+) -> Response {
+    match state.store.update_label(&id, req) {
+        Ok(info) => Json::<LabelInfo>(info).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn delete_label(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.delete_label(&id) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => store_error_response(err),
+    }
+}
+
+async fn list_threads(State(state): State<AppState>, Query(query): Query<ThreadQuery>) -> Response {
+    if query.limit.is_some() || query.cursor.is_some() || query.offset.is_some() {
+        match state.store.list_threads_page(&query) {
+            Ok(page) => Json(page).into_response(),
+            Err(err) => store_error_response(err),
+        }
+    } else {
+        Json(state.store.list_threads(&query)).into_response()
+    }
+}
+
+async fn bulk_query(State(state): State<AppState>, Json(req): Json<BulkQueryRequest>) -> Response {
+    match state.store.bulk_query(req) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => store_error_response(err),
+    }
 }
 
 async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {

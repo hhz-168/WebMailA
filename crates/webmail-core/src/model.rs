@@ -7,7 +7,10 @@ pub const ACCOUNT_EMAIL: &str = "alex.lin@webmaila.app";
 /// Folder ids understood by the core. `starred` and `all` are virtual views.
 pub const FOLDERS: &[&str] = &["inbox", "starred", "sent", "drafts", "archive", "junk", "trash"];
 
-/// Label catalog: id, display name, color.
+/// Built-in label presets seeded on first run: id, display name, color.
+/// After seeding, labels are user-owned objects (create / rename / recolor /
+/// delete) persisted in the index; this constant is only the initial set
+/// and the migration source for vaults created before custom labels.
 pub const LABELS: &[(&str, &str, &str)] = &[
     ("work", "工作", "#1E5B48"),
     ("design", "設計", "#F26B3A"),
@@ -15,6 +18,34 @@ pub const LABELS: &[(&str, &str, &str)] = &[
     ("travel", "旅遊", "#3E7CB1"),
     ("updates", "通知", "#8B6FB0"),
 ];
+
+/// A user-defined label. Emails store the stable `id` in front matter, so
+/// renaming or recoloring never rewrites mail files. Reserved for future
+/// nesting / auto-rules: add optional fields with serde defaults.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelDef {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelRequest {
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelDeleteResult {
+    pub id: String,
+    /// Messages that had the label removed (mail itself is never deleted).
+    pub affected_emails: usize,
+    pub affected_threads: usize,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -298,7 +329,11 @@ pub struct ThreadSummary {
     pub important: bool,
     pub has_attachments: bool,
     pub labels: Vec<String>,
+    /// First few attachments only (list chips); full list lives in ThreadDetail.
     pub attachments: Vec<Attachment>,
+    /// Total attachment count across the thread (attachments above is capped).
+    #[serde(default)]
+    pub attachment_count: usize,
     pub cover: Option<String>,
     pub category: String,
     /// All message ids in this conversation (used for bulk actions).
@@ -306,6 +341,18 @@ pub struct ThreadSummary {
     /// True when the latest matching message lives in Drafts.
     pub draft: bool,
     pub unread: bool,
+}
+
+/// One page of thread summaries for the virtualized list. `next_cursor` is an
+/// opaque position in the current sort order; pass it back to fetch the next
+/// page without duplicates or gaps even when new mail arrives at the top.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPage {
+    pub threads: Vec<ThreadSummary>,
+    pub total: usize,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

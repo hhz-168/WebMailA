@@ -16,4 +16,4 @@ pub mod store;
 
 pub use model::{BulkResult, DraftRequest, SendRequest};
 pub use settings::{AccountSettings, PublicSettings, SettingsUpdate};
-pub use store::{BulkRequest, Store, StoreError, ThreadQuery};
+pub use store::{BulkQueryRequest, BulkRequest, Store, StoreError, ThreadQuery};

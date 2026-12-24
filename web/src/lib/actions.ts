@@ -1,0 +1,292 @@
+import type { BulkAction, ThreadSummary } from './types'
+
+export type TargetMode = 'checked' | 'opened' | 'none'
+
+export interface ActionTargets {
+  mode: TargetMode
+  ids: string[]
+}
+
+/**
+ * One selection model for every entry point (toolbar, keyboard), modelled
+ * on desktop file managers: there is a single selection set, and a plain
+ * click puts the clicked row into it (so Ctrl+clicking a second row keeps
+ * the first). On top of the set sits a "base" selection plus an anchor:
+ * plain click / Ctrl+click / checkbox / J/K / select-all redefine the
+ * base, while Shift+click only unions the anchor..row range onto the base
+ * (base and anchor unchanged), so rows picked earlier with Ctrl are never
+ * dropped by a later Shift range, and repeated Shift+clicks re-size the
+ * range against the same base. The selection set is the action target;
+ * when it is empty (Esc, or Ctrl+click removed the last row) the
+ * currently opened thread is the fallback target; otherwise there is no
+ * target and actions must explain why they are disabled instead of
+ * silently doing nothing.
+ */
+export function resolveActionTargets(
+  checkedIds: string[],
+  openedThreadId: string | null
+): ActionTargets {
+  if (checkedIds.length > 0) return { mode: 'checked', ids: [...checkedIds] }
+  if (openedThreadId) return { mode: 'opened', ids: [openedThreadId] }
+  return { mode: 'none', ids: [] }
+}
+
+export interface TargetCapabilities {
+  count: number
+  folders: string[]
+  /** Every target is in trash/junk/archive, so "move back to inbox" applies. */
+  canRestoreToInbox: boolean
+  restoreLabel: string
+  canArchive: boolean
+  archiveReason: string
+  canJunk: boolean
+  junkReason: string
+  canTrash: boolean
+  /** Every target is in trash/junk/drafts, so delete is permanent. */
+  canDeletePermanently: boolean
+  deleteLabel: string
+  canMarkRead: boolean
+  canMarkUnread: boolean
+  canStar: boolean
+  allStarred: boolean
+  canImportant: boolean
+  allImportant: boolean
+  canLabel: boolean
+  labelReason: string
+}
+
+const RESTORABLE = new Set(['trash', 'junk', 'archive'])
+const PERMANENT_DELETE = new Set(['trash', 'junk', 'drafts'])
+const NO_ARCHIVE = new Set(['archive', 'trash', 'junk', 'drafts', 'sent'])
+const NO_JUNK = new Set(['junk', 'trash', 'drafts', 'sent'])
+const NO_LABEL = new Set(['trash', 'junk', 'drafts'])
+
+function folderReason(folders: string[], verb: string): string {
+  if (folders.length === 1) {
+    switch (folders[0]) {
+      case 'sent':
+        return `已寄出的郵件不能${verb}`
+      case 'drafts':
+        return `草稿不能${verb}，請先寄出或刪除草稿`
+      case 'trash':
+        return `垃圾桶裡的郵件不能${verb}，請先還原`
+      case 'junk':
+        return `垃圾郵件不能${verb}，請先標示為不是垃圾郵件`
+      case 'archive':
+        return `已封存的郵件不能再${verb}`
+      default:
+        return `目前的對話不能${verb}`
+    }
+  }
+  return `選取的對話來自不同資料夾，不能一起${verb}；請分開處理`
+}
+
+export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities {
+  const folders = [...new Set(targets.map((t) => t.latestFolder || 'inbox'))]
+  const every = (set: Set<string>) => targets.length > 0 && folders.every((f) => set.has(f))
+  const none = (set: Set<string>) => targets.length > 0 && folders.every((f) => !set.has(f))
+  const canRestoreToInbox = every(RESTORABLE)
+  const canDeletePermanently = every(PERMANENT_DELETE)
+  const allDrafts = folders.length === 1 && folders[0] === 'drafts'
+
+  return {
+    count: targets.length,
+    folders,
+    canRestoreToInbox,
+    restoreLabel:
+      folders.length === 1 && folders[0] === 'junk'
+        ? '不是垃圾郵件'
+        : folders.length === 1 && folders[0] === 'trash'
+          ? '還原'
+          : '移回收件匣',
+    canArchive: none(NO_ARCHIVE),
+    archiveReason: folderReason(folders, '封存'),
+    canJunk: none(NO_JUNK),
+    junkReason: folderReason(folders, '回報為垃圾郵件'),
+    canTrash: targets.length > 0 && folders.every((f) => !PERMANENT_DELETE.has(f)),
+    canDeletePermanently,
+    deleteLabel: allDrafts ? '刪除草稿' : '永久刪除',
+    canMarkRead: !allDrafts && targets.some((t) => t.unread),
+    canMarkUnread: !allDrafts && targets.some((t) => !t.unread),
+    canStar: targets.length > 0 && !allDrafts,
+    allStarred: targets.length > 0 && targets.every((t) => t.starred),
+    canImportant: targets.length > 0 && !allDrafts,
+    allImportant: targets.length > 0 && targets.every((t) => t.important),
+    canLabel: none(NO_LABEL),
+    labelReason: folderReason(folders, '加上標籤')
+  }
+}
+
+export type LabelState = 'all' | 'some' | 'none'
+
+export function labelState(targets: ThreadSummary[], labelId: string): LabelState {
+  if (targets.length === 0) return 'none'
+  const hits = targets.filter((t) => t.labels.includes(labelId)).length
+  if (hits === 0) return 'none'
+  return hits === targets.length ? 'all' : 'some'
+}
+
+/** Quick actions for one thread, derived from where the thread actually
+ *  lives — not from the folder currently being browsed (search / label /
+ *  starred views mix folders). */
+export interface ThreadQuickActions {
+  archiveAction: 'archive' | 'inbox' | null
+  archiveLabel: string
+  deleteAction: 'trash' | 'delete'
+  deleteLabel: string
+  canJunk: boolean
+  canMarkReadToggle: boolean
+  canStar: boolean
+}
+
+export function threadQuickActions(latestFolder: string): ThreadQuickActions {
+  const folder = latestFolder || 'inbox'
+  const restorable = RESTORABLE.has(folder)
+  return {
+    archiveAction: restorable ? 'inbox' : NO_ARCHIVE.has(folder) ? null : 'archive',
+    archiveLabel: restorable
+      ? folder === 'junk'
+        ? '不是垃圾郵件，移至收件匣'
+        : folder === 'trash'
+          ? '還原至收件匣'
+          : '移回收件匣'
+      : '封存',
+    deleteAction: PERMANENT_DELETE.has(folder) ? 'delete' : 'trash',
+    deleteLabel:
+      folder === 'drafts' ? '刪除草稿' : PERMANENT_DELETE.has(folder) ? '永久刪除' : '刪除',
+    canJunk: !NO_JUNK.has(folder),
+    canMarkReadToggle: folder !== 'drafts',
+    canStar: folder !== 'drafts'
+  }
+}
+
+const MOVE_ACTIONS = new Set<BulkAction>(['archive', 'trash', 'junk', 'inbox', 'delete'])
+
+/**
+ * After an action removes the opened thread from the current view, the
+ * reader should advance to a neighbour instead of showing stale content
+ * or collapsing without explanation.
+ */
+export function actionRemovesOpened(
+  action: BulkAction,
+  context: { folder: string; viewFilter: string; activeLabel: string | null; label?: string }
+): boolean {
+  if (MOVE_ACTIONS.has(action)) return true
+  if (action === 'unstar' && (context.folder === 'starred' || context.viewFilter === 'starred'))
+    return true
+  if (action === 'markRead' && context.viewFilter === 'unread') return true
+  if (action === 'removeLabel' && context.activeLabel && context.label === context.activeLabel)
+    return true
+  return false
+}
+
+/** Next loaded thread after the opened one (then previous), skipping targets. */
+export function nextThreadCandidate(
+  threads: Array<ThreadSummary | null>,
+  openedThreadId: string | null,
+  targetIds: string[]
+): ThreadSummary | null {
+  if (!openedThreadId) return null
+  const targets = new Set(targetIds)
+  const idx = threads.findIndex((t) => t?.id === openedThreadId)
+  if (idx === -1) {
+    return threads.find((t): t is ThreadSummary => t !== null && !targets.has(t.id)) ?? null
+  }
+  for (let i = idx + 1; i < threads.length; i++) {
+    const t = threads[i]
+    if (t && !targets.has(t.id)) return t
+  }
+  for (let i = idx - 1; i >= 0; i--) {
+    const t = threads[i]
+    if (t && !targets.has(t.id)) return t
+  }
+  return null
+}
+
+/** Inclusive index range between a selection anchor and a clicked row. */
+export function selectionRange(anchor: number, index: number): { start: number; end: number } {
+  return { start: Math.min(anchor, index), end: Math.max(anchor, index) }
+}
+
+/**
+ * Shift+click selection: base ∪ range(anchor, clicked row). The base
+ * (everything picked before the Shift, e.g. via Ctrl+click) is always
+ * retained — a range never replaces it — and because the caller keeps
+ * base and anchor unchanged, a second Shift+click re-computes the range
+ * against the same base, growing or shrinking it. Only loaded summaries
+ * can be selected, so callers pass the loaded slice of the range.
+ * Overlapping rows take the range's (fresher) summary.
+ */
+export function unionRangeSelection(
+  base: ThreadSummary[],
+  range: ThreadSummary[]
+): ThreadSummary[] {
+  const rangeById = new Map(range.map((t) => [t.id, t]))
+  const seen = new Set(base.map((t) => t.id))
+  return [
+    ...base.map((t) => rangeById.get(t.id) ?? t),
+    ...range.filter((t) => !seen.has(t.id))
+  ]
+}
+
+/** Toggle one thread in the selection set (Ctrl/Cmd+click, checkbox). */
+export function toggleChecked(current: ThreadSummary[], thread: ThreadSummary): ThreadSummary[] {
+  return current.some((t) => t.id === thread.id)
+    ? current.filter((t) => t.id !== thread.id)
+    : [...current, thread]
+}
+
+export type RowClickIntent = 'single' | 'toggle' | 'range'
+
+/**
+ * What a click on a list row/card means (desktop file-manager model):
+ * - plain click: single-select — the selection set becomes just this row
+ *   (its checkbox ticks too) and the thread opens. Because the clicked
+ *   row is IN the set, a following Ctrl+click adds to it instead of
+ *   losing it; clicking any row while many are selected collapses back
+ *   to that one row;
+ * - Ctrl/Cmd+click: toggle this row in the selection set, do not open
+ *   (removing the opened row leaves the reader open; selection and
+ *   opened thread may diverge, toolbar follows the selection). The
+ *   toggled set becomes the new base and this row the new anchor;
+ * - Shift+click (Ctrl/Cmd+Shift+click is identical): selection becomes
+ *   base ∪ anchor..row range — earlier picks are retained, base and
+ *   anchor stay put so the range can be re-sized by Shift+clicking again.
+ * Clicks on the row's own controls (checkbox, star, quick actions, label
+ * chip remove) stop propagation before reaching this.
+ */
+export function rowClickIntent(event: {
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+}): RowClickIntent {
+  if (event.shiftKey) return 'range'
+  if (event.ctrlKey || event.metaKey) return 'toggle'
+  return 'single'
+}
+
+/** Selection set after a plain click or J/K move: just this thread. */
+export function singleSelection(thread: ThreadSummary): ThreadSummary[] {
+  return [thread]
+}
+
+/**
+ * Selection set after a row click, for the intents that need no async
+ * page loading. The range intent returns null: the caller loads any
+ * missing pages in the range first, then unions via unionRangeSelection.
+ * Single/toggle results also become the new base selection.
+ */
+export function nextSelectionForRowClick(
+  current: ThreadSummary[],
+  thread: ThreadSummary,
+  intent: RowClickIntent
+): ThreadSummary[] | null {
+  switch (intent) {
+    case 'single':
+      return singleSelection(thread)
+    case 'toggle':
+      return toggleChecked(current, thread)
+    case 'range':
+      return null
+  }
+}

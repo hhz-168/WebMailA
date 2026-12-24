@@ -2,6 +2,7 @@
   import { X } from '@lucide/svelte'
   import Avatar from './Avatar.svelte'
   import type { Contact } from '@/lib/types'
+  import { popover } from '@/lib/popover'
 
   interface Props {
     recipients?: string[]
@@ -28,6 +29,7 @@
   let activeIndex = $state(-1)
   let error = $state('')
   let inputEl: HTMLInputElement | undefined = $state()
+  let boxEl: HTMLDivElement | undefined = $state()
   let blurTimer: ReturnType<typeof setTimeout> | undefined
 
   $effect(() => {
@@ -242,7 +244,7 @@
 
 <div class="recipient-field" class:has-error={Boolean(error)}>
   <span class="recipient-label">{label}</span>
-  <div class="recipient-box" onclick={() => inputEl?.focus()}>
+  <div class="recipient-box" bind:this={boxEl} onclick={() => inputEl?.focus()}>
     {#each recipients as value, index (value + index)}
       {@const parsed = parseRecipient(value)}
       <span class="recipient-chip" title={value}>
@@ -285,7 +287,7 @@
   </div>
 
   {#if focused && suggestions.length > 0}
-    <div class="suggestions" role="listbox">
+    <div class="suggestions" role="listbox" use:popover={{ anchor: boxEl, matchAnchorWidth: true, gap: 5 }}>
       {#each suggestions as contact, i (contact.email)}
         <button
           type="button"
@@ -433,11 +435,9 @@
   }
 
   .suggestions {
-    position: absolute;
-    top: calc(100% + 5px);
-    left: 50px;
-    right: 0;
-    z-index: 60;
+    /* Portalled to <body> + fixed by the popover action (width matched
+       to the recipient box): the compose body scrolls, so an absolute
+       dropdown was clipped at its edges. */
     padding: 5px;
     border-radius: 13px;
     background: var(--card-strong);

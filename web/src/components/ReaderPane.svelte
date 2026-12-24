@@ -46,6 +46,7 @@
     previewText
   } from '@/lib/format'
   import { api, copyText } from '@/lib/api'
+  import { threadQuickActions } from '@/lib/actions'
   import { pushToast } from '@/lib/toast.svelte'
 
   interface Props {
@@ -63,10 +64,12 @@
     onToggleStar: (summary: ThreadSummary) => void
     onToggleImportant: (summary: ThreadSummary) => void
     onQuickAction: (summary: ThreadSummary, action: BulkAction) => void
+    onRemoveLabel: (summary: ThreadSummary, labelId: string) => void
     onViewAttachment: (emailId: string, attachment: Attachment) => void
     onOpenOffice: (emailId: string, attachment: Attachment, mode: 'edit' | 'view') => void
     onDownload: (emailId: string, attachment: Attachment) => void
     onBack: () => void
+    busy?: boolean
     onCompose: () => void
   }
 
@@ -85,10 +88,12 @@
     onToggleStar,
     onToggleImportant,
     onQuickAction,
+    onRemoveLabel,
     onViewAttachment,
     onOpenOffice,
     onDownload,
     onBack,
+    busy = false,
     onCompose
   }: Props = $props()
 
@@ -111,9 +116,8 @@
   const messages = $derived(thread?.messages ?? [])
   const latest = $derived(messages.length > 0 ? messages[messages.length - 1] : null)
   const latestFolder = $derived(latest?.folder ?? summary?.latestFolder ?? 'inbox')
-  const moveToInbox = $derived(
-    latestFolder === 'trash' || latestFolder === 'junk' || latestFolder === 'archive'
-  )
+  const qa = $derived(threadQuickActions(latestFolder))
+  const busyTitle = '上一項操作處理中，請稍候'
   const participants = $derived(summary?.participants ?? [])
 
   $effect(() => {
@@ -468,7 +472,7 @@
 
 <section class="reader" aria-label="閱讀窗格">
   <div class="reader-bar">
-    <button type="button" class="icon-btn reader-back" onclick={onBack} title="回到郵件列表" aria-label="回到郵件列表">
+    <button type="button" class="icon-btn reader-back" onclick={onBack} title="回到郵件列表（Esc）" aria-label="回到郵件列表">
       <ChevronLeft size={19} />
     </button>
     <div class="reader-crumb">
@@ -510,13 +514,14 @@
 
     <div class="reader-actions">
       {#if summary}
-        {#if tab === 'message'}
+        {#if qa.canStar}
           <button
             type="button"
             class="icon-btn"
             class:is-starred={summary.starred}
+            disabled={busy}
             onclick={() => onToggleStar(summary)}
-            title={summary.starred ? '移除星號' : '加上星號 (S)'}
+            title={busy ? busyTitle : summary.starred ? '移除星號' : '加上星號 (S)'}
             aria-label={summary.starred ? '移除星號' : '加上星號'}
             aria-pressed={summary.starred}
           >
@@ -526,18 +531,22 @@
             type="button"
             class="icon-btn"
             class:is-important={summary.important}
+            disabled={busy}
             onclick={() => onToggleImportant(summary)}
-            title={summary.important ? '取消重要標記' : '標示為重要'}
+            title={busy ? busyTitle : summary.important ? '取消重要標記' : '標示為重要'}
             aria-label={summary.important ? '取消重要標記' : '標示為重要'}
             aria-pressed={summary.important}
           >
             <Flag size={16} strokeWidth={2} fill={summary.important ? 'currentColor' : 'none'} />
           </button>
+        {/if}
+        {#if qa.canMarkReadToggle}
           <button
             type="button"
             class="icon-btn"
+            disabled={busy}
             onclick={() => onQuickAction(summary, summary.unread ? 'markRead' : 'markUnread')}
-            title={summary.unread ? '標示為已讀' : '標示為未讀'}
+            title={busy ? busyTitle : summary.unread ? '標示為已讀' : '標示為未讀 (U)'}
             aria-label={summary.unread ? '標示為已讀' : '標示為未讀'}
           >
             {#if summary.unread}
@@ -546,51 +555,41 @@
               <Mail size={16} />
             {/if}
           </button>
-          {#if latestFolder === 'drafts'}
-            <button
-              type="button"
-              class="icon-btn"
-              onclick={() => onQuickAction(summary, 'delete')}
-              title="刪除草稿"
-              aria-label="刪除草稿"
-            >
-              <Trash2 size={16} />
-            </button>
-          {:else}
-            {#if latestFolder !== 'sent'}
-              {#if moveToInbox}
-                <button
-                  type="button"
-                  class="icon-btn"
-                  onclick={() => onQuickAction(summary, 'inbox')}
-                  title="移回收件匣"
-                  aria-label="移回收件匣"
-                >
-                  <RotateCcw size={16} />
-                </button>
-              {:else}
-                <button
-                  type="button"
-                  class="icon-btn"
-                  onclick={() => onQuickAction(summary, 'archive')}
-                  title="封存 (E)"
-                  aria-label="封存"
-                >
-                  <Archive size={16} />
-                </button>
-              {/if}
-            {/if}
-            <button
-              type="button"
-              class="icon-btn"
-              onclick={() => onQuickAction(summary, latestFolder === 'trash' ? 'delete' : 'trash')}
-              title={latestFolder === 'trash' ? '永久刪除' : '移至垃圾桶 (#)'}
-              aria-label={latestFolder === 'trash' ? '永久刪除' : '移至垃圾桶'}
-            >
-              <Trash2 size={16} />
-            </button>
-          {/if}
         {/if}
+        {#if qa.archiveAction}
+          <button
+            type="button"
+            class="icon-btn"
+            disabled={busy}
+            onclick={() => onQuickAction(summary, qa.archiveAction!)}
+            title={busy ? busyTitle : `${qa.archiveLabel}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
+            aria-label={qa.archiveLabel}
+          >
+            {#if qa.archiveAction === 'inbox'}<RotateCcw size={16} />{:else}<Archive size={16} />{/if}
+          </button>
+        {/if}
+        {#if qa.canJunk}
+          <button
+            type="button"
+            class="icon-btn"
+            disabled={busy}
+            onclick={() => onQuickAction(summary, 'junk')}
+            title={busy ? busyTitle : '回報為垃圾郵件'}
+            aria-label="回報為垃圾郵件"
+          >
+            <ShieldAlert size={16} />
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={busy}
+          onclick={() => onQuickAction(summary, qa.deleteAction)}
+          title={busy ? busyTitle : `${qa.deleteLabel}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
+          aria-label={qa.deleteLabel}
+        >
+          <Trash2 size={16} />
+        </button>
       {/if}
     </div>
   </div>
@@ -708,9 +707,19 @@
             {#if summary}
               {#each summary.labels as lid (lid)}
                 {@const lm = labelMeta(lid)}
-                <span class="subject-label" style={`--tag-color:${lm.color}`}>
+                <span class="subject-label" style={`--tag-color:${lm.color}`} title={`標籤：${lm.name}`}>
                   <span class="subject-label-dot" style:background={lm.color}></span>
                   {lm.name}
+                  <button
+                    type="button"
+                    class="subject-label-remove"
+                    disabled={busy}
+                    title={`移除標籤「${lm.name}」`}
+                    aria-label={`移除標籤「${lm.name}」`}
+                    onclick={() => summary && onRemoveLabel(summary, lm.id)}
+                  >
+                    <X size={10} strokeWidth={2.8} />
+                  </button>
                 </span>
               {/each}
               {#if summary.draft}<span class="subject-chip draft">草稿</span>{/if}
@@ -757,7 +766,7 @@
                     class="subject-action-btn"
                     onclick={() => downloadOriginal(latest)}
                     disabled={emlBusyId === latest.id}
-                    title="從郵件伺服器重抓原始郵件 (.eml) 下載"
+                    title={emlBusyId === latest.id ? '正在從郵件伺服器抓取原文…' : '從郵件伺服器重抓原始郵件 (.eml) 下載'}
                   >
                     <Download size={14} strokeWidth={2.1} />
                     <span class="action-label">{emlBusyId === latest.id ? '抓取中…' : '下載原文'}</span>
@@ -767,6 +776,25 @@
                     class="subject-action-btn"
                     onclick={() => openForwardOriginal(latest)}
                     title="把原始郵件以 .eml 附件轉寄"
+                  >
+                    <Send size={14} strokeWidth={2.1} />
+                    <span class="action-label">轉寄原文</span>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="subject-action-btn"
+                    disabled
+                    title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
+                  >
+                    <Download size={14} strokeWidth={2.1} />
+                    <span class="action-label">下載原文</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="subject-action-btn"
+                    disabled
+                    title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
                   >
                     <Send size={14} strokeWidth={2.1} />
                     <span class="action-label">轉寄原文</span>
@@ -1036,7 +1064,18 @@
     </div>
   {/if}
   {#if forwardTarget}
-    <div class="forward-overlay" role="presentation" onclick={() => !forwardBusy && (forwardTarget = null)}>
+    <div
+      class="forward-overlay"
+      role="presentation"
+      onclick={() => !forwardBusy && (forwardTarget = null)}
+      onkeydowncapture={(e) => {
+        if (e.key === 'Escape' && !forwardBusy) {
+          e.preventDefault()
+          e.stopPropagation()
+          forwardTarget = null
+        }
+      }}
+    >
       <div
         class="forward-dialog"
         role="dialog"
@@ -1050,7 +1089,7 @@
         <p class="forward-subject">「{forwardTarget.subject}」將以 .eml 附件寄出，原文從郵件伺服器重抓並驗證雜湊。</p>
         <label>
           <span>收件人</span>
-          <input type="text" bind:value={forwardTo} placeholder="name@example.com（多位以逗號分隔）" disabled={forwardBusy} />
+          <input type="text" bind:value={forwardTo} placeholder="name@example.com（多位以逗號分隔）" disabled={forwardBusy} autofocus />
         </label>
         <label>
           <span>副本（選填）</span>
@@ -1179,6 +1218,11 @@
   .reader-tabs button.active .md-tab-mark {
     color: #fffaf2;
     background: var(--ember);
+  }
+
+  .reader-actions :global(.icon-btn:disabled) {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 
   .reader-actions {
@@ -1351,7 +1395,12 @@
       transform 0.15s var(--ease);
   }
 
-  .subject-action-btn:hover {
+  .subject-action-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .subject-action-btn:hover:not(:disabled) {
     background: rgba(20, 33, 26, 0.095);
     color: var(--ink);
   }
@@ -2572,5 +2621,22 @@
   .invite-busy {
     font-size: 11.5px;
     color: var(--muted);
+  }
+  .subject-label-remove {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    margin-right: -4px;
+    border-radius: 50%;
+    color: inherit;
+    opacity: 0.55;
+    transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease);
+  }
+
+  .subject-label-remove:hover:not(:disabled) {
+    opacity: 1;
+    background: rgba(20, 33, 26, 0.14);
   }
 </style>

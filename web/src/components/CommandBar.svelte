@@ -4,192 +4,367 @@
     ArrowUpDown,
     Check,
     ChevronDown,
+    Flag,
     LayoutGrid,
     LayoutList,
     Mail,
     MailOpen,
+    Minus,
+    Plus,
     RotateCcw,
     RotateCw,
     ShieldAlert,
+    Star,
     Tag,
     Trash2,
     X
   } from '@lucide/svelte'
   import type { BulkAction, LabelInfo, LayoutMode, SortMode } from '@/lib/types'
+  import type { LabelState, TargetCapabilities, TargetMode } from '@/lib/actions'
+  import { LABEL_COLORS, exactLabel, filterLabels, nextLabelColor } from '@/lib/labels'
+  import { popover } from '@/lib/popover'
 
   interface Props {
-    folder: string
     labels: LabelInfo[]
     layout: LayoutMode
     sort: SortMode
-    selectedCount: number
-    targetLabels: string[]
+    /** What toolbar actions will act on: the selection set, else the opened one. */
+    targetMode: TargetMode
+    targetCount: number
+    /** Selection is exactly the opened thread (plain-click state). */
+    targetIsOpened?: boolean
+    capabilities: TargetCapabilities
+    labelStates: Record<string, LabelState>
     busy?: boolean
     refreshing?: boolean
     onBulk: (action: BulkAction, label?: string) => void
+    /** Create a label definition; resolves null on failure (toast shown by caller). */
+    onCreateLabel: (name: string, color: string) => Promise<LabelInfo | null>
     onClearSelection: () => void
+    onCloseReader: () => void
     onRefresh: () => void
   }
 
   let {
-    folder,
     labels,
     layout = $bindable('list'),
     sort = $bindable('newest'),
-    selectedCount,
-    targetLabels,
+    targetMode,
+    targetCount,
+    targetIsOpened = false,
+    capabilities: caps,
+    labelStates,
     busy = false,
     refreshing = false,
     onBulk,
+    onCreateLabel,
     onClearSelection,
+    onCloseReader,
     onRefresh
   }: Props = $props()
 
   let labelMenuOpen = $state(false)
   let labelMenuEl: HTMLDivElement | undefined = $state()
+  let labelBtnEl: HTMLButtonElement | undefined = $state()
+  let labelPopoverEl: HTMLDivElement | undefined = $state()
+  let labelQuery = $state('')
+  let newLabelColor = $state<string>(LABEL_COLORS[0])
+  let creatingLabel = $state(false)
+  let labelSearchEl: HTMLInputElement | undefined = $state()
 
-  const inTrash = $derived(folder === 'trash')
-  const inJunk = $derived(folder === 'junk')
-  const inDrafts = $derived(folder === 'drafts')
-  const inSent = $derived(folder === 'sent')
-  const inArchive = $derived(folder === 'archive')
-  const canAct = $derived(selectedCount > 0 && !busy)
+  const visibleLabels = $derived(filterLabels(labels, labelQuery))
+  const exact = $derived(exactLabel(labels, labelQuery))
+  const canCreate = $derived(labelQuery.trim().length > 0 && !exact)
+
+  const NO_TARGET_REASON = '先點選一封郵件，或選取要處理的對話'
+  const BUSY_REASON = '上一項操作處理中，請稍候'
+
+  /** Disabled buttons keep their tooltip: aria-disabled + click guard,
+   *  because a native `disabled` button shows no title in most browsers. */
+  function reason(enabled: boolean, why: string): string | null {
+    if (busy) return BUSY_REASON
+    if (targetMode === 'none') return NO_TARGET_REASON
+    return enabled ? null : why
+  }
 
   $effect(() => {
     if (!labelMenuOpen) return
     const onDown = (event: MouseEvent) => {
-      if (labelMenuEl && !labelMenuEl.contains(event.target as Node)) labelMenuOpen = false
+      // The popover is portalled to <body>, so it is no longer inside
+      // labelMenuEl; clicks inside it must not close the menu.
+      const target = event.target as Node
+      if (!labelMenuEl?.contains(target) && !labelPopoverEl?.contains(target)) {
+        labelMenuOpen = false
+      }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') labelMenuOpen = false
+      if (event.key === 'Escape') {
+        // Only close the menu; do not let the global Esc also close the reader.
+        event.preventDefault()
+        event.stopPropagation()
+        labelMenuOpen = false
+      }
     }
     window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     return () => {
       window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
     }
   })
+
+  const labelBlocked = $derived(reason(caps.canLabel, caps.labelReason))
 
   function run(action: BulkAction, label?: string) {
     labelMenuOpen = false
     onBulk(action, label)
   }
 
-  function labelColor(id: string): string {
-    return labels.find((l) => l.id === id)?.color ?? '#1e5b48'
+  function toggleLabelMenu() {
+    if (labelBlocked) return
+    labelMenuOpen = !labelMenuOpen
+    if (labelMenuOpen) {
+      labelQuery = ''
+      newLabelColor = nextLabelColor(labels)
+      requestAnimationFrame(() => labelSearchEl?.focus())
+    }
   }
 
-  function labelName(id: string): string {
-    return labels.find((l) => l.id === id)?.name ?? id
+  /** Apply/remove a label but keep the menu open for multi-label tagging. */
+  function toggleLabel(label: LabelInfo) {
+    const state = labelStates[label.id] ?? 'none'
+    onBulk(state === 'all' ? 'removeLabel' : 'addLabel', label.id)
+  }
+
+  async function createAndApply() {
+    const name = labelQuery.trim()
+    if (!name || creatingLabel) return
+    if (exact) {
+      toggleLabel(exact)
+      labelQuery = ''
+      return
+    }
+    creatingLabel = true
+    try {
+      const created = await onCreateLabel(name, newLabelColor)
+      if (created) {
+        onBulk('addLabel', created.id)
+        labelQuery = ''
+        newLabelColor = nextLabelColor([...labels, created])
+        labelSearchEl?.focus()
+      }
+    } finally {
+      creatingLabel = false
+    }
   }
 </script>
 
-<div class="command-bar" class:has-selection={selectedCount > 0} role="toolbar" aria-label="郵件操作">
+{#snippet actionBtn(
+  action: BulkAction,
+  label: string,
+  enabled: boolean,
+  why: string,
+  title: string,
+  danger = false,
+  active = false
+)}
+  {@const blocked = reason(enabled, why)}
+  <button
+    type="button"
+    class="cmd-btn"
+    class:cmd-danger={danger}
+    class:is-active={active}
+    class:is-disabled={blocked !== null}
+    aria-disabled={blocked !== null}
+    aria-pressed={active || undefined}
+    onclick={() => {
+      if (!blocked) run(action)
+    }}
+    title={blocked ?? title}
+  >
+    {#if action === 'archive'}<Archive size={16} />
+    {:else if action === 'inbox'}<RotateCcw size={16} />
+    {:else if action === 'trash' || action === 'delete'}<Trash2 size={16} />
+    {:else if action === 'junk'}<ShieldAlert size={16} />
+    {:else if action === 'markRead'}<MailOpen size={16} />
+    {:else if action === 'markUnread'}<Mail size={16} />
+    {:else if action === 'star' || action === 'unstar'}<Star size={16} fill={active ? 'currentColor' : 'none'} />
+    {:else if action === 'important' || action === 'unimportant'}<Flag size={16} fill={active ? 'currentColor' : 'none'} />
+    {/if}
+    <span class="action-text">{label}</span>
+  </button>
+{/snippet}
+
+<div class="command-bar" class:has-selection={targetMode !== 'none'} role="toolbar" aria-label="郵件操作">
   <div class="cmd-left scroll-area">
-    {#if selectedCount > 0}
-      <span class="selection-chip">
+    {#if targetMode === 'checked' && targetIsOpened}
+      <span class="selection-chip opened-chip" title="工具列動作作用於目前開啟的對話">
         <span class="selection-pulse"></span>
-        已選取 {selectedCount} 個對話
-        <button type="button" onclick={onClearSelection} aria-label="取消選取" title="取消選取">
+        目前開啟的對話
+        <button type="button" onclick={onCloseReader} aria-label="關閉目前對話" title="關閉目前對話（Esc）">
+          <X size={12} strokeWidth={2.6} />
+        </button>
+      </span>
+      <span class="divider-v"></span>
+    {:else if targetMode === 'checked'}
+      <span class="selection-chip" title="工具列動作作用於選取的對話">
+        <span class="selection-pulse"></span>
+        已選取 {targetCount} 個對話
+        <button type="button" onclick={onClearSelection} aria-label="取消選取" title="取消選取（Esc）">
+          <X size={12} strokeWidth={2.6} />
+        </button>
+      </span>
+      <span class="divider-v"></span>
+    {:else if targetMode === 'opened'}
+      <span class="selection-chip opened-chip" title="工具列動作作用於目前開啟的對話">
+        <span class="selection-pulse"></span>
+        目前開啟的對話
+        <button type="button" onclick={onCloseReader} aria-label="關閉目前對話" title="關閉目前對話（Esc）">
           <X size={12} strokeWidth={2.6} />
         </button>
       </span>
       <span class="divider-v"></span>
     {/if}
 
-    {#if inTrash}
-      <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('inbox')} title="還原至收件匣">
-        <RotateCcw size={16} />
-        <span class="action-text">還原</span>
-      </button>
-      <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('delete')} title="永久刪除">
-        <Trash2 size={16} />
-        <span class="action-text">永久刪除</span>
-      </button>
-    {:else if inJunk}
-      <button class="cmd-btn" disabled={!canAct} onclick={() => run('inbox')} title="不是垃圾郵件，移至收件匣">
-        <RotateCcw size={16} />
-        <span class="action-text">不是垃圾郵件</span>
-      </button>
-      <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('delete')} title="永久刪除">
-        <Trash2 size={16} />
-        <span class="action-text">永久刪除</span>
-      </button>
-    {:else if inDrafts}
-      <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('delete')} title="永久刪除草稿">
-        <Trash2 size={16} />
-        <span class="action-text">刪除草稿</span>
-      </button>
+    {#if caps.canRestoreToInbox}
+      {@render actionBtn('inbox', caps.restoreLabel, true, '', `${caps.restoreLabel} (E)`)}
     {:else}
-      {#if !inSent}
-        {#if inArchive}
-          <button class="cmd-btn" disabled={!canAct} onclick={() => run('inbox')} title="移回收件匣">
-            <RotateCcw size={16} />
-            <span class="action-text">移回收件匣</span>
-          </button>
-        {:else}
-          <button class="cmd-btn" disabled={!canAct} onclick={() => run('archive')} title="封存 (E)">
-            <Archive size={16} />
-            <span class="action-text">封存</span>
-          </button>
-        {/if}
-      {/if}
-      <button class="cmd-btn cmd-danger" disabled={!canAct} onclick={() => run('trash')} title="刪除 (#)">
-        <Trash2 size={16} />
-        <span class="action-text">刪除</span>
-      </button>
-      {#if !inSent}
-        <button class="cmd-btn" disabled={!canAct} onclick={() => run('junk')} title="回報為垃圾郵件">
-          <ShieldAlert size={16} />
-          <span class="action-text">垃圾郵件</span>
-        </button>
-        <span class="divider-v"></span>
-        <button class="cmd-btn" disabled={!canAct} onclick={() => run('markRead')} title="標示為已讀">
-          <MailOpen size={16} />
-          <span class="action-text">已讀</span>
-        </button>
-        <button class="cmd-btn" disabled={!canAct} onclick={() => run('markUnread')} title="標示為未讀">
-          <Mail size={16} />
-          <span class="action-text">未讀</span>
-        </button>
-      {/if}
+      {@render actionBtn('archive', '封存', caps.canArchive, caps.archiveReason, '封存 (E)')}
     {/if}
 
-    {#if !inTrash && !inJunk && !inDrafts}
-      <span class="divider-v"></span>
-      <div class="label-menu" bind:this={labelMenuEl}>
-        <button
-          class="cmd-btn"
-          class:menu-open={labelMenuOpen}
-          disabled={!canAct}
-          onclick={() => (labelMenuOpen = !labelMenuOpen)}
-          aria-haspopup="menu"
-          aria-expanded={labelMenuOpen}
-          title="加上或移除標籤"
-        >
-          <Tag size={16} />
-          <span class="action-text">標籤</span>
-          <ChevronDown size={13} class="chev" />
-        </button>
-        {#if labelMenuOpen}
-          <div class="label-popover" role="menu">
-            <div class="popover-title">{selectedCount > 1 ? '套用到已選取的對話' : '套用到目前的對話'}</div>
-            {#each labels as label (label.id)}
-              {@const has = targetLabels.includes(label.id)}
-              <button type="button" class="label-option" role="menuitemcheckbox" aria-checked={has} onclick={() => run(has ? 'removeLabel' : 'addLabel', label.id)}>
+    {#if caps.canDeletePermanently}
+      {@render actionBtn('delete', caps.deleteLabel, true, '', caps.deleteLabel, true)}
+    {:else}
+      {@render actionBtn('trash', '刪除', caps.canTrash, '選取的對話來自不同資料夾，不能一起刪除；請分開處理', '移至垃圾桶 (#)', true)}
+    {/if}
+
+    {@render actionBtn('junk', '垃圾郵件', caps.canJunk, caps.junkReason, '回報為垃圾郵件')}
+    <span class="divider-v"></span>
+    {@render actionBtn('markRead', '已讀', caps.canMarkRead, '作用對象都已經是已讀', '標示為已讀')}
+    {@render actionBtn('markUnread', '未讀', caps.canMarkUnread, '作用對象都已經是未讀', '標示為未讀 (U)')}
+    {@render actionBtn(
+      caps.allStarred ? 'unstar' : 'star',
+      '星號',
+      caps.canStar,
+      '草稿不能加星號',
+      caps.allStarred ? '移除星號 (S)' : '加上星號 (S)',
+      false,
+      caps.allStarred
+    )}
+    {@render actionBtn(
+      caps.allImportant ? 'unimportant' : 'important',
+      '重要',
+      caps.canImportant,
+      '草稿不能標示重要',
+      caps.allImportant ? '取消重要標記' : '標示為重要',
+      false,
+      caps.allImportant
+    )}
+
+    <span class="divider-v"></span>
+    <div class="label-menu" bind:this={labelMenuEl}>
+      <button
+        type="button"
+        class="cmd-btn"
+        bind:this={labelBtnEl}
+        class:menu-open={labelMenuOpen}
+        class:is-disabled={labelBlocked !== null}
+        aria-disabled={labelBlocked !== null}
+        onclick={toggleLabelMenu}
+        aria-haspopup="menu"
+        aria-expanded={labelMenuOpen}
+        title={labelBlocked ?? '加上或移除標籤'}
+      >
+        <Tag size={16} />
+        <span class="action-text">標籤</span>
+        <ChevronDown size={13} class="chev" />
+      </button>
+      {#if labelMenuOpen}
+        <div class="label-popover" role="menu" bind:this={labelPopoverEl} use:popover={{ anchor: labelBtnEl }}>
+          <div class="popover-title">
+            {targetMode === 'checked' && !targetIsOpened
+              ? `套用到選取的 ${targetCount} 個對話`
+              : '套用到目前開啟的對話'}
+          </div>
+          <input
+            bind:this={labelSearchEl}
+            bind:value={labelQuery}
+            class="label-search"
+            type="text"
+            placeholder="搜尋或輸入新標籤名稱…"
+            aria-label="搜尋或建立標籤"
+            maxlength="40"
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void createAndApply()
+              }
+            }}
+          />
+          <div class="label-options scroll-area">
+            {#each visibleLabels as label (label.id)}
+              {@const state = labelStates[label.id] ?? 'none'}
+              <button
+                type="button"
+                class="label-option"
+                role="menuitemcheckbox"
+                aria-checked={state === 'all' ? true : state === 'some' ? 'mixed' : false}
+                title={state === 'all' ? '點擊移除標籤' : state === 'some' ? '部分對話已有此標籤，點擊全部加上' : '點擊加上標籤'}
+                onclick={() => toggleLabel(label)}
+              >
                 <span class="label-swatch" style:background={label.color}></span>
                 <span class="label-option-name">{label.name}</span>
-                {#if has}
+                <span class="label-option-count">{label.total}</span>
+                {#if state === 'all'}
                   <Check size={14} strokeWidth={2.6} class="label-check" />
+                {:else if state === 'some'}
+                  <Minus size={14} strokeWidth={2.6} class="label-check" />
                 {/if}
               </button>
             {/each}
-            <div class="popover-foot">再次點擊可移除標籤</div>
+            {#if visibleLabels.length === 0 && !canCreate}
+              <div class="popover-empty">{labels.length === 0 ? '尚無標籤，在上方輸入名稱建立' : '沒有符合的標籤'}</div>
+            {/if}
           </div>
-        {/if}
-      </div>
-    {/if}
+          {#if canCreate}
+            <div class="label-create">
+              <div class="label-palette" role="radiogroup" aria-label="新標籤顏色">
+                {#each LABEL_COLORS as color (color)}
+                  <button
+                    type="button"
+                    class="palette-dot"
+                    class:selected={newLabelColor === color}
+                    style:background={color}
+                    title={color}
+                    aria-label={`顏色 ${color}`}
+                    aria-checked={newLabelColor === color}
+                    role="radio"
+                    onclick={() => (newLabelColor = color)}
+                  ></button>
+                {/each}
+                <input
+                  type="color"
+                  class="palette-custom"
+                  bind:value={newLabelColor}
+                  title="自選顏色"
+                  aria-label="自選顏色"
+                />
+              </div>
+              <button
+                type="button"
+                class="label-create-btn"
+                disabled={creatingLabel}
+                onclick={() => void createAndApply()}
+              >
+                <Plus size={14} strokeWidth={2.4} />
+                {creatingLabel ? '建立中…' : `建立標籤「${labelQuery.trim()}」並套用`}
+              </button>
+            </div>
+          {/if}
+          <div class="popover-foot">點擊加上／移除，可連續標多個；Enter 建立新標籤</div>
+        </div>
+      {/if}
+    </div>
   </div>
 
   <div class="cmd-right">
@@ -228,7 +403,17 @@
       <ChevronDown size={13} class="select-chev" />
     </label>
 
-    <button type="button" class="icon-btn refresh-btn" onclick={onRefresh} title="重新整理" aria-label="重新整理">
+    <button
+      type="button"
+      class="icon-btn refresh-btn"
+      class:is-disabled={refreshing}
+      aria-disabled={refreshing}
+      onclick={() => {
+        if (!refreshing) onRefresh()
+      }}
+      title={refreshing ? '重新整理中…' : '重新整理'}
+      aria-label="重新整理"
+    >
       <RotateCw size={15} class={refreshing ? 'spinning' : ''} />
     </button>
   </div>
@@ -319,17 +504,34 @@
       color 0.15s var(--ease);
   }
 
-  .cmd-btn:hover:not(:disabled),
+  .cmd-btn:hover:not(.is-disabled),
   .cmd-btn.menu-open {
     background: rgba(20, 33, 26, 0.06);
     color: var(--ink);
   }
 
-  .cmd-btn:disabled {
+  .cmd-btn.is-disabled {
     opacity: 0.36;
+    cursor: not-allowed;
   }
 
-  .cmd-danger:hover:not(:disabled) {
+  .cmd-btn.is-active {
+    color: var(--ember-deep);
+    background: var(--ember-soft);
+  }
+
+  .refresh-btn.is-disabled {
+    opacity: 0.45;
+    cursor: wait;
+  }
+
+  .popover-empty {
+    padding: 8px 9px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .cmd-danger:hover:not(.is-disabled) {
     color: var(--rose);
     background: rgba(180, 72, 90, 0.09);
   }
@@ -349,11 +551,11 @@
   }
 
   .label-popover {
-    position: absolute;
-    top: calc(100% + 7px);
-    left: 0;
-    z-index: 60;
-    min-width: 210px;
+    /* Portalled to <body> + fixed by the popover action: .cmd-left has
+       overflow-x:auto, which also clips vertically, so an absolutely
+       positioned menu inside the toolbar was cut off. */
+    width: 248px;
+    max-width: calc(100vw - 16px);
     padding: 7px;
     border-radius: 15px;
     background: var(--card-strong);
@@ -558,5 +760,102 @@
       font-size: 11px;
       padding-left: 8px;
     }
+  }
+  .label-search {
+    width: 100%;
+    height: 32px;
+    margin: 2px 0 6px;
+    padding: 0 10px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    font-size: 12.5px;
+    color: var(--ink);
+    outline: none;
+  }
+
+  .label-search:focus {
+    border-color: rgba(30, 91, 72, 0.45);
+    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.12);
+  }
+
+  .label-options {
+    max-height: 240px;
+    overflow-y: auto;
+  }
+
+  .label-option-count {
+    font-size: 10.5px;
+    font-weight: 650;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .label-create {
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line-soft);
+  }
+
+  .label-palette {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 2px 8px;
+  }
+
+  .palette-dot {
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    flex: none;
+    box-shadow: inset 0 0 0 1px rgba(20, 33, 26, 0.12);
+    transition: transform 0.12s var(--ease);
+  }
+
+  .palette-dot:hover {
+    transform: scale(1.15);
+  }
+
+  .palette-dot.selected {
+    box-shadow:
+      0 0 0 2px var(--card-strong),
+      0 0 0 4px var(--forest);
+  }
+
+  .palette-custom {
+    width: 22px;
+    height: 22px;
+    margin-left: auto;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: none;
+    cursor: pointer;
+  }
+
+  .label-create-btn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 9px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--forest);
+    background: var(--forest-soft);
+    text-align: left;
+    transition: filter 0.14s var(--ease);
+  }
+
+  .label-create-btn:hover:not(:disabled) {
+    filter: brightness(0.97);
+  }
+
+  .label-create-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
   }
 </style>

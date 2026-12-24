@@ -21,6 +21,7 @@
     ComposeMode,
     Contact,
     Email,
+    LabelInfo,
     LayoutMode,
     SettingsPublic,
     SortMode,
@@ -32,6 +33,19 @@
   import { KEYBOARD_HINTS, MOD_KEY, buildForwardBody, buildReplyBody, forwardSubject, replySubject } from './lib/format'
   import { api, attachmentUrl, downloadAttachment } from './lib/api'
   import { pushToast } from './lib/toast.svelte'
+  import {
+    actionRemovesOpened,
+    labelState,
+    unionRangeSelection,
+    nextThreadCandidate,
+    nextSelectionForRowClick,
+    resolveActionTargets,
+    rowClickIntent,
+    singleSelection,
+    selectionRange,
+    targetCapabilities,
+    toggleChecked
+  } from './lib/actions'
 
   interface ComposeState {
     key: number
@@ -79,17 +93,60 @@
     }
   }
 
+  interface PanePrefs {
+    sidebarW: number
+    listW: number
+    collapsed: boolean
+  }
+
+  const PANE_DEFAULTS: PanePrefs = { sidebarW: 256, listW: 420, collapsed: false }
+
+  function clampPane(value: number, min: number, max: number): number {
+    return Math.min(max, Math.max(min, Math.round(value)))
+  }
+
+  function readPanePrefs(): PanePrefs {
+    try {
+      const raw = localStorage.getItem('webmaila.panes')
+      if (!raw) return { ...PANE_DEFAULTS }
+      const parsed = JSON.parse(raw) as Partial<PanePrefs>
+      return {
+        sidebarW: clampPane(Number(parsed.sidebarW) || PANE_DEFAULTS.sidebarW, 180, 420),
+        listW: clampPane(Number(parsed.listW) || PANE_DEFAULTS.listW, 300, 720),
+        collapsed: parsed.collapsed === true
+      }
+    } catch {
+      return { ...PANE_DEFAULTS }
+    }
+  }
+
   // ---------- Core state ----------
   let boot = $state<Bootstrap | null>(null)
   let bootError = $state('')
   let connection = $state<'online' | 'offline'>('online')
   let listError = $state('')
 
-  let threads = $state<ThreadSummary[]>([])
+  // Sparse list: length == totalThreads, null = page not loaded yet. The
+  // virtual list renders placeholders for null slots and asks for the page
+  // covering the visible range, so tens of thousands of threads never all
+  // cross the wire or enter the DOM.
+  const PAGE_SIZE = 100
+  let threads = $state<Array<ThreadSummary | null>>([])
+  let totalThreads = $state(0)
+  let scrollShift = $state<{ rows: number; seq: number }>({ rows: 0, seq: 0 })
+  const loadedThreads = $derived(threads.filter((t): t is ThreadSummary => t !== null))
   let threadsLoading = $state(true)
   let refreshing = $state(false)
   let bulkBusy = $state(false)
   let selectedIds = $state<string[]>([])
+  // Summaries for checked threads, kept alongside the ids so toolbar
+  // capabilities stay correct even after the list pages are reloaded.
+  let checkedSummaries = $state<ThreadSummary[]>([])
+  // Base selection for Shift+click: plain click / Ctrl+click / checkbox /
+  // J/K / select-all redefine it; Shift+click unions the anchor..row range
+  // onto it without changing base or anchor, so Ctrl-picked rows survive a
+  // later Shift range and the range can be re-sized by Shift+clicking again.
+  let baseSummaries = $state<ThreadSummary[]>([])
 
   let activeFolder = $state('inbox')
   let activeLabel = $state<string | null>(null)
@@ -106,6 +163,10 @@
   let threadLoading = $state(false)
 
   let sidebarOpen = $state(false)
+  let panePrefs = $state<PanePrefs>(readPanePrefs())
+  const sidebarWidth = $derived(panePrefs.collapsed ? 64 : panePrefs.sidebarW)
+  /** Anchor row index for Shift+click range selection; reset on view change. */
+  let selectionAnchor = $state<number | null>(null)
   let paletteOpen = $state(false)
   let settingsOpen = $state(false)
   let shortcutsOpen = $state(false)
@@ -122,14 +183,38 @@
   const accountEmail = $derived(boot?.account.email ?? '')
   const resetKey = $derived(`${activeFolder}|${activeLabel ?? ''}|${debouncedQuery}|${viewFilter}|${categoryFilter}|${sort}`)
 
-  const targetLabels = $derived.by(() => {
-    const out = new Set<string>()
-    for (const id of selectedIds) {
-      const t = threads.find((x) => x.id === id)
-      t?.labels.forEach((l) => out.add(l))
+  // One selection model everywhere (file-manager style): the selection
+  // set is the target; the opened thread is only the fallback when the
+  // set is empty. Toolbar and keyboard share this.
+  const actionTargets = $derived(resolveActionTargets(selectedIds, selectedThreadId))
+  const targetSummaries = $derived.by(() => {
+    if (actionTargets.mode === 'checked') return checkedSummaries
+    if (actionTargets.mode === 'opened') {
+      const summary = threads.find((t) => t?.id === selectedThreadId) ?? readerSummary
+      return summary ? [summary] : []
     }
-    return [...out]
+    return []
   })
+  const targetCaps = $derived(targetCapabilities(targetSummaries))
+  const labelStates = $derived.by(() => {
+    const out: Record<string, ReturnType<typeof labelState>> = {}
+    for (const label of boot?.labels ?? []) out[label.id] = labelState(targetSummaries, label.id)
+    return out
+  })
+
+  // Every selection change except Shift+click also redefines the base.
+  function setChecked(summaries: ThreadSummary[], updateBase = true) {
+    checkedSummaries = summaries
+    selectedIds = summaries.map((t) => t.id)
+    if (updateBase) baseSummaries = summaries
+  }
+
+  function clearChecked() {
+    checkedSummaries = []
+    selectedIds = []
+    baseSummaries = []
+    selectionAnchor = null
+  }
 
   const allHints = $derived([
     ...KEYBOARD_HINTS.map((h) => ({ ...h, keys: h.keys.replace('⌘', MOD_KEY) })),
@@ -137,6 +222,10 @@
     { keys: 'Del', label: '移至垃圾桶／刪除' },
     { keys: 'U', label: '切換已讀／未讀' },
     { keys: 'G', label: '切換清單／格狀檢視' },
+    { keys: '單擊', label: '單選並開啟' },
+    { keys: `${MOD_KEY}+點`, label: '加選／取消選取（不開啟）' },
+    { keys: 'Shift+點', label: '從錨點連續選取（保留先前選取）' },
+    { keys: `${MOD_KEY}+A`, label: '全選已載入的對話' },
     { keys: '/', label: '搜尋郵件' }
   ])
 
@@ -144,8 +233,20 @@
     try {
       localStorage.setItem('webmaila.layout', layout)
       localStorage.setItem('webmaila.sort', sort)
+      localStorage.setItem('webmaila.panes', JSON.stringify(panePrefs))
     } catch {
       // storage may be unavailable in restricted webviews
+    }
+  })
+
+  // A new folder/search/filter/sort order invalidates the selection, its
+  // base and the range anchor: indices from the old ordering must never
+  // select rows in the new one.
+  let lastResetKey = ''
+  $effect(() => {
+    if (resetKey !== lastResetKey) {
+      lastResetKey = resetKey
+      clearChecked()
     }
   })
 
@@ -155,7 +256,8 @@
     if (next === debouncedQuery) return
     const timer = setTimeout(() => {
       debouncedQuery = next
-      selectedIds = []
+      clearChecked()
+      closeReader()
     }, 230)
     return () => clearTimeout(timer)
   })
@@ -234,19 +336,74 @@
     }
   }
 
+  function sparseFromPage(page: { threads: ThreadSummary[]; total: number }): Array<ThreadSummary | null> {
+    const arr: Array<ThreadSummary | null> = new Array(page.total).fill(null)
+    page.threads.forEach((t, i) => {
+      arr[i] = t
+    })
+    return arr
+  }
+
+  const loadingOffsets = new Set<number>()
+
+  /** Load the page(s) covering [start, end) of the sparse list. */
+  async function loadRange(start: number, end: number) {
+    if (!boot || totalThreads === 0) return
+    const seq = listSeq
+    const firstPage = Math.max(0, Math.floor(start / PAGE_SIZE) * PAGE_SIZE)
+    const lastPage = Math.floor(Math.max(start, end - 1) / PAGE_SIZE) * PAGE_SIZE
+    for (let offset = firstPage; offset <= lastPage; offset += PAGE_SIZE) {
+      if (offset >= totalThreads || loadingOffsets.has(offset)) continue
+      const slice = threads.slice(offset, offset + PAGE_SIZE)
+      if (slice.length > 0 && slice.every((t) => t !== null)) continue
+      loadingOffsets.add(offset)
+      try {
+        const page = await api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset })
+        if (seq !== listSeq) return
+        const next: Array<ThreadSummary | null> =
+          page.total === threads.length ? [...threads] : new Array(page.total).fill(null)
+        if (page.total !== threads.length) {
+          // Total moved under us (new/deleted mail): keep loaded rows by id
+          // at their old slots only when the slot is still empty, then let
+          // placeholders trigger fresh page loads for the rest.
+          threads.forEach((t, i) => {
+            if (t && i < next.length && next[i] === null) next[i] = t
+          })
+          totalThreads = page.total
+        }
+        const pageIds = new Set(page.threads.map((t) => t.id))
+        for (let i = 0; i < next.length; i++) {
+          const t = next[i]
+          if (t && pageIds.has(t.id) && (i < offset || i >= offset + page.threads.length)) {
+            next[i] = null // moved into this page; avoid duplicates
+          }
+        }
+        page.threads.forEach((t, i) => {
+          next[offset + i] = t
+        })
+        threads = next
+      } catch {
+        // Placeholder stays; scrolling again retries.
+      } finally {
+        loadingOffsets.delete(offset)
+      }
+    }
+  }
+
   async function loadThreads(silent = false) {
     if (!boot) return
     const seq = ++listSeq
+    loadingOffsets.clear()
     if (!silent) threadsLoading = true
     try {
-      const rows = await api.listThreads(currentParams())
+      const page = await api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 })
       if (seq !== listSeq) return
-      threads = rows
+      threads = sparseFromPage(page)
+      totalThreads = page.total
       connection = 'online'
       listError = ''
-      selectedIds = selectedIds.filter((id) => rows.some((t) => t.id === id))
       if (selectedThreadId) {
-        const found = rows.find((t) => t.id === selectedThreadId)
+        const found = page.threads.find((t) => t.id === selectedThreadId)
         if (found) readerSummary = found
       }
     } catch (err) {
@@ -261,17 +418,27 @@
   async function refreshAll(opts?: { closeIfMissing?: boolean; reloadDetail?: boolean }) {
     if (!boot) return
     const seq = ++listSeq
+    loadingOffsets.clear()
     refreshing = true
     try {
-      const [rows, data] = await Promise.all([api.listThreads(currentParams()), api.bootstrap()])
+      const [page, data] = await Promise.all([
+        api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 }),
+        api.bootstrap()
+      ])
       if (seq !== listSeq) return
-      threads = rows
+      // New mail at the top (IDLE) shifts everything down; tell the list to
+      // shift scroll by the same rows so the reading position does not jump.
+      const delta = page.total - totalThreads
+      if (delta !== 0 && totalThreads > 0) {
+        scrollShift = { rows: delta, seq: scrollShift.seq + 1 }
+      }
+      threads = sparseFromPage(page)
+      totalThreads = page.total
       boot = data
       connection = 'online'
       listError = ''
-      selectedIds = selectedIds.filter((id) => rows.some((t) => t.id === id))
       if (selectedThreadId) {
-        const found = rows.find((t) => t.id === selectedThreadId)
+        const found = page.threads.find((t) => t.id === selectedThreadId)
         if (found) readerSummary = found
         else if (opts?.closeIfMissing) closeReader()
       }
@@ -374,7 +541,7 @@
 
   function currentSummary(): ThreadSummary | null {
     if (!selectedThreadId) return null
-    return threads.find((t) => t.id === selectedThreadId) ?? readerSummary
+    return threads.find((t) => t?.id === selectedThreadId) ?? readerSummary
   }
 
   // ---------- Folder / search / filters ----------
@@ -388,7 +555,7 @@
     activeLabel = null
     viewFilter = 'all'
     categoryFilter = 'all'
-    selectedIds = []
+    clearChecked()
     closeReader()
   }
 
@@ -402,7 +569,7 @@
     activeLabel = labelId
     viewFilter = 'all'
     categoryFilter = 'all'
-    selectedIds = []
+    clearChecked()
     closeReader()
   }
 
@@ -415,35 +582,104 @@
     debouncedQuery = ''
     viewFilter = 'all'
     categoryFilter = 'all'
-    selectedIds = []
+    if (activeLabel) {
+      activeLabel = null
+      activeFolder = 'inbox'
+    }
+    clearChecked()
+    closeReader()
   }
 
   function handleFilterChange(view: ThreadView) {
+    if (view === viewFilter) return
     viewFilter = view
-    selectedIds = []
+    clearChecked()
+    closeReader()
   }
 
   function handleCategoryChange(category: CategoryFilter) {
+    if (category === categoryFilter) return
     categoryFilter = category
-    selectedIds = []
+    clearChecked()
+    closeReader()
   }
 
-  function toggleSelect(threadId: string) {
-    selectedIds = selectedIds.includes(threadId)
-      ? selectedIds.filter((id) => id !== threadId)
-      : [...selectedIds, threadId]
+  /**
+   * Shift+click range selection: selection = base ∪ range(anchor, row).
+   * Base and anchor are left untouched, so rows picked earlier (e.g. with
+   * Ctrl+click) are retained and Shift+clicking another row re-sizes the
+   * range against the same base. Unloaded pages inside the range are
+   * fetched first (bounded, so a huge range cannot fire hundreds of
+   * requests); anything still missing is reported instead of silently
+   * skipped.
+   */
+  async function applyRangeSelection(index: number) {
+    const anchor = selectionAnchor ?? index
+    const { start, end } = selectionRange(anchor, index)
+    const size = end - start + 1
+    let range = threads.slice(start, end + 1).filter((t): t is ThreadSummary => t !== null)
+    if (range.length < size && size <= 2000) {
+      await loadRange(start, end + 1)
+      range = threads.slice(start, end + 1).filter((t): t is ThreadSummary => t !== null)
+    }
+    setChecked(unionRangeSelection(baseSummaries, range), false)
+    const missing = size - range.length
+    if (missing > 0) {
+      pushToast(
+        `範圍中有 ${missing} 個對話尚未載入，只選取已載入的 ${range.length} 個（先前選取保留）`,
+        'info',
+        '捲動載入更多後可再 Shift 點選補齊'
+      )
+    }
   }
 
+  /**
+   * File-manager selection model: plain click makes the selection set
+   * exactly this row (checkbox ticks) and opens it, so a following
+   * Ctrl+click adds a second row without losing the first. Ctrl/Cmd+click
+   * toggles membership without opening; both redefine the base selection
+   * and anchor. Shift+click (with or without Ctrl) unions the
+   * anchor..row range onto the base, retaining earlier picks. Row
+   * controls (checkbox/star/quick actions/label chips) stop propagation,
+   * so they never trigger the single-select reset.
+   */
+  function handleRowClick(thread: ThreadSummary, index: number, event: MouseEvent) {
+    const intent = rowClickIntent(event)
+    if (intent === 'range') {
+      if (!bulkBusy) void applyRangeSelection(index)
+      return
+    }
+    if (bulkBusy && intent === 'toggle') return
+    const next = nextSelectionForRowClick(checkedSummaries, thread, intent)
+    if (next) setChecked(next)
+    selectionAnchor = index
+    if (intent === 'single') selectThread(thread)
+  }
+
+  function handleCheckboxClick(thread: ThreadSummary, index: number, event: MouseEvent) {
+    if (bulkBusy) return
+    if (event.shiftKey) {
+      void applyRangeSelection(index)
+      return
+    }
+    setChecked(toggleChecked(checkedSummaries, thread))
+    selectionAnchor = index
+  }
+
+  // Select-all covers loaded pages only (labelled as such in the UI);
+  // whole-filter actions go through the server-side bulk-query endpoint.
   function selectAll() {
-    if (selectedIds.length >= threads.length && threads.length > 0) selectedIds = []
-    else selectedIds = threads.map((t) => t.id)
+    const loadedIds = new Set(loadedThreads.map((t) => t.id))
+    const checkedLoaded = selectedIds.filter((id) => loadedIds.has(id)).length
+    if (loadedThreads.length > 0 && checkedLoaded >= loadedThreads.length) clearChecked()
+    else setChecked(loadedThreads)
   }
 
   // ---------- Bulk operations ----------
   function resolveEmailIds(ids: string[], hint: ThreadSummary | null): string[] {
     const out = new Set<string>()
     for (const id of ids) {
-      const found = threads.find((t) => t.id === id) ?? (hint && hint.id === id ? hint : null)
+      const found = threads.find((t) => t?.id === id) ?? (hint && hint.id === id ? hint : null)
       if (found) found.emailIds.forEach((e) => out.add(e))
       else if (id) out.add(id)
     }
@@ -517,6 +753,18 @@
       case 'markUnread':
         pushToast(`已將 ${n} 個對話標示為未讀`, 'info')
         break
+      case 'star':
+        pushToast(`已為 ${n} 個對話加上星號`, 'info')
+        break
+      case 'unstar':
+        pushToast(`已移除 ${n} 個對話的星號`, 'info')
+        break
+      case 'important':
+        pushToast(`已將 ${n} 個對話標示為重要`, 'info')
+        break
+      case 'unimportant':
+        pushToast(`已取消 ${n} 個對話的重要標記`, 'info')
+        break
       case 'addLabel':
         if (label) pushToast(`已加上標籤「${labelName(label)}」`, 'success', `${n} 個對話已更新`)
         break
@@ -528,14 +776,52 @@
     }
   }
 
+  function patchSummaryList(
+    list: ThreadSummary[],
+    ids: string[],
+    action: BulkAction,
+    label?: string
+  ): ThreadSummary[] {
+    return list.map((t) => {
+      if (!ids.includes(t.id)) return t
+      switch (action) {
+        case 'markRead':
+          return { ...t, unread: false, unreadCount: 0 }
+        case 'markUnread':
+          return { ...t, unread: true, unreadCount: Math.max(1, t.unreadCount) }
+        case 'star':
+          return { ...t, starred: true }
+        case 'unstar':
+          return { ...t, starred: false }
+        case 'important':
+          return { ...t, important: true }
+        case 'unimportant':
+          return { ...t, important: false }
+        case 'addLabel':
+          return label && !t.labels.includes(label) ? { ...t, labels: [...t.labels, label] } : t
+        case 'removeLabel':
+          return label ? { ...t, labels: t.labels.filter((l) => l !== label) } : t
+        default:
+          return t
+      }
+    })
+  }
+
   async function performBulk(
     ids: string[],
     summaryHint: ThreadSummary | null,
     action: BulkAction,
     label?: string,
-    opts?: { fromSelection?: boolean; toast?: boolean; closeIfMissing?: boolean }
+    opts?: { consumeSelection?: boolean; toast?: boolean }
   ) {
-    if (bulkBusy || ids.length === 0) return
+    if (ids.length === 0) {
+      pushToast('先點選一封郵件，或選取要處理的對話', 'info')
+      return
+    }
+    if (bulkBusy) {
+      pushToast('上一項操作處理中，請稍候', 'info')
+      return
+    }
     const emailIds = resolveEmailIds(ids, summaryHint)
     if (emailIds.length === 0) return
     const count = ids.length
@@ -545,15 +831,36 @@
       )
       if (!ok) return
     }
+    // Decide before the refresh whether the opened thread leaves this view,
+    // and which neighbour the reader should advance to.
+    const openedAffected = selectedThreadId !== null && ids.includes(selectedThreadId)
+    const removesOpened =
+      openedAffected &&
+      actionRemovesOpened(action, { folder: activeFolder, viewFilter, activeLabel, label })
+    const neighbour = removesOpened ? nextThreadCandidate(threads, selectedThreadId, ids) : null
     bulkBusy = true
     try {
       await api.bulk(emailIds, action, label)
-      if (selectedThreadId && ids.includes(selectedThreadId)) {
-        patchReaderState(action, label)
+      if (openedAffected) patchReaderState(action, label)
+      checkedSummaries = patchSummaryList(checkedSummaries, ids, action, label)
+      baseSummaries = patchSummaryList(baseSummaries, ids, action, label)
+      threads = threads.map((t) => (t ? patchSummaryList([t], ids, action, label)[0] : t))
+      const moveAction = ['archive', 'trash', 'junk', 'inbox', 'delete'].includes(action)
+      if (opts?.consumeSelection || removesOpened || moveAction) {
+        // A moved/deleted thread must not stay in the selection or its
+        // base, or a later Shift+click would resurrect a stale id.
+        setChecked(checkedSummaries.filter((t) => !ids.includes(t.id)))
       }
-      if (opts?.fromSelection) selectedIds = []
-      const closeIfMissing = opts?.closeIfMissing ?? (action !== 'markRead' && action !== 'markUnread')
-      await refreshAll({ closeIfMissing })
+      await refreshAll({ closeIfMissing: false })
+      if (removesOpened) {
+        if (neighbour) {
+          // Selection follows the reader to the next thread.
+          setChecked(singleSelection(neighbour))
+          const neighbourIndex = threads.findIndex((t) => t?.id === neighbour.id)
+          if (neighbourIndex !== -1) selectionAnchor = neighbourIndex
+          selectThread(neighbour)
+        } else closeReader()
+      }
       if (opts?.toast !== false) toastBulk(action, label, count)
     } catch (err) {
       pushToast('操作失敗', 'error', (err as Error).message)
@@ -563,7 +870,130 @@
   }
 
   function handleBulkFromBar(action: BulkAction, label?: string) {
-    void performBulk(selectedIds, null, action, label, { fromSelection: true })
+    void performBulk(actionTargets.ids, targetSummaries[0] ?? null, action, label, {
+      // Labelling keeps the selection so several labels can be applied in a row.
+      consumeSelection:
+        actionTargets.mode === 'checked' && action !== 'addLabel' && action !== 'removeLabel'
+    })
+  }
+
+  function handleRemoveLabel(thread: ThreadSummary, labelId: string) {
+    void performBulk([thread.id], thread, 'removeLabel', labelId)
+  }
+
+  // ---------- Label definitions (user-owned: create / rename / recolor / delete) ----------
+  async function refreshLabels() {
+    try {
+      const data = await api.bootstrap()
+      if (boot) boot = { ...boot, labels: data.labels, folders: data.folders }
+    } catch {
+      // keep optimistic label state; next refresh reconciles counts
+    }
+  }
+
+  async function handleCreateLabel(name: string, color: string): Promise<LabelInfo | null> {
+    try {
+      const created = await api.createLabel(name, color)
+      if (boot) boot = { ...boot, labels: [...boot.labels, created] }
+      pushToast(`已建立標籤「${created.name}」`, 'success')
+      void refreshLabels()
+      return created
+    } catch (err) {
+      pushToast('建立標籤失敗', 'error', (err as Error).message)
+      return null
+    }
+  }
+
+  async function handleUpdateLabel(label: LabelInfo, name: string, color: string): Promise<boolean> {
+    try {
+      const updated = await api.updateLabel(label.id, name, color)
+      if (boot) {
+        boot = { ...boot, labels: boot.labels.map((l) => (l.id === updated.id ? updated : l)) }
+      }
+      pushToast(`標籤已更新為「${updated.name}」`, 'success')
+      void refreshLabels()
+      return true
+    } catch (err) {
+      pushToast('更新標籤失敗', 'error', (err as Error).message)
+      return false
+    }
+  }
+
+  async function handleDeleteLabel(label: LabelInfo): Promise<boolean> {
+    const ok = window.confirm(
+      `刪除標籤「${label.name}」？將從 ${label.total} 個對話移除這個標記，郵件本身不會被刪除。`
+    )
+    if (!ok) return false
+    try {
+      const result = await api.deleteLabel(label.id)
+      if (boot) boot = { ...boot, labels: boot.labels.filter((l) => l.id !== label.id) }
+      if (activeLabel === label.id) selectFolder('inbox')
+      await refreshAll({ closeIfMissing: false })
+      pushToast(
+        `已刪除標籤「${label.name}」`,
+        'info',
+        `已從 ${result.affectedThreads} 個對話移除標記，郵件未刪除`
+      )
+      return true
+    } catch (err) {
+      pushToast('刪除標籤失敗', 'error', (err as Error).message)
+      return false
+    }
+  }
+
+  // ---------- Pane layout (collapse + drag widths, persisted) ----------
+  function toggleSidebar() {
+    if (window.innerWidth <= 980) {
+      sidebarOpen = !sidebarOpen
+    } else {
+      panePrefs = { ...panePrefs, collapsed: !panePrefs.collapsed }
+    }
+  }
+
+  function startPaneDrag(kind: 'sidebar' | 'list', event: PointerEvent) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const startX = event.clientX
+    const startW = kind === 'sidebar' ? panePrefs.sidebarW : panePrefs.listW
+    const wasCollapsed = panePrefs.collapsed
+    document.documentElement.classList.add('pane-dragging')
+    const move = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX
+      if (kind === 'sidebar') {
+        if (wasCollapsed) {
+          if (dx > 28) panePrefs = { ...panePrefs, collapsed: false, sidebarW: clampPane(64 + dx, 180, 420) }
+          return
+        }
+        panePrefs = { ...panePrefs, sidebarW: clampPane(startW + dx, 180, 420) }
+      } else {
+        panePrefs = { ...panePrefs, listW: clampPane(startW + dx, 300, 720) }
+      }
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      document.documentElement.classList.remove('pane-dragging')
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up, { once: true })
+  }
+
+  function paneHandleKeydown(kind: 'sidebar' | 'list', event: KeyboardEvent) {
+    const delta = event.key === 'ArrowLeft' ? -12 : event.key === 'ArrowRight' ? 12 : 0
+    if (!delta) return
+    event.preventDefault()
+    if (kind === 'sidebar') {
+      panePrefs = { ...panePrefs, collapsed: false, sidebarW: clampPane(panePrefs.sidebarW + delta, 180, 420) }
+    } else {
+      panePrefs = { ...panePrefs, listW: clampPane(panePrefs.listW + delta, 300, 720) }
+    }
+  }
+
+  function resetPane(kind: 'sidebar' | 'list') {
+    if (kind === 'sidebar') {
+      panePrefs = { ...panePrefs, collapsed: false, sidebarW: PANE_DEFAULTS.sidebarW }
+    } else {
+      panePrefs = { ...panePrefs, listW: PANE_DEFAULTS.listW }
+    }
   }
 
   function handleToggleStar(thread: ThreadSummary) {
@@ -575,27 +1005,30 @@
   }
 
   function handleQuickAction(thread: ThreadSummary, action: BulkAction) {
-    const readToggle = action === 'markRead' || action === 'markUnread'
-    void performBulk([thread.id], thread, action, undefined, {
-      toast: !readToggle,
-      closeIfMissing: !readToggle
-    })
+    const quiet = action === 'markRead' || action === 'markUnread'
+    void performBulk([thread.id], thread, action, undefined, { toast: !quiet })
   }
 
   async function markAllRead() {
-    if (threads.length === 0) {
+    if (totalThreads === 0) {
       pushToast('目前沒有可標示的對話', 'info')
       return
     }
-    const unread = threads.filter((t) => t.unread)
-    if (unread.length === 0) {
-      pushToast('目前資料夾沒有未讀郵件', 'info')
-      return
+    if (bulkBusy) return
+    bulkBusy = true
+    try {
+      // Server-side over the whole filtered set, not just loaded pages.
+      const result = await api.bulkQuery(currentParams(), 'markRead')
+      await refreshAll({ closeIfMissing: false })
+      pushToast(
+        result.updated > 0 ? `已將 ${result.updated} 封郵件標示為已讀` : '目前篩選範圍沒有未讀郵件',
+        'info'
+      )
+    } catch (err) {
+      pushToast('操作失敗', 'error', (err as Error).message)
+    } finally {
+      bulkBusy = false
     }
-    await performBulk(unread.map((t) => t.id), null, 'markRead', undefined, {
-      fromSelection: true,
-      closeIfMissing: false
-    })
   }
 
   async function manualRefresh() {
@@ -783,55 +1216,108 @@
     return false
   }
 
-  function moveSelection(delta: number) {
-    if (threads.length === 0) return
-    const idx = selectedThreadId ? threads.findIndex((t) => t.id === selectedThreadId) : -1
-    const next = idx === -1 ? (delta > 0 ? 0 : threads.length - 1) : Math.min(threads.length - 1, Math.max(0, idx + delta))
+  async function moveSelection(delta: number) {
+    if (totalThreads === 0) return
+    const idx = selectedThreadId ? threads.findIndex((t) => t?.id === selectedThreadId) : -1
+    const next =
+      idx === -1
+        ? delta > 0
+          ? 0
+          : totalThreads - 1
+        : Math.min(totalThreads - 1, Math.max(0, idx + delta))
+    if (!threads[next]) await loadRange(next, next + 1)
     const target = threads[next]
-    if (target) selectThread(target)
+    if (target) {
+      // J/K is single-select follow, like arrow keys in a file manager:
+      // the selection set becomes the row moved to, so a following
+      // Ctrl+click extends from there. (This does drop a Ctrl-built
+      // multi-selection; Esc / plain click behave the same way.)
+      selectionAnchor = next
+      setChecked(singleSelection(target))
+      selectThread(target)
+    }
   }
 
   function openSelectedFromKeyboard() {
     if (!selectedThreadId) {
-      if (threads[0]) selectThread(threads[0])
+      const index = threads.findIndex((t) => t !== null)
+      const first = index === -1 ? null : threads[index]
+      if (first) {
+        selectionAnchor = index
+        setChecked(singleSelection(first))
+        selectThread(first)
+      }
       return
     }
+    // Re-sync the selection set to the opened thread (e.g. after Esc
+    // cleared it) so Enter means "this one, selected and open".
+    const summary = currentSummary()
+    if (summary) setChecked(singleSelection(summary))
     if (!threadLoading && (!threadDetail || threadDetail.id !== selectedThreadId)) {
-      const summary = currentSummary()
       if (summary) selectThread(summary)
     }
   }
 
+  function noTargetToast() {
+    pushToast('先點選一封郵件，或選取要處理的對話', 'info')
+  }
+
   function archiveSelected() {
-    const summary = currentSummary()
-    if (!summary || activeFolder === 'drafts') return
-    const action: BulkAction = activeFolder === 'trash' || activeFolder === 'junk' || activeFolder === 'archive' ? 'inbox' : 'archive'
-    void performBulk([summary.id], summary, action)
+    if (actionTargets.mode === 'none') return noTargetToast()
+    if (targetCaps.canRestoreToInbox) {
+      void performBulk(actionTargets.ids, targetSummaries[0] ?? null, 'inbox', undefined, {
+        consumeSelection: actionTargets.mode === 'checked'
+      })
+    } else if (targetCaps.canArchive) {
+      void performBulk(actionTargets.ids, targetSummaries[0] ?? null, 'archive', undefined, {
+        consumeSelection: actionTargets.mode === 'checked'
+      })
+    } else {
+      pushToast(targetCaps.archiveReason, 'info')
+    }
   }
 
   function trashSelected() {
-    const summary = currentSummary()
-    if (!summary) return
-    const action: BulkAction =
-      activeFolder === 'trash' || activeFolder === 'junk' || activeFolder === 'drafts' ? 'delete' : 'trash'
-    void performBulk([summary.id], summary, action)
+    if (actionTargets.mode === 'none') return noTargetToast()
+    if (targetCaps.canDeletePermanently) {
+      void performBulk(actionTargets.ids, targetSummaries[0] ?? null, 'delete', undefined, {
+        consumeSelection: actionTargets.mode === 'checked'
+      })
+    } else if (targetCaps.canTrash) {
+      void performBulk(actionTargets.ids, targetSummaries[0] ?? null, 'trash', undefined, {
+        consumeSelection: actionTargets.mode === 'checked'
+      })
+    } else {
+      pushToast('選取的對話來自不同資料夾，不能一起刪除；請分開處理', 'info')
+    }
   }
 
   function toggleStarSelected() {
-    const summary = currentSummary()
-    if (!summary) return
-    handleToggleStar(summary)
+    if (actionTargets.mode === 'none') return noTargetToast()
+    if (!targetCaps.canStar) return pushToast('草稿不能加星號', 'info')
+    void performBulk(
+      actionTargets.ids,
+      targetSummaries[0] ?? null,
+      targetCaps.allStarred ? 'unstar' : 'star',
+      undefined,
+      { toast: actionTargets.mode === 'checked', consumeSelection: actionTargets.mode === 'checked' }
+    )
   }
 
   function toggleUnreadSelected() {
-    const summary = currentSummary()
-    if (!summary) return
-    const action: BulkAction = summary.unread ? 'markRead' : 'markUnread'
-    void performBulk([summary.id], summary, action, undefined, { toast: false, closeIfMissing: false })
+    if (actionTargets.mode === 'none') return noTargetToast()
+    const action: BulkAction = targetCaps.canMarkRead ? 'markRead' : 'markUnread'
+    void performBulk(actionTargets.ids, targetSummaries[0] ?? null, action, undefined, {
+      toast: actionTargets.mode === 'checked',
+      consumeSelection: actionTargets.mode === 'checked'
+    })
   }
 
   async function replySelected(kind: 'reply' | 'replyAll' | 'forward') {
-    if (!selectedThreadId) return
+    if (!selectedThreadId) {
+      pushToast('先點選一封郵件開啟，才能回覆或轉寄', 'info')
+      return
+    }
     const id = selectedThreadId
     const detail = await ensureDetail(id)
     if (!detail || selectedThreadId !== id) return
@@ -860,16 +1346,39 @@
     }
     if (settingsOpen) return
     if (compose || office || viewer || paletteOpen) return
+    if (mod && !event.altKey && event.key.toLowerCase() === 'a' && !isTypingTarget(event.target)) {
+      event.preventDefault()
+      if (loadedThreads.length > 0) setChecked(loadedThreads)
+      return
+    }
     if (event.key === 'Escape') {
       if (isTypingTarget(event.target)) return
       if (sidebarOpen) {
         sidebarOpen = false
         return
       }
+      if (selectedIds.length > 0) {
+        event.preventDefault()
+        clearChecked()
+        return
+      }
       if (selectedThreadId) {
         event.preventDefault()
         closeReader()
+        return
       }
+      if (searchQuery) {
+        event.preventDefault()
+        searchQuery = ''
+      }
+      return
+    }
+    // Enter/Space on a focused button or link must activate that control,
+    // not trigger the global "open selected thread" shortcut.
+    if (
+      (event.key === 'Enter' || event.key === ' ') &&
+      (event.target as HTMLElement | null)?.closest?.('button, a, select, [role="button"]')
+    ) {
       return
     }
     if (mod || event.altKey) return
@@ -898,12 +1407,12 @@
       case 'j':
       case 'J':
         event.preventDefault()
-        moveSelection(1)
+        void moveSelection(1)
         break
       case 'k':
       case 'K':
         event.preventDefault()
-        moveSelection(-1)
+        void moveSelection(-1)
         break
       case 'Enter':
         event.preventDefault()
@@ -977,7 +1486,7 @@
   </div>
 {:else}
   <div class="app">
-    <div class="frame">
+    <div class="frame" style:--sidebar-w={`${sidebarWidth}px`}>
       <Sidebar
         folders={boot.folders}
         labels={boot.labels}
@@ -985,11 +1494,26 @@
         activeFolder={activeFolder}
         activeLabel={activeLabel}
         open={sidebarOpen}
+        collapsed={panePrefs.collapsed}
         onSelectFolder={selectFolder}
         onSelectLabel={selectLabel}
         onCompose={() => openCompose()}
         onClose={() => (sidebarOpen = false)}
+        onToggleCollapsed={toggleSidebar}
+        onCreateLabel={handleCreateLabel}
+        onUpdateLabel={handleUpdateLabel}
+        onDeleteLabel={handleDeleteLabel}
       />
+
+      <button
+        type="button"
+        class="pane-handle"
+        aria-label="拖拉調整左欄寬度（雙擊恢復預設，方向鍵微調）"
+        title="拖拉調整左欄寬度，雙擊恢復預設"
+        onpointerdown={(e) => startPaneDrag('sidebar', e)}
+        ondblclick={() => resetPane('sidebar')}
+        onkeydown={(e) => paneHandleKeydown('sidebar', e)}
+      ></button>
 
       <div class="main-col">
         <TopBar
@@ -999,21 +1523,32 @@
           bind:searchQuery
           {connection}
           onOpenPalette={() => (paletteOpen = true)}
-          onOpenSidebar={() => (sidebarOpen = !sidebarOpen)}
+          onOpenSidebar={toggleSidebar}
           onOpenSettings={() => (settingsOpen = true)}
         />
 
         <CommandBar
-          folder={activeLabel ? 'all' : activeFolder}
           labels={boot.labels}
           bind:layout
           bind:sort
-          selectedCount={selectedIds.length}
-          {targetLabels}
+          targetMode={actionTargets.mode}
+          targetCount={actionTargets.ids.length}
+          targetIsOpened={
+            actionTargets.mode === 'checked' &&
+            actionTargets.ids.length === 1 &&
+            actionTargets.ids[0] === selectedThreadId
+          }
+          capabilities={targetCaps}
+          {labelStates}
           busy={bulkBusy}
           {refreshing}
           onBulk={handleBulkFromBar}
-          onClearSelection={() => (selectedIds = [])}
+          onCreateLabel={handleCreateLabel}
+          onClearSelection={clearChecked}
+          onCloseReader={() => {
+            clearChecked()
+            closeReader()
+          }}
           onRefresh={() => void manualRefresh()}
         />
 
@@ -1025,9 +1560,13 @@
           </div>
         {/if}
 
-        <div class="workspace" class:has-reader={Boolean(selectedThreadId)}>
+        <div class="workspace" class:has-reader={Boolean(selectedThreadId)} style:--list-w={`${panePrefs.listW}px`}>
           <MailListView
             {threads}
+            total={totalThreads}
+            loadedCount={loadedThreads.length}
+            {scrollShift}
+            onNeedRange={(start, end) => void loadRange(start, end)}
             loading={threadsLoading}
             {layout}
             {selectedThreadId}
@@ -1039,17 +1578,29 @@
             {viewFilter}
             {categoryFilter}
             {resetKey}
-            onSelect={selectThread}
-            onToggleSelect={toggleSelect}
+            onRowClick={handleRowClick}
+            onCheckboxClick={handleCheckboxClick}
+            onRemoveLabel={handleRemoveLabel}
             onSelectAll={selectAll}
-            onClearSelection={() => (selectedIds = [])}
+            onClearSelection={clearChecked}
             onToggleStar={handleToggleStar}
             onQuickAction={handleQuickAction}
             onFilterChange={handleFilterChange}
             onCategoryChange={handleCategoryChange}
             onClearFilters={clearFilters}
             onCompose={() => openCompose()}
+            busy={bulkBusy}
           />
+
+          <button
+            type="button"
+            class="pane-handle"
+            aria-label="拖拉調整郵件列表寬度（雙擊恢復預設，方向鍵微調）"
+            title="拖拉調整郵件列表寬度，雙擊恢復預設"
+            onpointerdown={(e) => startPaneDrag('list', e)}
+            ondblclick={() => resetPane('list')}
+            onkeydown={(e) => paneHandleKeydown('list', e)}
+          ></button>
 
           <ReaderPane
             thread={threadDetail}
@@ -1066,10 +1617,12 @@
             onToggleStar={handleToggleStar}
             onToggleImportant={handleToggleImportant}
             onQuickAction={handleQuickAction}
+            onRemoveLabel={handleRemoveLabel}
             onViewAttachment={handleViewAttachment}
             onOpenOffice={handleOpenOffice}
             onDownload={handleDownload}
             onBack={closeReader}
+            busy={bulkBusy}
             onCompose={() => openCompose()}
           />
         </div>
@@ -1348,7 +1901,7 @@
 
   .frame {
     display: grid;
-    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-w) 6px minmax(0, 1fr);
     width: 100%;
     height: 100%;
     border-radius: 26px;
@@ -1410,7 +1963,52 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(350px, 420px) minmax(0, 1fr);
+    /* User-dragged list width, capped so the reader always keeps room. */
+    grid-template-columns: minmax(300px, min(var(--list-w, 420px), 58%)) 6px minmax(0, 1fr);
+  }
+
+  .pane-handle {
+    position: relative;
+    z-index: 25;
+    cursor: col-resize;
+    touch-action: none;
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+    height: 100%;
+  }
+
+  .pane-handle::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    transform: translateX(-50%);
+    border-radius: 2px;
+    background: transparent;
+    transition: background-color 0.14s var(--ease);
+  }
+
+  .pane-handle:hover::after,
+  .pane-handle:focus-visible::after {
+    background: var(--forest);
+  }
+
+  .pane-handle:focus-visible {
+    outline: none;
+  }
+
+  :global(html.pane-dragging) {
+    user-select: none;
+  }
+
+  :global(html.pane-dragging),
+  :global(html.pane-dragging *) {
+    cursor: col-resize !important;
   }
 
   .sidebar-scrim {
@@ -1591,12 +2189,6 @@
     gap: 5px;
   }
 
-  @media (max-width: 1320px) {
-    .workspace {
-      grid-template-columns: minmax(330px, 388px) minmax(0, 1fr);
-    }
-  }
-
   @media (max-width: 980px) {
     .app {
       padding: 8px;
@@ -1605,11 +2197,17 @@
       grid-template-columns: minmax(0, 1fr);
       border-radius: 20px;
     }
+    .frame > .pane-handle {
+      display: none;
+    }
   }
 
   @media (max-width: 860px) {
     .workspace {
       grid-template-columns: minmax(0, 1fr);
+    }
+    .workspace > .pane-handle {
+      display: none;
     }
     .workspace > :global(.reader) {
       display: none;

@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -44,6 +45,22 @@ pub struct ThreadQuery {
     pub sort: Option<String>,
     /// Optional inbox category filter (`primary`, `updates`, `social`).
     pub category: Option<String>,
+    /// Page size for the paged list API (clamped to 1..=500, default 100).
+    pub limit: Option<usize>,
+    /// Opaque cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
+    /// Random-access offset (used when jumping deep into a huge list).
+    pub offset: Option<usize>,
+}
+
+/// Bulk action applied server-side to every message matching a list query,
+/// so e.g. "mark all read" covers the whole filtered set, not just the
+/// pages the virtualized list has loaded.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkQueryRequest {
+    pub query: ThreadQuery,
+    pub action: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -60,6 +77,56 @@ struct PersistedState {
     version: u32,
     seeded_at: DateTime<Utc>,
     emails: Vec<Email>,
+    /// User label definitions. `None` = legacy index from before custom
+    /// labels (migrate from presets + ids found on mail); `Some(vec![])`
+    /// means the user deleted every label and must not be re-seeded.
+    #[serde(default)]
+    labels: Option<Vec<LabelDef>>,
+}
+
+fn preset_label_defs() -> Vec<LabelDef> {
+    LABELS
+        .iter()
+        .map(|(id, name, color)| LabelDef {
+            id: id.to_string(),
+            name: name.to_string(),
+            color: color.to_string(),
+        })
+        .collect()
+}
+
+fn label_defs(state: &PersistedState) -> &[LabelDef] {
+    state.labels.as_deref().unwrap_or(&[])
+}
+
+/// Validate + normalize a label name/color pair against existing defs.
+fn validate_label(
+    name: &str,
+    color: &str,
+    existing: &[LabelDef],
+    exclude_id: Option<&str>,
+) -> Result<(String, String), StoreError> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err(StoreError::Invalid("標籤名稱不能是空的".into()));
+    }
+    if name.chars().count() > 40 {
+        return Err(StoreError::Invalid("標籤名稱太長（最多 40 個字）".into()));
+    }
+    if existing
+        .iter()
+        .any(|l| Some(l.id.as_str()) != exclude_id && l.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(StoreError::Invalid(format!("已經有同名標籤「{name}」")));
+    }
+    let color = color.trim().to_uppercase();
+    let valid_color = color.len() == 7
+        && color.starts_with('#')
+        && color[1..].chars().all(|c| c.is_ascii_hexdigit());
+    if !valid_color {
+        return Err(StoreError::Invalid("標籤顏色必須是 #RRGGBB 格式".into()));
+    }
+    Ok((name, color))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -85,6 +152,11 @@ pub struct Store {
     settings_path: PathBuf,
     state: RwLock<PersistedState>,
     settings: RwLock<AccountSettings>,
+    /// Bumped on every persisted mutation; invalidates the list cache.
+    version: AtomicU64,
+    /// Last list query's summaries, so paging through tens of thousands of
+    /// threads does not regroup/resort the whole mailbox per page.
+    list_cache: RwLock<Option<CachedList>>,
     onlyoffice: Option<OnlyOfficeConfig>,
     demo: bool,
 }
@@ -111,8 +183,10 @@ impl Store {
             vault_dir,
             index_path,
             settings_path,
-            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![] }),
+            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![], labels: None }),
             settings: RwLock::new(loaded_settings),
+            version: AtomicU64::new(0),
+            list_cache: RwLock::new(None),
             onlyoffice,
             demo,
         };
@@ -121,6 +195,7 @@ impl Store {
             let raw = fs::read(&store.index_path)?;
             let persisted: PersistedState = serde_json::from_slice(&raw)?;
             *store.state.write().unwrap() = persisted;
+            store.migrate_labels()?;
             store.heal_markdown_files()?;
         } else {
             store.seed_initial()?;
@@ -141,10 +216,119 @@ impl Store {
         for email in &output.emails {
             self.write_md(email)?;
         }
-        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails };
+        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails, labels: Some(preset_label_defs()) };
         self.persist(&persisted)?;
         *self.state.write().unwrap() = persisted;
         Ok(())
+    }
+
+    /// Legacy indexes have no label definitions: seed the presets and adopt
+    /// any unknown label ids already present on mail (name = id) so nothing
+    /// the user applied before custom labels existed is lost.
+    fn migrate_labels(&self) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        if state.labels.is_some() {
+            return Ok(());
+        }
+        let mut defs = preset_label_defs();
+        for email in &state.emails {
+            for id in &email.labels {
+                if !defs.iter().any(|d| &d.id == id) {
+                    defs.push(LabelDef {
+                        id: id.clone(),
+                        name: id.clone(),
+                        color: "#1E5B48".to_string(),
+                    });
+                }
+            }
+        }
+        state.labels = Some(defs);
+        self.persist_locked(&state)
+    }
+
+    fn label_info(state: &PersistedState, def: &LabelDef) -> LabelInfo {
+        let mut all_threads: HashSet<&str> = HashSet::new();
+        let mut unread_threads: HashSet<&str> = HashSet::new();
+        for email in state
+            .emails
+            .iter()
+            .filter(|e| e.folder != "trash" && e.folder != "junk" && e.labels.iter().any(|l| l == &def.id))
+        {
+            all_threads.insert(email.thread_id.as_str());
+            if !email.read {
+                unread_threads.insert(email.thread_id.as_str());
+            }
+        }
+        LabelInfo {
+            id: def.id.clone(),
+            name: def.name.clone(),
+            color: def.color.clone(),
+            total: all_threads.len() as u64,
+            unread: unread_threads.len() as u64,
+        }
+    }
+
+    pub fn create_label(&self, req: LabelRequest) -> Result<LabelInfo, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let existing = label_defs(&state).to_vec();
+        let (name, color) = validate_label(&req.name, &req.color, &existing, None)?;
+        let def = LabelDef { id: new_id("lbl"), name, color };
+        state.labels.get_or_insert_with(Vec::new).push(def.clone());
+        let info = Self::label_info(&state, &def);
+        self.persist_locked(&state)?;
+        Ok(info)
+    }
+
+    /// Rename / recolor. Emails reference the stable id, so no mail file is
+    /// rewritten; only the definition changes.
+    pub fn update_label(&self, id: &str, req: LabelRequest) -> Result<LabelInfo, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let existing = label_defs(&state).to_vec();
+        if !existing.iter().any(|l| l.id == id) {
+            return Err(StoreError::Invalid("找不到這個標籤".into()));
+        }
+        let (name, color) = validate_label(&req.name, &req.color, &existing, Some(id))?;
+        let defs = state.labels.get_or_insert_with(Vec::new);
+        let def = defs.iter_mut().find(|l| l.id == id).unwrap();
+        def.name = name;
+        def.color = color;
+        let def = def.clone();
+        let info = Self::label_info(&state, &def);
+        self.persist_locked(&state)?;
+        Ok(info)
+    }
+
+    /// Delete a label definition and strip it from every message. Mail is
+    /// never deleted; affected counts let the UI explain the impact.
+    pub fn delete_label(&self, id: &str) -> Result<LabelDeleteResult, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let defs = state.labels.get_or_insert_with(Vec::new);
+        let before = defs.len();
+        defs.retain(|l| l.id != id);
+        if defs.len() == before {
+            return Err(StoreError::Invalid("找不到這個標籤".into()));
+        }
+        let mut affected_emails = 0usize;
+        let mut affected_threads: HashSet<String> = HashSet::new();
+        let mut touched: Vec<Email> = Vec::new();
+        for email in state.emails.iter_mut() {
+            let n = email.labels.len();
+            email.labels.retain(|l| l != id);
+            if email.labels.len() != n {
+                affected_emails += 1;
+                affected_threads.insert(email.thread_id.clone());
+                touched.push(email.clone());
+            }
+        }
+        for email in &touched {
+            self.write_md(email)?;
+        }
+        self.persist_locked(&state)?;
+        Ok(LabelDeleteResult {
+            id: id.to_string(),
+            affected_emails,
+            affected_threads: affected_threads.len(),
+        })
     }
 
     /// Make sure every catalogued email still has its `.md` file on disk.
@@ -218,6 +402,7 @@ impl Store {
             let _ = fs::set_permissions(&self.settings_path, fs::Permissions::from_mode(0o600));
         }
         *self.settings.write().unwrap() = next.clone();
+        self.version.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(PublicSettings::from(&next))
     }
 
@@ -256,6 +441,7 @@ impl Store {
     fn persist(&self, state: &PersistedState) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(state)?;
         fs::write(&self.index_path, bytes)?;
+        self.version.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -316,25 +502,9 @@ impl Store {
         folders.push(folder_info("junk", &|e| e.folder == "junk"));
         folders.push(folder_info("trash", &|e| e.folder == "trash"));
 
-        let labels: Vec<LabelInfo> = LABELS
+        let labels: Vec<LabelInfo> = label_defs(&state)
             .iter()
-            .map(|(id, name, color)| {
-                let mut all_threads: HashSet<&str> = HashSet::new();
-                let mut unread_threads: HashSet<&str> = HashSet::new();
-                for email in emails.iter().filter(|e| visible(e) && e.labels.iter().any(|l| l == id)) {
-                    all_threads.insert(email.thread_id.as_str());
-                    if !email.read {
-                        unread_threads.insert(email.thread_id.as_str());
-                    }
-                }
-                LabelInfo {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    color: color.to_string(),
-                    total: all_threads.len() as u64,
-                    unread: unread_threads.len() as u64,
-                }
-            })
+            .map(|def| Self::label_info(&state, def))
             .collect();
 
         // Contacts ranked by how often they appear in visible mail.
@@ -376,9 +546,9 @@ impl Store {
     // ------------------------------------------------------------------
     // Thread listing & search
     // ------------------------------------------------------------------
-    pub fn list_threads(&self, query: &ThreadQuery) -> Vec<ThreadSummary> {
-        let state = self.state.read().unwrap();
-        let emails = &state.emails;
+    /// Group matching messages by thread and sort the groups. Only lightweight
+    /// sort keys are computed here; full summaries are built per page slice.
+    fn sorted_groups<'a>(&self, emails: &'a [Email], defs: &[LabelDef], query: &ThreadQuery) -> Vec<ThreadGroup<'a>> {
         let folder = query.folder.as_deref().unwrap_or("inbox");
         let label_filter = query.label.as_deref().filter(|s| !s.is_empty());
         let category_filter = query
@@ -389,155 +559,235 @@ impl Store {
         let view = query.view.as_deref().unwrap_or("all");
         let search = ParsedSearch::parse(query.q.as_deref().unwrap_or(""));
 
-        let mut all_by_thread: HashMap<&str, Vec<&Email>> = HashMap::new();
+        let mut all_by_thread: HashMap<&str, Vec<&Email>> = HashMap::with_capacity(emails.len());
         for email in emails {
             all_by_thread.entry(email.thread_id.as_str()).or_default().push(email);
         }
 
-        let mut groups: HashMap<&str, Vec<&Email>> = HashMap::new();
+        let mut groups: HashMap<&str, Vec<&Email>> = HashMap::with_capacity(emails.len());
         for email in emails {
-            if !folder_matches(email, folder) {
-                continue;
-            }
-            if let Some(label) = label_filter {
-                if !email.labels.iter().any(|l| l == label) {
-                    continue;
-                }
-            }
-            if let Some(category) = category_filter {
-                if email.category != category {
-                    continue;
-                }
-            }
-            match view {
-                "unread" if email.read => continue,
-                "starred" if !email.starred => continue,
-                "attachments" if email.attachments.is_empty() => continue,
-                _ => {}
-            }
-            if !search.matches(email) {
+            if !email_matches_query(email, defs, folder, label_filter, category_filter, view, &search) {
                 continue;
             }
             groups.entry(email.thread_id.as_str()).or_default().push(email);
         }
 
-        let mut threads: Vec<ThreadSummary> = groups
+        let mut out: Vec<ThreadGroup> = groups
             .into_iter()
             .filter_map(|(thread_id, matching)| {
                 let all_msgs = all_by_thread.get(thread_id)?;
-                let display = matching.iter().max_by(|a, b| a.date.cmp(&b.date))?;
-                let latest_date = display.date;
-                let message_count = all_msgs.len();
-                let unread_count = matching.iter().filter(|e| !e.read).count();
-                // Flags describe the messages visible in this view so bulk actions stay consistent.
-                let starred = matching.iter().any(|e| e.starred);
-                let important = matching.iter().any(|e| e.important);
-                let has_attachments = all_msgs.iter().any(|e| !e.attachments.is_empty());
-                let attachments: Vec<Attachment> = {
-                    let mut seen = HashSet::new();
-                    let mut out = Vec::new();
-                    for att in all_msgs.iter().flat_map(|e| e.attachments.iter()) {
-                        if seen.insert(att.id.clone()) {
-                            out.push(att.clone());
-                        }
-                    }
-                    out
+                let display = matching.iter().max_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)))?;
+                let sender_key = if display.from.name.trim().is_empty() {
+                    display.from.email.to_lowercase()
+                } else {
+                    display.from.name.to_lowercase()
                 };
-
-                // Unique labels, ordered by the catalog.
-                let mut label_set: HashSet<&str> = HashSet::new();
-                for e in &matching {
-                    for l in &e.labels {
-                        label_set.insert(l.as_str());
-                    }
-                }
-                let mut labels: Vec<String> = LABELS
-                    .iter()
-                    .filter(|(id, _, _)| label_set.contains(id))
-                    .map(|(id, _, _)| id.to_string())
-                    .collect();
-                for l in &label_set {
-                    if !labels.iter().any(|x| x == l) {
-                        labels.push(l.to_string());
-                    }
-                }
-
-                // Participants: unique senders + recipients, excluding the account owner.
-                let mut seen_people = HashSet::new();
-                let mut participants = Vec::new();
-                for e in &matching {
-                    for c in std::iter::once(&e.from).chain(e.to.iter()) {
-                        if c.email.is_empty() || self.is_own_email(&c.email) {
-                            continue;
-                        }
-                        if seen_people.insert(c.email.to_lowercase()) {
-                            participants.push(c.clone());
-                        }
-                        if participants.len() >= 4 {
-                            break;
+                // Attachment chips/count and cover come from the whole
+                // thread; compute them here so groups stay cheap to build.
+                let mut seen_att = HashSet::new();
+                let mut attachments: Vec<Attachment> = Vec::new();
+                let mut attachment_count = 0usize;
+                for att in all_msgs.iter().flat_map(|e| e.attachments.iter()) {
+                    if seen_att.insert(att.id.as_str()) {
+                        attachment_count += 1;
+                        if attachments.len() < 3 {
+                            attachments.push(att.clone());
                         }
                     }
                 }
-                if participants.is_empty() {
-                    participants.push(display.from.clone());
-                }
-
-                let subject = {
-                    let base = display.base_subject();
-                    if base.is_empty() {
-                        "（無主旨）".to_string()
-                    } else {
-                        base
-                    }
-                };
-
-                // Bulk actions only touch the messages matched by the current folder/filter,
-                // so deleting a draft or trashing a message from Sent never drags other
-                // folders' messages along with it.
-                let mut email_ids: Vec<String> = matching.iter().map(|e| e.id.clone()).collect();
-                email_ids.sort();
-                email_ids.dedup();
-
-                Some(ThreadSummary {
-                    id: thread_id.to_string(),
-                    subject,
-                    latest_date,
-                    latest_email_id: display.id.clone(),
-                    latest_folder: display.folder.clone(),
-                    from: display.from.clone(),
-                    to: display.to.clone(),
-                    participants,
-                    snippet: display.snippet.clone(),
-                    message_count,
-                    unread_count,
-                    starred,
-                    important,
-                    has_attachments,
-                    labels,
-                    attachments,
+                let unread = matching.iter().any(|e| !e.read);
+                Some(ThreadGroup {
+                    thread_id,
+                    unread,
+                    latest_date: display.date,
+                    key: GroupKey {
+                        date_nanos: display.date.timestamp_nanos_opt().unwrap_or(0),
+                        id: thread_id.to_string(),
+                        sender: sender_key,
+                        unread,
+                    },
+                    display,
                     cover: display.cover.clone().or_else(|| matching.iter().rev().find_map(|e| e.cover.clone())),
-                    category: display.category.clone(),
-                    email_ids,
-                    draft: display.folder == "drafts",
-                    unread: matching.iter().any(|e| !e.read),
+                    has_attachments: attachment_count > 0,
+                    attachments,
+                    attachment_count,
+                    matching,
+                    all_count: all_msgs.len(),
                 })
             })
             .collect();
 
-        match query.sort.as_deref().unwrap_or("newest") {
-            "oldest" => threads.sort_by(|a, b| a.latest_date.cmp(&b.latest_date)),
-            "sender" => threads.sort_by(|a, b| {
-                let name_a = if a.from.name.trim().is_empty() { &a.from.email } else { &a.from.name };
-                let name_b = if b.from.name.trim().is_empty() { &b.from.email } else { &b.from.name };
-                name_a
-                    .to_lowercase()
-                    .cmp(&name_b.to_lowercase())
-                    .then_with(|| b.latest_date.cmp(&a.latest_date))
-            }),
-            "unread" => threads.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| b.latest_date.cmp(&a.latest_date))),
-            _ => threads.sort_by(|a, b| b.latest_date.cmp(&a.latest_date)),
+        let sort = query.sort.as_deref().unwrap_or("newest");
+        out.sort_by(|a, b| cmp_group_keys(sort, a.key(), b.key()));
+        out
+    }
+
+    fn summarize(&self, group: &ThreadGroup, defs: &[LabelDef]) -> ThreadSummary {
+        let matching = &group.matching;
+        let display = group.display;
+        let unread_count = matching.iter().filter(|e| !e.read).count();
+        let starred = matching.iter().any(|e| e.starred);
+        let important = matching.iter().any(|e| e.important);
+        let has_attachments = group.has_attachments;
+        let attachments = group.attachments.clone();
+        let attachment_count = group.attachment_count;
+        let mut label_set: HashSet<&str> = HashSet::new();
+        for e in matching {
+            for l in &e.labels {
+                label_set.insert(l.as_str());
+            }
         }
-        threads
+        // Definition order first (the order the user sees in the sidebar),
+        // then any orphan ids still present on mail.
+        let mut labels: Vec<String> = defs
+            .iter()
+            .filter(|d| label_set.contains(d.id.as_str()))
+            .map(|d| d.id.clone())
+            .collect();
+        for l in &label_set {
+            if !labels.iter().any(|x| x == l) {
+                labels.push(l.to_string());
+            }
+        }
+        let mut seen_people = HashSet::new();
+        let mut participants = Vec::new();
+        for e in matching {
+            for c in std::iter::once(&e.from).chain(e.to.iter()) {
+                if c.email.is_empty() || self.is_own_email(&c.email) {
+                    continue;
+                }
+                if seen_people.insert(c.email.to_lowercase()) {
+                    participants.push(c.clone());
+                }
+                if participants.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if participants.is_empty() {
+            participants.push(display.from.clone());
+        }
+        let subject = {
+            let base = display.base_subject();
+            if base.is_empty() { "（無主旨）".to_string() } else { base }
+        };
+        let mut email_ids: Vec<String> = matching.iter().map(|e| e.id.clone()).collect();
+        email_ids.sort();
+        email_ids.dedup();
+        ThreadSummary {
+            id: group.thread_id.to_string(),
+            subject,
+            latest_date: group.latest_date,
+            latest_email_id: display.id.clone(),
+            latest_folder: display.folder.clone(),
+            from: display.from.clone(),
+            to: display.to.clone(),
+            participants,
+            snippet: display.snippet.clone(),
+            message_count: group.all_count,
+            unread_count,
+            starred,
+            important,
+            has_attachments,
+            labels,
+            attachments,
+            attachment_count,
+            cover: group.cover.clone(),
+            category: display.category.clone(),
+            email_ids,
+            draft: display.folder == "drafts",
+            unread: group.unread,
+        }
+    }
+
+    /// Legacy unpaged listing (all summaries). Kept for API compatibility;
+    /// the web UI uses `list_threads_page`.
+    pub fn list_threads(&self, query: &ThreadQuery) -> Vec<ThreadSummary> {
+        let state = self.state.read().unwrap();
+        self.sorted_groups(&state.emails, label_defs(&state), query).iter().map(|g| self.summarize(g, label_defs(&state))).collect()
+    }
+
+    /// Paged listing for the virtualized UI: filters/search run server-side
+    /// over the in-memory index, only the requested slice is summarized.
+    /// Cursor positions are sort-key based, so new mail inserted at the top
+    /// (IDLE) does not shift later pages into duplicates or gaps. `offset`
+    /// supports jumping deep into a huge list in one request.
+    fn cached_summaries(&self, query: &ThreadQuery) -> Arc<Vec<ThreadSummary>> {
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            query.folder.as_deref().unwrap_or("inbox"),
+            query.label.as_deref().unwrap_or(""),
+            query.q.as_deref().unwrap_or(""),
+            query.view.as_deref().unwrap_or("all"),
+            query.sort.as_deref().unwrap_or("newest"),
+            query.category.as_deref().unwrap_or("")
+        );
+        let version = self.version.load(AtomicOrdering::Relaxed);
+        if let Some(cached) = self.list_cache.read().unwrap().as_ref() {
+            if cached.key == key && cached.version == version {
+                return cached.summaries.clone();
+            }
+        }
+        let summaries = {
+            let state = self.state.read().unwrap();
+            self.sorted_groups(&state.emails, label_defs(&state), query)
+                .iter()
+                .map(|g| self.summarize(g, label_defs(&state)))
+                .collect::<Vec<_>>()
+        };
+        let summaries = Arc::new(summaries);
+        *self.list_cache.write().unwrap() = Some(CachedList {
+            key,
+            version,
+            summaries: summaries.clone(),
+        });
+        summaries
+    }
+
+    pub fn list_threads_page(&self, query: &ThreadQuery) -> Result<ThreadPage, StoreError> {
+        let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let sort = query.sort.as_deref().unwrap_or("newest").to_string();
+        let cursor = match &query.cursor {
+            Some(raw) if !raw.is_empty() => Some(decode_cursor(raw)?),
+            _ => None,
+        };
+        let summaries = self.cached_summaries(query);
+        let total = summaries.len();
+        let mut iter = summaries.iter().filter(|t| match &cursor {
+            Some(c) => cmp_group_keys(&sort, &summary_key(t), &c.key) == std::cmp::Ordering::Greater,
+            None => true,
+        });
+        let offset = query.offset.unwrap_or(0);
+        let page: Vec<ThreadSummary> = iter.by_ref().skip(offset).take(limit).cloned().collect();
+        let has_more = iter.next().is_some();
+        let next_cursor = if has_more {
+            page.last().map(|t| encode_cursor(&sort, &summary_key(t)))
+        } else {
+            None
+        };
+        Ok(ThreadPage { threads: page, total, next_cursor, has_more })
+    }
+
+    /// Apply a bulk action to every message matching the list query.
+    /// Restricted to read/star toggles; destructive actions stay explicit-id.
+    pub fn bulk_query(&self, req: BulkQueryRequest) -> Result<BulkResult, StoreError> {
+        if !matches!(req.action.as_str(), "markRead" | "markUnread" | "star" | "unstar") {
+            return Err(StoreError::Invalid("bulk-query 只支援已讀/星號切換".into()));
+        }
+        let query = &req.query;
+        let folder = query.folder.as_deref().unwrap_or("inbox");
+        let label_filter = query.label.as_deref().filter(|s| !s.is_empty());
+        let category_filter = query.category.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let view = query.view.as_deref().unwrap_or("all");
+        let search = ParsedSearch::parse(query.q.as_deref().unwrap_or(""));
+        let ids: Vec<String> = {
+            let state = self.state.read().unwrap();
+            state.emails.iter()
+                .filter(|e| email_matches_query(e, label_defs(&state), folder, label_filter, category_filter, view, &search))
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        self.bulk(BulkRequest { ids, action: req.action, label: None })
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadDetail, StoreError> {
@@ -781,6 +1031,11 @@ impl Store {
         let mut updated = 0usize;
         let mut deleted: Vec<String> = Vec::new();
         let mut to_delete: HashSet<String> = HashSet::new();
+        let label_known = req
+            .label
+            .as_deref()
+            .map(|label| label_defs(&state).iter().any(|d| d.id == label))
+            .unwrap_or(false);
 
         for email in state.emails.iter_mut() {
             if !ids.contains(email.id.as_str()) {
@@ -819,7 +1074,7 @@ impl Store {
                 }
                 "addLabel" => {
                     if let Some(label) = req.label.as_deref() {
-                        if LABELS.iter().any(|(id, _, _)| *id == label) && !email.labels.iter().any(|l| l == label) {
+                        if label_known && !email.labels.iter().any(|l| l == label) {
                             email.labels.push(label.to_string());
                             self.write_md(email)?;
                             updated += 1;
@@ -1855,6 +2110,117 @@ fn attachment_kind(mime: &str, name: &str) -> (String, bool) {
     (kind.to_string(), office)
 }
 
+struct CachedList {
+    key: String,
+    version: u64,
+    summaries: Arc<Vec<ThreadSummary>>,
+}
+
+fn summary_key(t: &ThreadSummary) -> GroupKey {
+    GroupKey {
+        date_nanos: t.latest_date.timestamp_nanos_opt().unwrap_or(0),
+        id: t.id.clone(),
+        sender: if t.from.name.trim().is_empty() {
+            t.from.email.to_lowercase()
+        } else {
+            t.from.name.to_lowercase()
+        },
+        unread: t.unread,
+    }
+}
+
+/// One thread's matching messages plus precomputed sort keys.
+struct ThreadGroup<'a> {
+    thread_id: &'a str,
+    matching: Vec<&'a Email>,
+    attachments: Vec<Attachment>,
+    attachment_count: usize,
+    has_attachments: bool,
+    cover: Option<String>,
+    all_count: usize,
+    display: &'a Email,
+    latest_date: DateTime<Utc>,
+    unread: bool,
+    key: GroupKey,
+}
+
+impl ThreadGroup<'_> {
+    fn key(&self) -> &GroupKey {
+        &self.key
+    }
+}
+
+/// Stable sort key for a thread group; also the cursor payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GroupKey {
+    date_nanos: i64,
+    id: String,
+    sender: String,
+    unread: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CursorPayload {
+    sort: String,
+    key: GroupKey,
+}
+
+fn cmp_group_keys(sort: &str, a: &GroupKey, b: &GroupKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ord = match sort {
+        "oldest" => a.date_nanos.cmp(&b.date_nanos),
+        "sender" => a.sender.cmp(&b.sender).then_with(|| b.date_nanos.cmp(&a.date_nanos)),
+        "unread" => b.unread.cmp(&a.unread).then_with(|| b.date_nanos.cmp(&a.date_nanos)),
+        _ => b.date_nanos.cmp(&a.date_nanos),
+    };
+    if ord == Ordering::Equal {
+        a.id.cmp(&b.id)
+    } else {
+        ord
+    }
+}
+
+fn encode_cursor(sort: &str, key: &GroupKey) -> String {
+    let payload = CursorPayload { sort: sort.to_string(), key: key.clone() };
+    hex::encode(serde_json::to_vec(&payload).unwrap_or_default())
+}
+
+fn decode_cursor(raw: &str) -> Result<CursorPayload, StoreError> {
+    let bytes = hex::decode(raw).map_err(|_| StoreError::Invalid("cursor 無效".into()))?;
+    serde_json::from_slice(&bytes).map_err(|_| StoreError::Invalid("cursor 無效".into()))
+}
+
+fn email_matches_query(
+    email: &Email,
+    defs: &[LabelDef],
+    folder: &str,
+    label_filter: Option<&str>,
+    category_filter: Option<&str>,
+    view: &str,
+    search: &ParsedSearch,
+) -> bool {
+    if !folder_matches(email, folder) {
+        return false;
+    }
+    if let Some(label) = label_filter {
+        if !email.labels.iter().any(|l| l == label) {
+            return false;
+        }
+    }
+    if let Some(category) = category_filter {
+        if email.category != category {
+            return false;
+        }
+    }
+    match view {
+        "unread" if email.read => return false,
+        "starred" if !email.starred => return false,
+        "attachments" if email.attachments.is_empty() => return false,
+        _ => {}
+    }
+    search.matches(email, defs)
+}
+
 fn folder_matches(email: &Email, folder: &str) -> bool {
     match folder {
         "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash" => email.folder == folder,
@@ -1876,6 +2242,41 @@ struct ParsedSearch {
     starred: bool,
     important: bool,
     attachment: bool,
+}
+
+/// Case-insensitive substring check without allocating. `needle` is already
+/// lowercased by the search parser; non-ASCII needles compare directly
+/// (lowercasing them is a no-op for the scripts mail search usually sees,
+/// and ASCII letters inside the haystack still match via the byte scan
+/// when the needle itself is ASCII).
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if !needle_lower.is_ascii() {
+        return haystack.contains(needle_lower);
+    }
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    // Exact-case fast path uses std's optimized substring search.
+    if haystack.contains(needle_lower) {
+        return true;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        if hay[i].eq_ignore_ascii_case(&first)
+            && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 impl ParsedSearch {
@@ -1917,7 +2318,11 @@ impl ParsedSearch {
                 if !v.is_empty() {
                     parsed.subject = Some(v.to_string());
                 }
-            } else if let Some(v) = lower.strip_prefix("label:") {
+            } else if let Some(v) = lower
+                .strip_prefix("label:")
+                .or_else(|| lower.strip_prefix("tag:"))
+                .or_else(|| lower.strip_prefix("標籤:"))
+            {
                 if !v.is_empty() {
                     parsed.label = Some(v.to_string());
                 }
@@ -1954,7 +2359,7 @@ impl ParsedSearch {
             && !self.attachment
     }
 
-    fn matches(&self, email: &Email) -> bool {
+    fn matches(&self, email: &Email, defs: &[LabelDef]) -> bool {
         if self.is_empty() {
             return true;
         }
@@ -1974,26 +2379,19 @@ impl ParsedSearch {
             return false;
         }
         if let Some(from) = &self.from {
-            let hay = format!("{} {}", email.from.name, email.from.email).to_lowercase();
-            if !hay.contains(from) {
+            if !contains_ci(&email.from.name, from) && !contains_ci(&email.from.email, from) {
                 return false;
             }
         }
         if let Some(to) = &self.to {
-            let hay = email
-                .to
-                .iter()
-                .chain(email.cc.iter())
-                .map(|c| format!("{} {}", c.name, c.email))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-            if !hay.contains(to) {
+            let hit = email.to.iter().chain(email.cc.iter())
+                .any(|c| contains_ci(&c.name, to) || contains_ci(&c.email, to));
+            if !hit {
                 return false;
             }
         }
         if let Some(subject) = &self.subject {
-            if !email.subject.to_lowercase().contains(subject) {
+            if !contains_ci(&email.subject, subject) {
                 return false;
             }
         }
@@ -2003,35 +2401,42 @@ impl ParsedSearch {
             }
         }
         if let Some(label) = &self.label {
-            if !email.labels.iter().any(|l| l.to_lowercase().contains(label)) {
+            // Match by id or by display name, so tag:專案 works for custom
+            // labels whose id is opaque.
+            let hit = email.labels.iter().any(|l| {
+                l.to_lowercase().contains(label)
+                    || defs
+                        .iter()
+                        .find(|d| &d.id == l)
+                        .map(|d| d.name.to_lowercase().contains(label))
+                        .unwrap_or(false)
+            });
+            if !hit {
                 return false;
             }
         }
         if !self.terms.is_empty() {
-            let mut hay = String::new();
-            hay.push_str(&email.subject);
-            hay.push(' ');
-            hay.push_str(&email.body_md);
-            hay.push(' ');
-            hay.push_str(&email.from.name);
-            hay.push(' ');
-            hay.push_str(&email.from.email);
-            for c in email.to.iter().chain(email.cc.iter()) {
-                hay.push(' ');
-                hay.push_str(&c.name);
-                hay.push(' ');
-                hay.push_str(&c.email);
-            }
-            for a in &email.attachments {
-                hay.push(' ');
-                hay.push_str(&a.name);
-            }
-            for l in &email.labels {
-                hay.push(' ');
-                hay.push_str(l);
-            }
-            let hay = hay.to_lowercase();
-            if !self.terms.iter().all(|t| hay.contains(t)) {
+            // Allocation-free scan: building + lowercasing a haystack string
+            // per message made search over tens of thousands of mails slow.
+            let term_hit = |term: &str| {
+                contains_ci(&email.subject, term)
+                    || contains_ci(&email.snippet, term)
+                    || contains_ci(&email.from.name, term)
+                    || contains_ci(&email.from.email, term)
+                    || email.to.iter().chain(email.cc.iter())
+                        .any(|c| contains_ci(&c.name, term) || contains_ci(&c.email, term))
+                    || email.attachments.iter().any(|a| contains_ci(&a.name, term))
+                    || email.labels.iter().any(|l| {
+                        contains_ci(l, term)
+                            || defs
+                                .iter()
+                                .find(|d| &d.id == l)
+                                .map(|d| contains_ci(&d.name, term))
+                                .unwrap_or(false)
+                    })
+                    || contains_ci(&email.body_md, term)
+            };
+            if !self.terms.iter().all(|t| term_hit(t)) {
                 return false;
             }
         }
@@ -2200,6 +2605,116 @@ mod tests {
         assert!(inbox_deploy.from.email.contains("lucas"));
         let sent_deploy = sent.iter().find(|t| t.id == "t-deploy").unwrap();
         assert!(sent_deploy.from.is_me());
+    }
+
+
+    #[test]
+    fn paged_listing_cursor_offset_and_total() {
+        let (_dir, store) = test_store();
+        let all = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
+        assert!(all.len() > 20);
+
+        // Cursor walk covers every thread exactly once, in the same order.
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = store.list_threads_page(&ThreadQuery {
+                folder: Some("inbox".into()),
+                limit: Some(7),
+                cursor: cursor.clone(),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(page.total, all.len());
+            assert!(page.threads.len() <= 7);
+            seen.extend(page.threads.iter().map(|t| t.id.clone()));
+            if !page.has_more {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert_eq!(seen, all.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+
+        // Offset deep-jump lands on the same slice.
+        let deep = store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()),
+            limit: Some(5),
+            offset: Some(20),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(
+            deep.threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            all[20..25].iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+        );
+
+        // Every sort order pages without duplicates.
+        for sort in ["newest", "oldest", "sender", "unread"] {
+            let mut ids: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = store.list_threads_page(&ThreadQuery {
+                    folder: Some("inbox".into()),
+                    sort: Some(sort.into()),
+                    limit: Some(9),
+                    cursor: cursor.clone(),
+                    ..Default::default()
+                }).unwrap();
+                ids.extend(page.threads.iter().map(|t| t.id.clone()));
+                if !page.has_more { break; }
+                cursor = page.next_cursor;
+            }
+            let mut dedup = ids.clone();
+            dedup.sort();
+            dedup.dedup();
+            assert_eq!(ids.len(), dedup.len(), "sort {sort} duplicated rows across pages");
+            assert_eq!(ids.len(), all.len(), "sort {sort} lost rows across pages");
+        }
+
+        // Invalid cursor is an error, not a silent restart.
+        assert!(store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()),
+            limit: Some(5),
+            cursor: Some("not-a-cursor".into()),
+            ..Default::default()
+        }).is_err());
+
+        // Search + view filters apply before paging; total reflects the filter.
+        let filtered = store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()),
+            view: Some("unread".into()),
+            limit: Some(3),
+            ..Default::default()
+        }).unwrap();
+        assert!(filtered.total >= filtered.threads.len());
+        assert!(filtered.threads.iter().all(|t| t.unread));
+    }
+
+    #[test]
+    fn bulk_query_marks_whole_filtered_set_read() {
+        let (_dir, store) = test_store();
+        let before = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            view: Some("unread".into()),
+            ..Default::default()
+        });
+        assert!(!before.is_empty());
+        let result = store.bulk_query(BulkQueryRequest {
+            query: ThreadQuery { folder: Some("inbox".into()), ..Default::default() },
+            action: "markRead".into(),
+        }).unwrap();
+        assert!(result.updated > 0);
+        let after = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            view: Some("unread".into()),
+            ..Default::default()
+        });
+        assert!(after.is_empty(), "all inbox mail should be read after bulk-query markRead");
+        // Destructive actions are refused.
+        assert!(store.bulk_query(BulkQueryRequest {
+            query: ThreadQuery { folder: Some("inbox".into()), ..Default::default() },
+            action: "delete".into(),
+        }).is_err());
     }
 
     #[test]
@@ -2644,5 +3159,72 @@ mod tests {
         let edit_session = store.create_upload_editor_session(&uploaded.id, Some("edit")).unwrap();
         assert!(edit_session.can_edit);
         assert_ne!(edit_session.config["document"]["key"], key);
+    }
+
+    #[test]
+    fn custom_labels_crud_search_and_delete_strips_mail() {
+        let (_dir, store) = test_store();
+        // Presets are seeded as user-owned definitions.
+        assert_eq!(store.bootstrap().labels.len(), LABELS.len());
+
+        // Create + validation.
+        let created = store
+            .create_label(LabelRequest { name: "專案甲".into(), color: "#3e7cb1".into() })
+            .unwrap();
+        assert_eq!(created.color, "#3E7CB1");
+        assert_eq!(created.total, 0);
+        assert!(store.create_label(LabelRequest { name: "專案甲".into(), color: "#000000".into() }).is_err());
+        assert!(store.create_label(LabelRequest { name: "  ".into(), color: "#000000".into() }).is_err());
+        assert!(store.create_label(LabelRequest { name: "x".into(), color: "red".into() }).is_err());
+
+        // Apply to a thread's messages, then find it by filter and by name search.
+        let inbox = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
+        let target = &inbox[0];
+        store.bulk(BulkRequest {
+            ids: target.email_ids.clone(),
+            action: "addLabel".into(),
+            label: Some(created.id.clone()),
+        }).unwrap();
+        let by_filter = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            label: Some(created.id.clone()),
+            ..Default::default()
+        });
+        assert_eq!(by_filter.len(), 1);
+        assert_eq!(by_filter[0].id, target.id);
+        for q in ["tag:專案甲", "label:專案甲", "標籤:專案甲"] {
+            let hits = store.list_threads(&ThreadQuery {
+                folder: Some("all".into()),
+                q: Some(q.into()),
+                ..Default::default()
+            });
+            assert!(hits.iter().any(|t| t.id == target.id), "search {q} missed labelled thread");
+        }
+        assert_eq!(store.bootstrap().labels.iter().find(|l| l.id == created.id).unwrap().total, 1);
+
+        // Rename/recolor does not touch mail; search follows the new name.
+        let renamed = store
+            .update_label(&created.id, LabelRequest { name: "專案乙".into(), color: "#F26B3A".into() })
+            .unwrap();
+        assert_eq!(renamed.name, "專案乙");
+        let hits = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("tag:專案乙".into()),
+            ..Default::default()
+        });
+        assert!(hits.iter().any(|t| t.id == target.id));
+
+        // Delete strips the label but keeps the mail.
+        let result = store.delete_label(&created.id).unwrap();
+        assert_eq!(result.affected_threads, 1);
+        assert!(result.affected_emails >= 1);
+        assert!(store.get_thread(&target.id).is_ok());
+        let after = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            label: Some(created.id.clone()),
+            ..Default::default()
+        });
+        assert!(after.is_empty());
+        assert!(store.delete_label(&created.id).is_err());
     }
 }

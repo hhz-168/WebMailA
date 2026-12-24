@@ -1,0 +1,328 @@
+import { describe, expect, it } from 'vitest'
+import {
+  actionRemovesOpened,
+  labelState,
+  unionRangeSelection,
+  nextSelectionForRowClick,
+  nextThreadCandidate,
+  resolveActionTargets,
+  rowClickIntent,
+  selectionRange,
+  singleSelection,
+  targetCapabilities,
+  threadQuickActions,
+  toggleChecked
+} from './actions'
+import type { ThreadSummary } from './types'
+
+function thread(partial: Partial<ThreadSummary>): ThreadSummary {
+  return {
+    id: 't1',
+    subject: '主旨',
+    latestDate: '2026-12-24T00:00:00Z',
+    latestEmailId: 'e1',
+    latestFolder: 'inbox',
+    from: { name: '寄件人', email: 'a@example.com' },
+    to: [],
+    participants: [],
+    snippet: '',
+    messageCount: 1,
+    unreadCount: 0,
+    starred: false,
+    important: false,
+    hasAttachments: false,
+    labels: [],
+    attachments: [],
+    attachmentCount: 0,
+    cover: null,
+    category: 'primary',
+    emailIds: ['e1'],
+    draft: false,
+    unread: false,
+    ...partial
+  }
+}
+
+describe('resolveActionTargets', () => {
+  it('uses the opened thread when nothing is checked', () => {
+    expect(resolveActionTargets([], 'opened')).toEqual({ mode: 'opened', ids: ['opened'] })
+  })
+
+  it('checkbox selection wins over the opened thread', () => {
+    expect(resolveActionTargets(['a', 'b'], 'opened')).toEqual({
+      mode: 'checked',
+      ids: ['a', 'b']
+    })
+  })
+
+  it('reports no target when nothing is checked or opened', () => {
+    expect(resolveActionTargets([], null)).toEqual({ mode: 'none', ids: [] })
+  })
+})
+
+describe('targetCapabilities', () => {
+  it('allows archive/trash/junk for an inbox thread', () => {
+    const caps = targetCapabilities([thread({ unread: true })])
+    expect(caps.canArchive).toBe(true)
+    expect(caps.canTrash).toBe(true)
+    expect(caps.canJunk).toBe(true)
+    expect(caps.canMarkRead).toBe(true)
+    expect(caps.canMarkUnread).toBe(false)
+    expect(caps.canDeletePermanently).toBe(false)
+  })
+
+  it('junk targets restore or permanently delete, never trash again', () => {
+    const caps = targetCapabilities([thread({ latestFolder: 'junk' })])
+    expect(caps.canRestoreToInbox).toBe(true)
+    expect(caps.restoreLabel).toBe('不是垃圾郵件')
+    expect(caps.canDeletePermanently).toBe(true)
+    expect(caps.canTrash).toBe(false)
+    expect(caps.canJunk).toBe(false)
+    expect(caps.canArchive).toBe(false)
+  })
+
+  it('sent mail cannot be archived or reported as junk, with a reason', () => {
+    const caps = targetCapabilities([thread({ latestFolder: 'sent' })])
+    expect(caps.canArchive).toBe(false)
+    expect(caps.archiveReason).toContain('已寄出')
+    expect(caps.canJunk).toBe(false)
+    expect(caps.canTrash).toBe(true)
+  })
+
+  it('mixed folders disable folder-specific moves', () => {
+    const caps = targetCapabilities([
+      thread({ id: 'a', latestFolder: 'inbox' }),
+      thread({ id: 'b', latestFolder: 'trash' })
+    ])
+    expect(caps.canArchive).toBe(false)
+    expect(caps.canRestoreToInbox).toBe(false)
+    expect(caps.canDeletePermanently).toBe(false)
+    expect(caps.canTrash).toBe(false)
+  })
+
+  it('drafts only delete permanently', () => {
+    const caps = targetCapabilities([thread({ latestFolder: 'drafts', draft: true })])
+    expect(caps.deleteLabel).toBe('刪除草稿')
+    expect(caps.canStar).toBe(false)
+    expect(caps.canLabel).toBe(false)
+    expect(caps.canMarkRead).toBe(false)
+  })
+})
+
+describe('labelState', () => {
+  it('distinguishes all / some / none', () => {
+    const targets = [thread({ id: 'a', labels: ['work'] }), thread({ id: 'b', labels: [] })]
+    expect(labelState(targets, 'work')).toBe('some')
+    expect(labelState([targets[0]], 'work')).toBe('all')
+    expect(labelState(targets, 'travel')).toBe('none')
+  })
+})
+
+describe('threadQuickActions', () => {
+  it('derives actions from the thread folder, not the browsed folder', () => {
+    expect(threadQuickActions('junk').deleteAction).toBe('delete')
+    expect(threadQuickActions('junk').archiveAction).toBe('inbox')
+    expect(threadQuickActions('sent').archiveAction).toBeNull()
+    expect(threadQuickActions('sent').canJunk).toBe(false)
+    expect(threadQuickActions('inbox').archiveAction).toBe('archive')
+  })
+})
+
+describe('actionRemovesOpened / nextThreadCandidate', () => {
+  const ctx = { folder: 'inbox', viewFilter: 'all', activeLabel: null }
+  it('move actions advance the reader, toggles keep it', () => {
+    expect(actionRemovesOpened('archive', ctx)).toBe(true)
+    expect(actionRemovesOpened('delete', ctx)).toBe(true)
+    expect(actionRemovesOpened('star', ctx)).toBe(false)
+    expect(actionRemovesOpened('markRead', ctx)).toBe(false)
+    expect(actionRemovesOpened('markRead', { ...ctx, viewFilter: 'unread' })).toBe(true)
+    expect(actionRemovesOpened('unstar', { ...ctx, folder: 'starred' })).toBe(true)
+  })
+
+  it('picks the next non-target thread, then the previous one', () => {
+    const list = [thread({ id: 'a' }), thread({ id: 'b' }), thread({ id: 'c' })]
+    expect(nextThreadCandidate(list, 'b', ['b'])?.id).toBe('c')
+    expect(nextThreadCandidate(list, 'c', ['c'])?.id).toBe('b')
+    expect(nextThreadCandidate(list, 'b', ['a', 'b', 'c'])).toBeNull()
+  })
+})
+
+describe('ctrl/shift multi-select helpers', () => {
+  const a = thread({ id: 'a' })
+  const b = thread({ id: 'b' })
+  const c = thread({ id: 'c' })
+
+  it('computes inclusive ranges in either direction', () => {
+    expect(selectionRange(2, 5)).toEqual({ start: 2, end: 5 })
+    expect(selectionRange(5, 2)).toEqual({ start: 2, end: 5 })
+    expect(selectionRange(3, 3)).toEqual({ start: 3, end: 3 })
+  })
+
+  it('shift unions the range onto the base without duplicates', () => {
+    expect(unionRangeSelection([a], [b, c]).map((t) => t.id)).toEqual(['a', 'b', 'c'])
+    expect(unionRangeSelection([a, b], [b, c]).map((t) => t.id)).toEqual(['a', 'b', 'c'])
+    expect(unionRangeSelection([], [b, c]).map((t) => t.id)).toEqual(['b', 'c'])
+  })
+
+  it('ctrl+click toggles a single thread', () => {
+    expect(toggleChecked([a], b).map((t) => t.id)).toEqual(['a', 'b'])
+    expect(toggleChecked([a, b], a).map((t) => t.id)).toEqual(['b'])
+  })
+})
+
+describe('rowClickIntent', () => {
+  const click = (mods: Partial<{ ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }>) => ({
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    ...mods
+  })
+
+  it('plain click is single, ctrl/cmd toggles, shift (with or without ctrl) ranges', () => {
+    expect(rowClickIntent(click({}))).toBe('single')
+    expect(rowClickIntent(click({ ctrlKey: true }))).toBe('toggle')
+    expect(rowClickIntent(click({ metaKey: true }))).toBe('toggle')
+    expect(rowClickIntent(click({ shiftKey: true }))).toBe('range')
+    // Ctrl+Shift is identical to Shift: both union onto the base.
+    expect(rowClickIntent(click({ ctrlKey: true, shiftKey: true }))).toBe('range')
+    expect(rowClickIntent(click({ metaKey: true, shiftKey: true }))).toBe('range')
+  })
+})
+
+describe('file-manager selection model', () => {
+  const a = thread({ id: 'a' })
+  const b = thread({ id: 'b' })
+  const c = thread({ id: 'c' })
+  const ids = (list: typeof a[]) => list.map((t) => t.id)
+
+  it('plain click selects the row, so ctrl+click keeps the first row', () => {
+    // Ken's scenario: click row 1 (no Ctrl), then Ctrl+click row 2.
+    let selection = nextSelectionForRowClick([], a, 'single')!
+    expect(ids(selection)).toEqual(['a'])
+    selection = nextSelectionForRowClick(selection, b, 'toggle')!
+    expect(ids(selection)).toEqual(['a', 'b'])
+    expect(resolveActionTargets(ids(selection), 'a')).toEqual({
+      mode: 'checked',
+      ids: ['a', 'b']
+    })
+  })
+
+  it('plain click on another row collapses back to single-select', () => {
+    expect(ids(nextSelectionForRowClick([a, b], c, 'single')!)).toEqual(['c'])
+    expect(ids(nextSelectionForRowClick([a, b], a, 'single')!)).toEqual(['a'])
+  })
+
+  it('ctrl+click removes a row; empty set falls back to the opened thread', () => {
+    let selection = nextSelectionForRowClick([a, b], a, 'toggle')!
+    expect(ids(selection)).toEqual(['b'])
+    selection = nextSelectionForRowClick(selection, b, 'toggle')!
+    expect(selection).toEqual([])
+    // Reader stays open on 'a'; toolbar target falls back to it.
+    expect(resolveActionTargets([], 'a')).toEqual({ mode: 'opened', ids: ['a'] })
+  })
+
+  it('shift range includes the anchor row set by the plain click', () => {
+    const anchor = 0 // plain click on row a (index 0) sets base={a}, anchor=0
+    const { start, end } = selectionRange(anchor, 2)
+    const range = [a, b, c].slice(start, end + 1)
+    expect(ids(unionRangeSelection(singleSelection(a), range))).toEqual(['a', 'b', 'c'])
+    // The range intent needs async page loading, so the pure helper defers.
+    expect(nextSelectionForRowClick([a], c, 'range')).toBeNull()
+  })
+
+  it('J/K single-select follow: selection becomes the row moved to', () => {
+    expect(ids(singleSelection(b))).toEqual(['b'])
+    // Even after a Ctrl-built multi-selection, J/K collapses to one row,
+    // and a following Ctrl+click extends from there.
+    let selection = singleSelection(b)
+    selection = nextSelectionForRowClick(selection, c, 'toggle')!
+    expect(ids(selection)).toEqual(['b', 'c'])
+  })
+})
+
+describe('base selection + shift range model', () => {
+  // Rows 1..5 (indices 0..4). Mirrors App.svelte state transitions:
+  // single/toggle redefine base+anchor; shift unions base with the
+  // anchor..row range and leaves base+anchor untouched.
+  const rows = ['1', '2', '3', '4', '5'].map((id) => thread({ id }))
+  const ids = (list: ThreadSummary[]) => list.map((t) => t.id)
+
+  function makeModel() {
+    let selection: ThreadSummary[] = []
+    let base: ThreadSummary[] = []
+    let anchor: number | null = null
+    return {
+      single(index: number) {
+        selection = nextSelectionForRowClick(selection, rows[index], 'single')!
+        base = selection
+        anchor = index
+      },
+      ctrl(index: number) {
+        selection = nextSelectionForRowClick(selection, rows[index], 'toggle')!
+        base = selection
+        anchor = index
+      },
+      shift(index: number) {
+        const { start, end } = selectionRange(anchor ?? index, index)
+        selection = unionRangeSelection(base, rows.slice(start, end + 1))
+      },
+      get selection() {
+        return ids(selection)
+      },
+      get base() {
+        return ids(base)
+      }
+    }
+  }
+
+  it('ctrl 1, ctrl 3, shift 5 keeps the first pick: {1,3,4,5}', () => {
+    const m = makeModel()
+    m.ctrl(0)
+    m.ctrl(2)
+    expect(m.selection).toEqual(['1', '3'])
+    m.shift(4)
+    expect(m.selection).toEqual(['1', '3', '4', '5'])
+    expect(m.base).toEqual(['1', '3'])
+  })
+
+  it('single 1, ctrl 2, shift 4: {1,2,3,4}', () => {
+    const m = makeModel()
+    m.single(0)
+    m.ctrl(1)
+    m.shift(3)
+    expect(m.selection).toEqual(['1', '2', '3', '4'])
+  })
+
+  it('shift 5 then shift 3 shrinks the range but retains the base', () => {
+    const m = makeModel()
+    m.ctrl(0)
+    m.ctrl(2)
+    m.shift(4)
+    expect(m.selection).toEqual(['1', '3', '4', '5'])
+    m.shift(2)
+    expect(m.selection).toEqual(['1', '3'])
+    // Growing again from the same base+anchor restores the range.
+    m.shift(3)
+    expect(m.selection).toEqual(['1', '3', '4'])
+  })
+
+  it('ctrl toggle after shift updates the base', () => {
+    const m = makeModel()
+    m.ctrl(0)
+    m.ctrl(2)
+    m.shift(4)
+    expect(m.selection).toEqual(['1', '3', '4', '5'])
+    // Ctrl+click row 4 removes it and the result becomes the new base,
+    // with row 4 as the new anchor.
+    m.ctrl(3)
+    expect(m.selection).toEqual(['1', '3', '5'])
+    expect(m.base).toEqual(['1', '3', '5'])
+    // Shift+click row 5 now ranges anchor(4)..5 onto that base: row 4
+    // comes back via the range, base rows are retained.
+    m.shift(4)
+    expect([...m.selection].sort()).toEqual(['1', '3', '4', '5'])
+    // Ctrl+click adding a new row also lands in the base.
+    m.ctrl(1)
+    expect(m.base).toContain('2')
+  })
+})

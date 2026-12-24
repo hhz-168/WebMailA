@@ -7,6 +7,10 @@
     FilePen,
     Image as ImageIcon,
     Inbox,
+    PanelLeftClose,
+    PanelLeftOpen,
+    Pencil,
+    Plus,
     Send,
     ShieldAlert,
     SquarePen,
@@ -18,6 +22,8 @@
   import { perfStats } from '@/lib/stats.svelte'
   import { copyText } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { LABEL_COLORS, nextLabelColor } from '@/lib/labels'
+  import { popover } from '@/lib/popover'
 
   interface Props {
     folders: FolderInfo[]
@@ -26,14 +32,35 @@
     activeFolder: string
     activeLabel: string | null
     open: boolean
+    /** Desktop icon-rail mode (mobile uses the overlay `open` instead). */
+    collapsed?: boolean
     onSelectFolder: (folder: string) => void
     onSelectLabel: (label: string) => void
     onCompose: () => void
     onClose: () => void
+    onToggleCollapsed: () => void
+    onCreateLabel: (name: string, color: string) => Promise<LabelInfo | null>
+    onUpdateLabel: (label: LabelInfo, name: string, color: string) => Promise<boolean>
+    onDeleteLabel: (label: LabelInfo) => Promise<boolean>
   }
 
-  let { folders, labels, appInfo, activeFolder, activeLabel, open, onSelectFolder, onSelectLabel, onCompose, onClose }: Props =
-    $props()
+  let {
+    folders,
+    labels,
+    appInfo,
+    activeFolder,
+    activeLabel,
+    open,
+    collapsed = false,
+    onSelectFolder,
+    onSelectLabel,
+    onCompose,
+    onClose,
+    onToggleCollapsed,
+    onCreateLabel,
+    onUpdateLabel,
+    onDeleteLabel
+  }: Props = $props()
 
   interface FolderRow {
     id: string
@@ -113,16 +140,101 @@
     onSelectLabel(id)
     onClose()
   }
+
+  // Label editor (create / rename / recolor). Rendered as a floating
+  // popover portalled to <body>: inline inside the sidebar scroll area it
+  // was clipped by the compose block above and the vault card below
+  // whenever the window was short.
+  let editor = $state<{ mode: 'create' } | { mode: 'edit'; label: LabelInfo } | null>(null)
+  let editorAnchor = $state<HTMLElement | null>(null)
+  let editorEl: HTMLDivElement | undefined = $state()
+  let editorName = $state('')
+  let editorColor = $state<string>(LABEL_COLORS[0])
+  let editorBusy = $state(false)
+  let editorInputEl: HTMLInputElement | undefined = $state()
+
+  function openCreateLabel(event: MouseEvent) {
+    editorAnchor = event.currentTarget as HTMLElement
+    editor = { mode: 'create' }
+    editorName = ''
+    editorColor = nextLabelColor(labels)
+    requestAnimationFrame(() => editorInputEl?.focus())
+  }
+
+  function openEditLabel(label: LabelInfo, anchor?: HTMLElement | null) {
+    if (anchor) editorAnchor = anchor
+    editor = { mode: 'edit', label }
+    editorName = label.name
+    editorColor = label.color
+    requestAnimationFrame(() => editorInputEl?.focus())
+  }
+
+  $effect(() => {
+    if (!editor) return
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (editorEl?.contains(target) || editorAnchor?.contains(target)) return
+      editor = null
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        editor = null
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  })
+
+  async function saveEditor() {
+    if (!editor || editorBusy || !editorName.trim()) return
+    editorBusy = true
+    try {
+      const ok =
+        editor.mode === 'create'
+          ? (await onCreateLabel(editorName.trim(), editorColor)) !== null
+          : await onUpdateLabel(editor.label, editorName.trim(), editorColor)
+      if (ok) editor = null
+    } finally {
+      editorBusy = false
+    }
+  }
+
+  async function deleteFromEditor() {
+    if (!editor || editor.mode !== 'edit' || editorBusy) return
+    editorBusy = true
+    try {
+      if (await onDeleteLabel(editor.label)) editor = null
+    } finally {
+      editorBusy = false
+    }
+  }
 </script>
 
-<aside class="sidebar" class:open aria-label="郵件資料夾與標籤">
+<aside class="sidebar" class:open class:collapsed aria-label="郵件資料夾與標籤">
   <div class="sidebar-glow" aria-hidden="true"></div>
 
   <div class="sidebar-top">
-    <button class="compose-btn" onclick={onCompose} title="撰寫新郵件 (C)">
+    <button class="compose-btn" onclick={onCompose} title="撰寫新郵件 (C)" aria-label="撰寫新郵件">
       <span class="compose-icon"><SquarePen size={17} strokeWidth={2.2} /></span>
       <span class="compose-label">新增郵件</span>
       <span class="kbd kbd-dark compose-kbd">C</span>
+    </button>
+    <button
+      type="button"
+      class="collapse-btn"
+      onclick={onToggleCollapsed}
+      title={collapsed ? '展開左欄' : '折疊左欄'}
+      aria-label={collapsed ? '展開左欄' : '折疊左欄'}
+      aria-expanded={!collapsed}
+    >
+      {#if collapsed}<PanelLeftOpen size={16} />{:else}<PanelLeftClose size={16} />{/if}
+      {#if !collapsed}<span>折疊左欄</span>{/if}
     </button>
   </div>
 
@@ -137,7 +249,8 @@
             class="nav-item"
             class:active
             onclick={() => pickFolder(row.id)}
-            title={row.hint}
+            title={collapsed ? `${row.label}（${row.hint}）` : row.hint}
+            aria-label={row.label}
             aria-current={active ? 'page' : undefined}
           >
             <Icon size={17} strokeWidth={active ? 2.25 : 1.9} class="nav-icon" />
@@ -154,17 +267,93 @@
 
     <div class="side-section-head">
       <span class="side-section-label">標籤</span>
-      <span class="side-section-meta">{labels.length} 個</span>
+      <span class="side-section-head-right">
+        <span class="side-section-meta">{labels.length} 個</span>
+        <button
+          type="button"
+          class="side-add-btn"
+          onclick={openCreateLabel}
+          title="新增標籤"
+          aria-label="新增標籤"
+        >
+          <Plus size={13} strokeWidth={2.4} />
+        </button>
+      </span>
     </div>
+
+    {#if editor}
+      <div class="label-editor" bind:this={editorEl} use:popover={{ anchor: editorAnchor }} role="dialog" aria-label={editor.mode === 'create' ? '新增標籤' : '編輯標籤'}>
+        <div class="label-editor-title">{editor.mode === 'create' ? '新增標籤' : `編輯標籤「${editor.label.name}」`}</div>
+        <input
+          bind:this={editorInputEl}
+          bind:value={editorName}
+          class="label-editor-input"
+          type="text"
+          placeholder="標籤名稱"
+          aria-label="標籤名稱"
+          maxlength="40"
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              void saveEditor()
+            } else if (e.key === 'Escape') {
+              e.stopPropagation()
+              editor = null
+            }
+          }}
+        />
+        <div class="label-palette" role="radiogroup" aria-label="標籤顏色">
+          {#each LABEL_COLORS as color (color)}
+            <button
+              type="button"
+              class="palette-dot"
+              class:selected={editorColor === color}
+              style:background={color}
+              title={color}
+              aria-label={`顏色 ${color}`}
+              aria-checked={editorColor === color}
+              role="radio"
+              onclick={() => (editorColor = color)}
+            ></button>
+          {/each}
+          <input type="color" class="palette-custom" bind:value={editorColor} title="自選顏色" aria-label="自選顏色" />
+        </div>
+        <div class="label-editor-actions">
+          {#if editor.mode === 'edit'}
+            <button type="button" class="editor-btn danger" disabled={editorBusy} onclick={() => void deleteFromEditor()}>
+              刪除
+            </button>
+          {/if}
+          <span class="editor-spacer"></span>
+          <button type="button" class="editor-btn" disabled={editorBusy} onclick={() => (editor = null)}>取消</button>
+          <button
+            type="button"
+            class="editor-btn primary"
+            disabled={editorBusy || !editorName.trim()}
+            onclick={() => void saveEditor()}
+          >
+            {editor.mode === 'create' ? '建立' : '儲存'}
+          </button>
+        </div>
+      </div>
+    {/if}
+
     <ul class="nav-list labels-list">
       {#each labels as label (label.id)}
         {@const active = activeLabel === label.id}
-        <li>
+        <li class="label-row">
           <button
             class="nav-item label-item"
             class:active
             onclick={() => pickLabel(label.id)}
-            title={`${label.name}：${label.unread} 封未讀 / 共 ${label.total} 封`}
+            oncontextmenu={(e) => {
+              e.preventDefault()
+              openEditLabel(label, e.currentTarget as HTMLElement)
+            }}
+            title={collapsed
+              ? `標籤「${label.name}」：${label.unread} 封未讀 / 共 ${label.total} 封`
+              : `${label.name}：${label.unread} 封未讀 / 共 ${label.total} 封（右鍵編輯）`}
+            aria-label={`標籤 ${label.name}`}
             aria-current={active ? 'page' : undefined}
           >
             <span class="label-dot" style:background={label.color}></span>
@@ -175,8 +364,31 @@
               <span class="label-total">{label.total}</span>
             {/if}
           </button>
+          <span class="label-row-actions">
+            <button
+              type="button"
+              class="label-row-btn"
+              title={`編輯標籤「${label.name}」（改名/改色/刪除）`}
+              aria-label={`編輯標籤 ${label.name}`}
+              onclick={(e) => openEditLabel(label, e.currentTarget as HTMLElement)}
+            >
+              <Pencil size={12} />
+            </button>
+            <button
+              type="button"
+              class="label-row-btn danger"
+              title={`刪除標籤「${label.name}」（只移除標記，不刪郵件）`}
+              aria-label={`刪除標籤 ${label.name}`}
+              onclick={() => void onDeleteLabel(label)}
+            >
+              <Trash2 size={12} />
+            </button>
+          </span>
         </li>
       {/each}
+      {#if labels.length === 0}
+        <li class="labels-empty">尚無標籤，點右上 + 建立，或在工具列標籤選單輸入名稱建立。</li>
+      {/if}
     </ul>
 
     <div class="side-divider"></div>
@@ -638,6 +850,297 @@
   @media (max-width: 720px) {
     .sidebar {
       top: 60px;
+    }
+  }
+  .collapse-btn {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    height: 30px;
+    margin-top: 8px;
+    padding: 0 10px;
+    border-radius: 9px;
+    font-size: 11.5px;
+    font-weight: 650;
+    color: rgba(244, 238, 226, 0.55);
+    transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
+  }
+
+  .collapse-btn:hover {
+    background: rgba(255, 255, 255, 0.075);
+    color: #fffaf0;
+  }
+
+  .side-section-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .side-add-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    margin-right: 4px;
+    border-radius: 6px;
+    color: rgba(244, 238, 226, 0.6);
+    transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+  }
+
+  .side-add-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fffaf0;
+  }
+
+  .label-row {
+    position: relative;
+  }
+
+  .label-row-actions {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: none;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: rgba(12, 26, 20, 0.88);
+  }
+
+  .label-row:hover .label-row-actions,
+  .label-row:focus-within .label-row-actions {
+    display: inline-flex;
+  }
+
+  .label-row-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    color: rgba(244, 238, 226, 0.75);
+  }
+
+  .label-row-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #fffaf0;
+  }
+
+  .label-row-btn.danger:hover {
+    background: rgba(214, 69, 69, 0.35);
+  }
+
+  .labels-empty {
+    padding: 4px 10px 6px;
+    font-size: 11px;
+    line-height: 1.6;
+    color: rgba(244, 238, 226, 0.42);
+  }
+
+  .label-editor {
+    /* Portalled to <body> by the popover action (fixed positioning,
+       flip/clamp handled there); needs its own solid surface because it
+       no longer sits on the sidebar background. */
+    width: 248px;
+    max-width: calc(100vw - 16px);
+    padding: 12px;
+    border-radius: 14px;
+    color: #f4eee2;
+    background: linear-gradient(178deg, #1d3629 0%, #14261d 100%);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 24px 48px -16px rgba(5, 16, 11, 0.65);
+    animation: pop-in 0.16s var(--ease-out);
+  }
+
+  .label-editor-title {
+    font-size: 11px;
+    font-weight: 750;
+    letter-spacing: 0.04em;
+    color: rgba(255, 246, 234, 0.85);
+    margin-bottom: 7px;
+  }
+
+  .label-editor-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(0, 0, 0, 0.24);
+    font-size: 12.5px;
+    color: #fffaf0;
+    outline: none;
+  }
+
+  .label-editor-input:focus {
+    border-color: rgba(242, 107, 58, 0.65);
+    box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.18);
+  }
+
+  .label-palette {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 9px 1px 2px;
+    flex-wrap: wrap;
+  }
+
+  .palette-dot {
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    flex: none;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+    transition: transform 0.12s var(--ease);
+  }
+
+  .palette-dot:hover {
+    transform: scale(1.15);
+  }
+
+  .palette-dot.selected {
+    box-shadow:
+      0 0 0 2px #14261d,
+      0 0 0 4px #f4eee2;
+  }
+
+  .palette-custom {
+    width: 22px;
+    height: 22px;
+    margin-left: auto;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: none;
+    cursor: pointer;
+  }
+
+  .label-editor-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 9px;
+  }
+
+  .editor-spacer {
+    flex: 1;
+  }
+
+  .editor-btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    color: rgba(244, 238, 226, 0.8);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .editor-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14);
+    color: #fffaf0;
+  }
+
+  .editor-btn.primary {
+    color: #fffaf3;
+    background: var(--ember);
+  }
+
+  .editor-btn.danger {
+    color: #ffb4a2;
+    background: rgba(214, 69, 69, 0.18);
+  }
+
+  .editor-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  /* ---------- Collapsed icon rail (desktop only; mobile uses overlay) ---------- */
+  @media (min-width: 981px) {
+    /* ---------- Collapsed icon rail ---------- */
+    .sidebar.collapsed .sidebar-top {
+      padding: 14px 10px 8px;
+    }
+
+    .sidebar.collapsed .compose-btn {
+      justify-content: center;
+      padding: 0;
+    }
+
+    .sidebar.collapsed .compose-label,
+    .sidebar.collapsed .compose-kbd,
+    .sidebar.collapsed .side-section-label,
+    .sidebar.collapsed .side-section-meta,
+    .sidebar.collapsed .nav-label,
+    .sidebar.collapsed .label-total,
+    .sidebar.collapsed .side-note,
+    .sidebar.collapsed .vault-card {
+      display: none;
+    }
+
+    .sidebar.collapsed .sidebar-scroll {
+      padding: 6px 10px 12px;
+    }
+
+    .sidebar.collapsed .nav-item {
+      justify-content: center;
+      padding: 0;
+    }
+
+    .sidebar.collapsed .nav-item.active::before {
+      left: -10px;
+    }
+
+    .sidebar.collapsed .label-dot {
+      width: 13px;
+      height: 13px;
+      margin: 0;
+    }
+
+    .sidebar.collapsed .nav-count {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      min-width: 16px;
+      height: 15px;
+      padding: 0 4px;
+      font-size: 9.5px;
+      border-radius: 999px;
+    }
+
+    .sidebar.collapsed .collapse-btn {
+      justify-content: center;
+      padding: 0;
+    }
+
+    .sidebar.collapsed .side-divider {
+      margin: 10px 4px;
+    }
+    .sidebar.collapsed .label-row-actions,
+    .sidebar.collapsed .labels-empty {
+      display: none;
+    }
+    /* The + stays reachable in the rail; its editor is a body-level
+       popover, so the 64px rail cannot clip it. */
+    .sidebar.collapsed .side-section-head {
+      justify-content: center;
+    }
+    .sidebar.collapsed .side-add-btn {
+      margin-right: 0;
+      width: 28px;
+      height: 28px;
+    }
+  }
+
+  @media (max-width: 980px) {
+    .collapse-btn {
+      display: none;
     }
   }
 </style>

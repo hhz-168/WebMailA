@@ -119,11 +119,19 @@ export interface ThreadSummary {
   hasAttachments: boolean
   labels: string[]
   attachments: Attachment[]
+  attachmentCount: number
   cover: string | null
   category: string
   emailIds: string[]
   draft: boolean
   unread: boolean
+}
+
+export interface ThreadPage {
+  threads: ThreadSummary[]
+  total: number
+  nextCursor: string | null
+  hasMore: boolean
 }
 
 export interface ThreadDetail {
@@ -144,6 +152,12 @@ export interface LabelInfo {
   color: string
   total: number
   unread: number
+}
+
+export interface LabelDeleteResult {
+  id: string
+  affectedEmails: number
+  affectedThreads: number
 }
 
 export interface AppInfo {
@@ -266,6 +280,9 @@ export interface ThreadQueryParams {
   view?: ThreadView
   sort?: SortMode
   category?: CategoryFilter | string
+  limit?: number
+  cursor?: string | null
+  offset?: number
 }
 
 export type BulkAction =

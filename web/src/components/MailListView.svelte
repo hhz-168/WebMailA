@@ -9,6 +9,7 @@
     RotateCcw,
     Search,
     SearchX,
+    ShieldAlert,
     SquarePen,
     Star,
     Trash2,
@@ -34,6 +35,7 @@
     initials
   } from '@/lib/format'
   import { mediaUrl } from '@/lib/api'
+  import { threadQuickActions } from '@/lib/actions'
   import { perfStats } from '@/lib/stats.svelte'
   import {
     computeGridMetrics,
@@ -42,7 +44,12 @@
   } from '@/lib/virtual'
 
   interface Props {
-    threads: ThreadSummary[]
+    /** Sparse: length == total, null slots are pages not loaded yet. */
+    threads: Array<ThreadSummary | null>
+    total: number
+    loadedCount: number
+    scrollShift: { rows: number; seq: number }
+    onNeedRange: (start: number, end: number) => void
     loading: boolean
     layout: LayoutMode
     selectedThreadId: string | null
@@ -54,8 +61,10 @@
     viewFilter: ThreadView
     categoryFilter: CategoryFilter
     resetKey: string
-    onSelect: (thread: ThreadSummary) => void
-    onToggleSelect: (threadId: string) => void
+    /** Row click with modifiers: plain opens, Ctrl/Cmd toggles check, Shift ranges. */
+    onRowClick: (thread: ThreadSummary, index: number, event: MouseEvent) => void
+    onCheckboxClick: (thread: ThreadSummary, index: number, event: MouseEvent) => void
+    onRemoveLabel: (thread: ThreadSummary, labelId: string) => void
     onSelectAll: () => void
     onClearSelection: () => void
     onToggleStar: (thread: ThreadSummary) => void
@@ -64,10 +73,15 @@
     onCategoryChange: (category: CategoryFilter) => void
     onClearFilters: () => void
     onCompose: () => void
+    busy?: boolean
   }
 
   let {
     threads,
+    total,
+    loadedCount,
+    scrollShift,
+    onNeedRange,
     loading,
     layout,
     selectedThreadId,
@@ -79,8 +93,9 @@
     viewFilter,
     categoryFilter,
     resetKey,
-    onSelect,
-    onToggleSelect,
+    onRowClick,
+    onCheckboxClick,
+    onRemoveLabel,
     onSelectAll,
     onClearSelection,
     onToggleStar,
@@ -88,7 +103,8 @@
     onFilterChange,
     onCategoryChange,
     onClearFilters,
-    onCompose
+    onCompose,
+    busy = false
   }: Props = $props()
 
   // Fixed metrics keep the virtualizer simple and the scrollbar accurate.
@@ -112,16 +128,17 @@
   let viewH = $state(0)
   let selectAllEl: HTMLInputElement | undefined = $state()
 
-  const count = $derived(threads.length)
-  const isTrashLike = $derived(folder === 'trash' || folder === 'junk')
+  const count = $derived(total)
   const isDraftsFolder = $derived(folder === 'drafts')
-  const isOutgoing = $derived(folder === 'sent' || folder === 'drafts')
-  const isArchiveFolder = $derived(folder === 'archive')
   const showCategoryTabs = $derived(!labelId && (folder === 'inbox' || folder === 'all'))
   const labelInfo = $derived(labelId ? labels.find((l) => l.id === labelId) ?? null : null)
   const headerTitle = $derived(query.trim() ? '搜尋結果' : labelInfo ? labelInfo.name : folderLabel(folder))
-  const hasActiveFilter = $derived(Boolean(query.trim()) || viewFilter !== 'all' || categoryFilter !== 'all')
-  const allChecked = $derived(count > 0 && selectedIds.length >= count)
+  const hasActiveFilter = $derived(Boolean(query.trim()) || Boolean(labelId) || viewFilter !== 'all' || categoryFilter !== 'all')
+  const checkedLoadedCount = $derived.by(() => {
+    const loaded = new Set(threads.filter((t) => t !== null).map((t) => t.id))
+    return selectedIds.filter((id) => loaded.has(id)).length
+  })
+  const allChecked = $derived(loadedCount > 0 && checkedLoadedCount >= loadedCount)
 
   const columns = $derived(
     layout === 'grid' ? computeGridMetrics(viewW, GRID_MIN_CARD, GRID_GAP, GRID_SIDE).columns : 1
@@ -151,24 +168,23 @@
   )
 
   const listItems = $derived.by(() => {
-    if (layout !== 'list' || count === 0) return [] as Array<{ thread: ThreadSummary; index: number }>
-    const out: Array<{ thread: ThreadSummary; index: number }> = []
+    if (layout !== 'list' || count === 0) return [] as Array<{ thread: ThreadSummary | null; index: number }>
+    const out: Array<{ thread: ThreadSummary | null; index: number }> = []
     for (let i = listWindow.start; i < listWindow.end; i++) {
-      const thread = threads[i]
-      if (thread) out.push({ thread, index: i })
+      out.push({ thread: threads[i] ?? null, index: i })
     }
     return out
   })
 
   const gridRows = $derived.by(() => {
-    if (layout !== 'grid' || count === 0) return [] as Array<{ row: number; items: Array<{ thread: ThreadSummary; index: number }> }>
-    const rows: Array<{ row: number; items: Array<{ thread: ThreadSummary; index: number }> }> = []
+    if (layout !== 'grid' || count === 0)
+      return [] as Array<{ row: number; items: Array<{ thread: ThreadSummary | null; index: number }> }>
+    const rows: Array<{ row: number; items: Array<{ thread: ThreadSummary | null; index: number }> }> = []
     for (let r = gridWindow.start; r < gridWindow.end; r++) {
-      const items: Array<{ thread: ThreadSummary; index: number }> = []
+      const items: Array<{ thread: ThreadSummary | null; index: number }> = []
       for (let c = 0; c < gridWindow.columns; c++) {
         const idx = r * gridWindow.columns + c
-        const thread = threads[idx]
-        if (thread) items.push({ thread, index: idx })
+        if (idx < count) items.push({ thread: threads[idx] ?? null, index: idx })
       }
       if (items.length > 0) rows.push({ row: r, items })
     }
@@ -222,7 +238,39 @@
 
   $effect(() => {
     if (selectAllEl) {
-      selectAllEl.indeterminate = selectedIds.length > 0 && selectedIds.length < count
+      selectAllEl.indeterminate = checkedLoadedCount > 0 && checkedLoadedCount < loadedCount
+    }
+  })
+
+  // Lazy-load the page(s) covering the visible window (plus a prefetch
+  // margin) whenever unloaded slots scroll into view.
+  $effect(() => {
+    const start = layout === 'grid' ? gridWindow.startIndex : listWindow.start
+    const end = layout === 'grid' ? gridWindow.endIndex : listWindow.end
+    if (count === 0 || end <= start) return
+    let needed = false
+    for (let i = start; i < Math.min(end, count); i++) {
+      if (!threads[i]) {
+        needed = true
+        break
+      }
+    }
+    if (needed) onNeedRange(start, Math.min(count, end + 50))
+  })
+
+  // Keep the reading position stable when new mail lands at the top:
+  // shift scroll by the same number of rows the total grew/shrank.
+  let lastShiftSeq = 0
+  $effect(() => {
+    const { rows, seq } = scrollShift
+    if (seq === lastShiftSeq) return
+    lastShiftSeq = seq
+    if (!scrollEl || rows === 0) return
+    const stride =
+      layout === 'grid' ? (GRID_CARD_H + GRID_GAP) / Math.max(1, columns) : ROW_H + ROW_GAP
+    if (scrollEl.scrollTop > stride) {
+      scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + rows * stride)
+      scrollTop = scrollEl.scrollTop
     }
   })
 
@@ -231,7 +279,7 @@
     const id = selectedThreadId
     if (!id || id === lastScrolledId) return
     lastScrolledId = id
-    const idx = threads.findIndex((t) => t.id === id)
+    const idx = threads.findIndex((t) => t?.id === id)
     if (idx < 0) return
     ensureVisible(idx)
   })
@@ -312,24 +360,83 @@
     event.stopPropagation()
   }
 
-  function quickTrash(thread: ThreadSummary) {
-    onQuickAction(thread, isTrashLike || isDraftsFolder ? 'delete' : 'trash')
+  function rowKeydown(event: KeyboardEvent, thread: ThreadSummary, index: number) {
+    if (event.target !== event.currentTarget) return
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      onRowClick(thread, index, event as unknown as MouseEvent)
+    }
   }
 </script>
+
+
+{#snippet quickActions(thread: ThreadSummary)}
+  {@const qa = threadQuickActions(thread.latestFolder)}
+  {#if qa.archiveAction}
+    <button
+      type="button"
+      class="mini-action"
+      disabled={busy}
+      onclick={() => onQuickAction(thread, qa.archiveAction!)}
+      title={busy ? '上一項操作處理中，請稍候' : `${qa.archiveLabel}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
+      aria-label={qa.archiveLabel}
+    >
+      {#if qa.archiveAction === 'inbox'}<RotateCcw size={14} />{:else}<Archive size={14} />{/if}
+    </button>
+  {/if}
+  {#if qa.canJunk}
+    <button
+      type="button"
+      class="mini-action"
+      disabled={busy}
+      onclick={() => onQuickAction(thread, 'junk')}
+      title={busy ? '上一項操作處理中，請稍候' : '回報為垃圾郵件'}
+      aria-label="回報為垃圾郵件"
+    >
+      <ShieldAlert size={14} />
+    </button>
+  {/if}
+  {#if qa.canMarkReadToggle}
+    <button
+      type="button"
+      class="mini-action"
+      disabled={busy}
+      onclick={() => onQuickAction(thread, thread.unread ? 'markRead' : 'markUnread')}
+      title={busy ? '上一項操作處理中，請稍候' : thread.unread ? '標示為已讀' : '標示為未讀'}
+      aria-label={thread.unread ? '標示為已讀' : '標示為未讀'}
+    >
+      {#if thread.unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
+    </button>
+  {/if}
+  <button
+    type="button"
+    class="mini-action danger"
+    disabled={busy}
+    onclick={() => onQuickAction(thread, qa.deleteAction)}
+    title={busy ? '上一項操作處理中，請稍候' : `${qa.deleteLabel}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
+    aria-label={qa.deleteLabel}
+  >
+    <Trash2 size={14} />
+  </button>
+{/snippet}
 
 <section class="list-pane" aria-label="郵件列表">
   <header class="list-header">
     <div class="header-row-top">
-      <label class="check select-all" title="選取目前列表中的所有對話">
+      <label
+        class="check select-all"
+        title={loadedCount === 0 ? '目前沒有可選取的對話' : busy ? '上一項操作處理中，請稍候' : `全選已載入的 ${loadedCount} 個對話（共 ${count} 個）`}
+      >
         <input
           type="checkbox"
+          disabled={loadedCount === 0 || busy}
           bind:this={selectAllEl}
           checked={allChecked}
           onchange={(e) => {
             if ((e.currentTarget as HTMLInputElement).checked) onSelectAll()
             else onClearSelection()
           }}
-          aria-label="全選目前列表中的對話"
+          aria-label={`全選已載入的 ${loadedCount} 個對話`}
         />
       </label>
       <div class="title-group">
@@ -367,6 +474,7 @@
             class="filter-chip"
             class:active={viewFilter === f.id}
             aria-pressed={viewFilter === f.id}
+            title={viewFilter === f.id ? `目前顯示：${f.label}` : `只顯示${f.label === '全部' ? '全部對話' : f.label}`}
             onclick={() => onFilterChange(f.id as ThreadView)}
           >
             {f.label}
@@ -374,6 +482,12 @@
         {/each}
       </div>
       <div class="header-meta">
+        {#if labelInfo}
+          <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的對話（所有資料夾，垃圾桶/垃圾郵件除外）`}>
+            <span class="tag-dot" style:background={labelInfo.color}></span>
+            <span class="search-chip-text">標籤：{labelInfo.name}</span>
+          </span>
+        {/if}
         {#if query.trim()}
           <span class="search-chip" title={`搜尋：${query}`}>
             <Search size={11} />
@@ -386,7 +500,7 @@
             清除
           </button>
         {/if}
-        <span class="conversation-count">{count} 個對話</span>
+        <span class="conversation-count">{count} 個對話{#if loadedCount < count}（已載入 {loadedCount}）{/if}</span>
       </div>
     </div>
   </header>
@@ -468,12 +582,28 @@
       <div class="list-scroll scroll-area" bind:this={scrollEl} onscroll={handleScroll}>
         <div class="virtual-canvas" style:height={`${innerHeight}px`}>
           {#if layout === 'list'}
-            {#each listItems as item (item.thread.id)}
+            {#each listItems as item (item.thread?.id ?? `pending-${item.index}`)}
+              {#if !item.thread}
+                <article
+                  class="mail-row mail-row-pending"
+                  style:top={`${LIST_PAD_TOP + item.index * (ROW_H + ROW_GAP)}px`}
+                  style:height={`${ROW_H}px`}
+                  aria-hidden="true"
+                >
+                  <div class="skeleton skeleton-avatar"></div>
+                  <div class="skeleton-lines">
+                    <div class="skeleton skeleton-line w-40"></div>
+                    <div class="skeleton skeleton-line w-75"></div>
+                    <div class="skeleton skeleton-line w-55"></div>
+                  </div>
+                </article>
+              {:else}
               {@const thread = item.thread}
               {@const unread = thread.unread}
               {@const selected = selectedThreadId === thread.id}
               {@const checked = selectedIds.includes(thread.id)}
               {@const lbls = rowLabels(thread)}
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
               <article
                 class="mail-row"
                 class:unread
@@ -481,16 +611,23 @@
                 class:checked
                 style:top={`${LIST_PAD_TOP + item.index * (ROW_H + ROW_GAP)}px`}
                 style:height={`${ROW_H}px`}
-                onclick={() => onSelect(thread)}
+                onclick={(e) => onRowClick(thread, item.index, e)}
+                onkeydown={(e) => rowKeydown(e, thread, item.index)}
+                tabindex="0"
+                aria-label={`開啟對話「${thread.subject}」`}
                 aria-current={selected ? 'true' : undefined}
                 data-thread-id={thread.id}
               >
                 <span class="check row-check" onclick={stop}>
                   <input
                     type="checkbox"
+                    disabled={busy}
                     checked={checked}
-                    onchange={() => onToggleSelect(thread.id)}
-                    aria-label={`選取「${thread.subject}」`}
+                    onclick={(e) => {
+                      e.preventDefault()
+                      onCheckboxClick(thread, item.index, e)
+                    }}
+                    aria-label={`選取「${thread.subject}」（Ctrl 點選複選、Shift 點選範圍）`}
                   />
                 </span>
 
@@ -518,6 +655,19 @@
                       <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${lbl.color}`}>
                         <span class="tag-dot" style:background={lbl.color}></span>
                         {lbl.name}
+                        <button
+                          type="button"
+                          class="label-tag-remove"
+                          disabled={busy}
+                          title={`移除標籤「${lbl.name}」`}
+                          aria-label={`移除標籤「${lbl.name}」`}
+                          onclick={(e) => {
+                            e.stopPropagation()
+                            onRemoveLabel(thread, lbl.id)
+                          }}
+                        >
+                          <X size={10} strokeWidth={2.8} />
+                        </button>
                       </span>
                     {/each}
                     {#if thread.labels.length > 2}
@@ -542,8 +692,8 @@
                       {#each thread.attachments.slice(0, 2) as att (att.id)}
                         <span class="attachment-chip" class:office={att.office}>{att.name}</span>
                       {/each}
-                      {#if thread.attachments.length > 2}
-                        <span class="attachment-more">+{thread.attachments.length - 2}</span>
+                      {#if thread.attachmentCount > 2}
+                        <span class="attachment-more">+{thread.attachmentCount - 2}</span>
                       {/if}
                     </div>
                   {/if}
@@ -555,12 +705,13 @@
                     <button
                       type="button"
                       class="icon-btn icon-btn-sm star-btn"
+                      disabled={busy || thread.latestFolder === 'drafts'}
                       class:is-starred={thread.starred}
                       onclick={(e) => {
                         e.stopPropagation()
                         onToggleStar(thread)
                       }}
-                      title={thread.starred ? '移除星號' : '加上星號 (S)'}
+                      title={busy ? '上一項操作處理中，請稍候' : thread.latestFolder === 'drafts' ? '草稿不能加星號' : thread.starred ? '移除星號' : '加上星號 (S)'}
                       aria-label={thread.starred ? '移除星號' : '加上星號'}
                       aria-pressed={thread.starred}
                     >
@@ -572,78 +723,17 @@
                     <div class="row-thumb">
                       <LazyImage src={mediaUrl(thread.cover, 176, 112)} alt={coverAlt(thread)} />
                       <div class="thumb-actions" onclick={stop}>
-                        {#if isTrashLike}
-                          <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="還原至收件匣" aria-label="還原至收件匣">
-                            <RotateCcw size={14} />
-                          </button>
-                          <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title="永久刪除" aria-label="永久刪除">
-                            <Trash2 size={14} />
-                          </button>
-                        {:else}
-                          {#if !isOutgoing}
-                            {#if isArchiveFolder}
-                              <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="移回收件匣" aria-label="移回收件匣">
-                                <RotateCcw size={14} />
-                              </button>
-                            {:else}
-                              <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'archive')} title="封存 (E)" aria-label="封存">
-                                <Archive size={14} />
-                              </button>
-                            {/if}
-                            <button
-                              type="button"
-                              class="mini-action"
-                              onclick={() => onQuickAction(thread, unread ? 'markRead' : 'markUnread')}
-                              title={unread ? '標示為已讀' : '標示為未讀'}
-                              aria-label={unread ? '標示為已讀' : '標示為未讀'}
-                            >
-                              {#if unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
-                            </button>
-                          {/if}
-                          <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title={isDraftsFolder ? '刪除草稿' : '刪除 (#)'} aria-label={isDraftsFolder ? '刪除草稿' : '刪除'}>
-                            <Trash2 size={14} />
-                          </button>
-                        {/if}
+                        {@render quickActions(thread)}
                       </div>
                     </div>
                   {:else}
                     <div class="inline-actions" onclick={stop}>
-                      {#if isTrashLike}
-                        <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="還原至收件匣" aria-label="還原至收件匣">
-                          <RotateCcw size={14} />
-                        </button>
-                        <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title="永久刪除" aria-label="永久刪除">
-                          <Trash2 size={14} />
-                        </button>
-                      {:else}
-                        {#if !isOutgoing}
-                          {#if isArchiveFolder}
-                            <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'inbox')} title="移回收件匣" aria-label="移回收件匣">
-                              <RotateCcw size={14} />
-                            </button>
-                          {:else}
-                            <button type="button" class="mini-action" onclick={() => onQuickAction(thread, 'archive')} title="封存 (E)" aria-label="封存">
-                              <Archive size={14} />
-                            </button>
-                          {/if}
-                          <button
-                            type="button"
-                            class="mini-action"
-                            onclick={() => onQuickAction(thread, unread ? 'markRead' : 'markUnread')}
-                            title={unread ? '標示為已讀' : '標示為未讀'}
-                            aria-label={unread ? '標示為已讀' : '標示為未讀'}
-                          >
-                            {#if unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
-                          </button>
-                        {/if}
-                        <button type="button" class="mini-action danger" onclick={() => quickTrash(thread)} title={isDraftsFolder ? '刪除草稿' : '刪除 (#)'} aria-label={isDraftsFolder ? '刪除草稿' : '刪除'}>
-                          <Trash2 size={14} />
-                        </button>
-                      {/if}
+                      {@render quickActions(thread)}
                     </div>
                   {/if}
                 </div>
               </article>
+              {/if}
             {/each}
           {:else}
             {#each gridRows as row (`grid-${row.row}`)}
@@ -652,19 +742,33 @@
                 style:top={`${GRID_PAD_TOP + row.row * (GRID_CARD_H + GRID_GAP)}px`}
                 style:grid-template-columns={`repeat(${gridWindow.columns}, minmax(0, 1fr))`}
               >
-                {#each row.items as item (item.thread.id)}
+                {#each row.items as item (item.thread?.id ?? `pending-${item.index}`)}
+                  {#if !item.thread}
+                    <article class="mail-card mail-card-pending" aria-hidden="true">
+                      <div class="skeleton skeleton-cover"></div>
+                      <div class="skeleton-lines">
+                        <div class="skeleton skeleton-line w-40"></div>
+                        <div class="skeleton skeleton-line w-85"></div>
+                        <div class="skeleton skeleton-line w-65"></div>
+                      </div>
+                    </article>
+                  {:else}
                   {@const thread = item.thread}
                   {@const unread = thread.unread}
                   {@const selected = selectedThreadId === thread.id}
                   {@const checked = selectedIds.includes(thread.id)}
                   {@const lbls = rowLabels(thread)}
                   {@const pal = fallbackPalette(thread)}
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
                   <article
                     class="mail-card"
                     class:unread
                     class:selected
                     class:checked
-                    onclick={() => onSelect(thread)}
+                    onclick={(e) => onRowClick(thread, item.index, e)}
+                    onkeydown={(e) => rowKeydown(e, thread, item.index)}
+                    tabindex="0"
+                    aria-label={`開啟對話「${thread.subject}」`}
                     aria-current={selected ? 'true' : undefined}
                     data-thread-id={thread.id}
                   >
@@ -688,20 +792,25 @@
                         <span class="check card-check" onclick={stop}>
                           <input
                             type="checkbox"
+                            disabled={busy}
                             checked={checked}
-                            onchange={() => onToggleSelect(thread.id)}
-                            aria-label={`選取「${thread.subject}」`}
+                            onclick={(e) => {
+                              e.preventDefault()
+                              onCheckboxClick(thread, item.index, e)
+                            }}
+                            aria-label={`選取「${thread.subject}」（Ctrl 點選複選、Shift 點選範圍）`}
                           />
                         </span>
                         <button
                           type="button"
                           class="glass-btn star-btn"
+                          disabled={busy || thread.latestFolder === 'drafts'}
                           class:is-starred={thread.starred}
                           onclick={(e) => {
                             e.stopPropagation()
                             onToggleStar(thread)
                           }}
-                          title={thread.starred ? '移除星號' : '加上星號 (S)'}
+                          title={busy ? '上一項操作處理中，請稍候' : thread.latestFolder === 'drafts' ? '草稿不能加星號' : thread.starred ? '移除星號' : '加上星號 (S)'}
                           aria-label={thread.starred ? '移除星號' : '加上星號'}
                           aria-pressed={thread.starred}
                         >
@@ -722,9 +831,12 @@
                         {#if thread.attachments.length > 0}
                           <span class="badge">
                             <Paperclip size={11} strokeWidth={2.3} />
-                            {thread.attachments.length}
+                            {thread.attachmentCount}
                           </span>
                         {/if}
+                      </div>
+                      <div class="card-actions" onclick={stop}>
+                        {@render quickActions(thread)}
                       </div>
                     </div>
 
@@ -749,13 +861,26 @@
                           <span class="card-attachment" title={thread.attachments.map((a) => a.name).join('、')}>
                             <Paperclip size={12} strokeWidth={2.1} />
                             <span class="truncate">{thread.attachments[0].name}</span>
-                            {#if thread.attachments.length > 1}<span class="card-att-more">+{thread.attachments.length - 1}</span>{/if}
+                            {#if thread.attachmentCount > 1}<span class="card-att-more">+{thread.attachmentCount - 1}</span>{/if}
                           </span>
                         {:else if lbls.length > 0}
                           {#each lbls as lbl (lbl.id)}
-                            <span class="label-tag" style={`--tag-color:${lbl.color}`}>
+                            <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${lbl.color}`}>
                               <span class="tag-dot" style:background={lbl.color}></span>
                               {lbl.name}
+                              <button
+                                type="button"
+                                class="label-tag-remove"
+                                disabled={busy}
+                                title={`移除標籤「${lbl.name}」`}
+                                aria-label={`移除標籤「${lbl.name}」`}
+                                onclick={(e) => {
+                                  e.stopPropagation()
+                                  onRemoveLabel(thread, lbl.id)
+                                }}
+                              >
+                                <X size={10} strokeWidth={2.8} />
+                              </button>
                             </span>
                           {/each}
                         {:else}
@@ -771,6 +896,7 @@
                       </div>
                     </div>
                   </article>
+                  {/if}
                 {/each}
               </div>
             {/each}
@@ -1046,6 +1172,20 @@
     scroll-behavior: auto;
   }
 
+  .mail-row-pending {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 0 18px;
+    pointer-events: none;
+  }
+  .mail-card-pending {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px;
+    pointer-events: none;
+  }
   .virtual-canvas {
     position: relative;
     width: 100%;
@@ -1414,9 +1554,46 @@
     color: var(--ink);
   }
 
-  .mini-action.danger:hover {
+  .mini-action.danger:hover:not(:disabled) {
     background: rgba(180, 72, 90, 0.12);
     color: var(--rose);
+  }
+
+  .mini-action:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .mail-row:focus-visible,
+  .mail-card:focus-visible {
+    outline: 2px solid rgba(30, 91, 72, 0.55);
+    outline-offset: 2px;
+  }
+
+  .card-actions {
+    position: absolute;
+    top: 44px;
+    right: 10px;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 11px;
+    background: rgba(252, 250, 246, 0.88);
+    backdrop-filter: blur(8px);
+    box-shadow: 0 8px 20px -10px rgba(20, 33, 26, 0.45);
+    opacity: 0;
+    transform: translateX(4px);
+    transition:
+      opacity 0.16s var(--ease),
+      transform 0.16s var(--ease);
+  }
+
+  .mail-card:hover .card-actions,
+  .mail-card:focus-within .card-actions {
+    opacity: 1;
+    transform: translateX(0);
   }
 
   mark.hit {
@@ -2008,5 +2185,42 @@
       width: 36px !important;
       height: 36px !important;
     }
+  }
+  .label-tag-remove {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    margin-right: -3px;
+    border-radius: 50%;
+    color: inherit;
+    opacity: 0;
+    transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease);
+  }
+
+  .mail-row:hover .label-tag-remove,
+  .mail-card:hover .label-tag-remove,
+  .label-tag-remove:focus-visible {
+    opacity: 0.75;
+  }
+
+  .label-tag-remove:hover:not(:disabled) {
+    opacity: 1;
+    background: rgba(20, 33, 26, 0.14);
+  }
+
+  .label-filter-chip .tag-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+  }
+
+  /* Ctrl/Shift multi-select must be unmistakable at a glance. */
+  .mail-row.checked,
+  .mail-card.checked {
+    outline: 2px solid var(--forest);
+    outline-offset: -2px;
   }
 </style>
