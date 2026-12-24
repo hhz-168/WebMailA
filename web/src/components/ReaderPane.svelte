@@ -1,29 +1,38 @@
 <script lang="ts">
   import {
     Archive,
+    CalendarDays,
     Check,
+    Clock,
     ChevronDown,
     ChevronLeft,
     ChevronUp,
     Copy,
+    Download,
     Flag,
     Forward,
     Inbox,
     Mail,
     MailOpen,
+    MapPin,
     Paperclip,
     Pencil,
+    Send,
+    ShieldAlert,
+    ShieldCheck,
     Reply,
     ReplyAll,
     RotateCcw,
     RotateCw,
     Star,
-    Trash2
+    Trash2,
+    Users,
+    X
   } from '@lucide/svelte'
   import Avatar from './Avatar.svelte'
   import MarkdownView from './MarkdownView.svelte'
   import AttachmentCard from './AttachmentCard.svelte'
-  import type { AppInfo, Attachment, BulkAction, Email, LabelInfo, ThreadDetail, ThreadSummary } from '@/lib/types'
+  import type { AppInfo, Attachment, AuthResults, BulkAction, CalendarInvite, Email, LabelInfo, ThreadDetail, ThreadSummary } from '@/lib/types'
   import { isPreviewableAttachment } from '@/lib/attachmentPreview'
   import {
     KEYBOARD_HINTS,
@@ -225,6 +234,235 @@
 
   function reloadMarkdown() {
     if (latest) void loadMarkdown(latest.id)
+  }
+
+  // Original .eml lives on the mail server; only IMAP-synced mail can re-fetch it.
+  function hasOriginal(email: Email): boolean {
+    return Boolean(email.imapUid || email.messageId)
+  }
+
+  let emlBusyId = $state<string | null>(null)
+  async function downloadOriginal(email: Email) {
+    if (emlBusyId) return
+    emlBusyId = email.id
+    try {
+      await api.downloadEml(email.id)
+      pushToast('已下載原始郵件 (.eml)', 'success')
+    } catch (err) {
+      pushToast((err as Error).message || '下載原始郵件失敗', 'error')
+    } finally {
+      emlBusyId = null
+    }
+  }
+
+  let forwardTarget = $state<Email | null>(null)
+  let forwardTo = $state('')
+  let forwardCc = $state('')
+  let forwardNote = $state('')
+  let forwardBusy = $state(false)
+
+  function openForwardOriginal(email: Email) {
+    forwardTarget = email
+    forwardTo = ''
+    forwardCc = ''
+    forwardNote = ''
+  }
+
+  function splitRecipients(value: string): string[] {
+    return value
+      .split(/[,;，；\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  }
+
+  async function submitForwardOriginal() {
+    if (!forwardTarget || forwardBusy) return
+    const to = splitRecipients(forwardTo)
+    if (to.length === 0) {
+      pushToast('請至少填寫一位收件人', 'error')
+      return
+    }
+    forwardBusy = true
+    try {
+      await api.forwardOriginal(forwardTarget.id, {
+        to,
+        cc: splitRecipients(forwardCc),
+        note: forwardNote.trim()
+      })
+      pushToast('已轉寄原始郵件', 'success')
+      forwardTarget = null
+    } catch (err) {
+      pushToast((err as Error).message || '轉寄原文失敗', 'error')
+    } finally {
+      forwardBusy = false
+    }
+  }
+
+  // ---- Calendar invite card + RSVP ----
+  let rsvpBusyId = $state<string | null>(null)
+  let rsvpLocal = $state<Record<string, string>>({})
+
+  function inviteRsvp(email: Email): string | null {
+    return rsvpLocal[email.id] ?? email.calendar?.rsvp ?? null
+  }
+
+  function canRsvp(email: Email): boolean {
+    const inv = email.calendar
+    if (!inv || inv.method.toUpperCase() !== 'REQUEST') return false
+    if (inv.status.toUpperCase() === 'CANCELLED' || inv.superseded) return false
+    const organizer = inv.organizer?.email ?? email.from.email
+    return !isMe(organizer)
+  }
+
+  async function submitRsvp(email: Email, response: 'accepted' | 'tentative' | 'declined') {
+    if (rsvpBusyId) return
+    rsvpBusyId = email.id
+    try {
+      await api.rsvp(email.id, response)
+      rsvpLocal = { ...rsvpLocal, [email.id]: response }
+      const label = response === 'accepted' ? '接受' : response === 'tentative' ? '暫定' : '拒絕'
+      pushToast(`已回覆${label}邀請`, 'success')
+    } catch (err) {
+      pushToast((err as Error).message || '回覆邀請失敗', 'error')
+    } finally {
+      rsvpBusyId = null
+    }
+  }
+
+  function partstatLabel(partstat: string): string {
+    switch (partstat.toUpperCase()) {
+      case 'ACCEPTED':
+        return '已接受'
+      case 'TENTATIVE':
+        return '暫定'
+      case 'DECLINED':
+        return '已拒絕'
+      case 'DELEGATED':
+        return '已委派'
+      default:
+        return '未回覆'
+    }
+  }
+
+  function attendeePartstat(email: Email, attendeeEmail: string, fallback: string): string {
+    if (isMe(attendeeEmail)) {
+      const rsvp = inviteRsvp(email)
+      if (rsvp === 'accepted') return 'ACCEPTED'
+      if (rsvp === 'tentative') return 'TENTATIVE'
+      if (rsvp === 'declined') return 'DECLINED'
+    }
+    return fallback
+  }
+
+  /** Instant for a naive wall-clock time in an IANA zone (Intl offset trick). */
+  function zonedInstant(naiveIso: string, timeZone: string): Date | null {
+    const m = naiveIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/)
+    if (!m) return null
+    const asUtc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])
+    try {
+      const fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+      })
+      const offsetAt = (ts: number) => {
+        const parts = Object.fromEntries(fmt.formatToParts(new Date(ts)).map((x) => [x.type, x.value]))
+        const zonedAsUtc = Date.UTC(
+          +parts.year,
+          +parts.month - 1,
+          +parts.day,
+          +parts.hour % 24,
+          +parts.minute,
+          +parts.second
+        )
+        return zonedAsUtc - ts
+      }
+      let instant = asUtc - offsetAt(asUtc)
+      instant = asUtc - offsetAt(instant)
+      return new Date(instant)
+    } catch {
+      return null
+    }
+  }
+
+  function formatInviteWhen(inv: CalendarInvite): string {
+    const fmtDate = (d: Date) =>
+      new Intl.DateTimeFormat('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short' }).format(d)
+    const fmtTime = (d: Date) =>
+      new Intl.DateTimeFormat('zh-TW', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)
+    if (inv.allDay) {
+      const start = inv.dtstart
+      const end = inv.dtend
+      return end && end !== start ? `${start} ～ ${end}（全天）` : `${start}（全天）`
+    }
+    const toInstant = (value: string | null | undefined): Date | null => {
+      if (!value) return null
+      if (value.endsWith('Z')) return new Date(value)
+      if (inv.timezone && inv.timezone !== 'UTC') return zonedInstant(value, inv.timezone)
+      return new Date(value)
+    }
+    const start = toInstant(inv.dtstart)
+    if (!start || Number.isNaN(start.getTime())) return inv.dtstart
+    const end = toInstant(inv.dtend)
+    let text = `${fmtDate(start)} ${fmtTime(start)}`
+    if (end && !Number.isNaN(end.getTime())) {
+      text += fmtDate(end) === fmtDate(start) ? ` ～ ${fmtTime(end)}` : ` ～ ${fmtDate(end)} ${fmtTime(end)}`
+    }
+    const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    if (inv.timezone && inv.timezone !== localTz) {
+      const wall = inv.dtstart.replace('T', ' ').slice(0, 16)
+      text += `（原時區 ${inv.timezone} ${wall}）`
+    }
+    return text
+  }
+
+  // ---- DKIM/SPF/DMARC badges ----
+  interface AuthBadge {
+    label: string
+    result: string
+    domain: string
+    tone: 'pass' | 'fail' | 'warn' | 'none'
+    title: string
+  }
+
+  function authBadges(auth: AuthResults | null | undefined): AuthBadge[] {
+    if (!auth) return []
+    const badges: AuthBadge[] = []
+    const push = (label: string, entry: { result: string; domain?: string | null } | null | undefined) => {
+      if (!entry) return
+      const result = entry.result.toLowerCase()
+      const tone = result === 'pass' ? 'pass' : result === 'fail' ? 'fail' : result === 'none' ? 'none' : 'warn'
+      badges.push({
+        label,
+        result,
+        domain: entry.domain ?? '',
+        tone,
+        title: `${label} ${result}${entry.domain ? `（${entry.domain}）` : ''} — 伺服器驗證結果`
+      })
+    }
+    push('DKIM', auth.dkim)
+    push('SPF', auth.spf)
+    push('DMARC', auth.dmarc)
+    if (badges.length === 0 && auth.dkimSigned) {
+      badges.push({
+        label: 'DKIM',
+        result: '已簽章（未驗證）',
+        domain: auth.dkimDomain ?? '',
+        tone: 'none',
+        title: `這封信帶有 DKIM 簽章${auth.dkimDomain ? `（${auth.dkimDomain}）` : ''}，但伺服器沒有提供驗證結果，不代表通過`
+      })
+    }
+    return badges
+  }
+
+  function authHasFail(auth: AuthResults | null | undefined): boolean {
+    if (!auth) return false
+    return [auth.dkim, auth.spf, auth.dmarc].some((e) => e?.result.toLowerCase() === 'fail')
   }
 </script>
 
@@ -513,6 +751,27 @@
                   <Forward size={14} strokeWidth={2.1} />
                   <span class="action-label">轉寄</span>
                 </button>
+                {#if hasOriginal(latest)}
+                  <button
+                    type="button"
+                    class="subject-action-btn"
+                    onclick={() => downloadOriginal(latest)}
+                    disabled={emlBusyId === latest.id}
+                    title="從郵件伺服器重抓原始郵件 (.eml) 下載"
+                  >
+                    <Download size={14} strokeWidth={2.1} />
+                    <span class="action-label">{emlBusyId === latest.id ? '抓取中…' : '下載原文'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="subject-action-btn"
+                    onclick={() => openForwardOriginal(latest)}
+                    title="把原始郵件以 .eml 附件轉寄"
+                  >
+                    <Send size={14} strokeWidth={2.1} />
+                    <span class="action-label">轉寄原文</span>
+                  </button>
+                {/if}
               </div>
             {/if}
           </div>
@@ -531,6 +790,12 @@
                     <div class="msg-from-line">
                       <span class="msg-sender">{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
                       {#if isMe(msg.from.email)}<span class="you-chip">你</span>{/if}
+                      {#each authBadges(msg.auth) as badge (badge.label)}
+                        <span class="auth-badge {badge.tone}" title={badge.title}>
+                          {#if badge.tone === 'pass'}<ShieldCheck size={11} />{:else if badge.tone === 'fail'}<ShieldAlert size={11} />{/if}
+                          {badge.label} {badge.result}
+                        </span>
+                      {/each}
                       {#if !msg.read}<span class="unread-pill">未讀</span>{/if}
                       {#if msg.folder === 'drafts'}<span class="draft-pill">草稿</span>{/if}
                     </div>
@@ -548,6 +813,17 @@
                         {#if msg.cc.length > 0}<div><dt>副本</dt><dd>{msg.cc.map(contactLabel).join('、')}</dd></div>{/if}
                         {#if msg.bcc.length > 0}<div><dt>密件副本</dt><dd>{msg.bcc.map(contactLabel).join('、')}</dd></div>{/if}
                         <div><dt>日期</dt><dd>{formatFullDate(msg.date)}</dd></div>
+                        {#if msg.auth}
+                          <div>
+                            <dt>驗證</dt>
+                            <dd>
+                              {#each authBadges(msg.auth) as badge (badge.label)}
+                                <span class="auth-badge {badge.tone}" title={badge.title}>{badge.label} {badge.result}{badge.domain ? ` · ${badge.domain}` : ''}</span>
+                              {/each}
+                              {#if msg.auth.raw}<span class="auth-raw">{msg.auth.raw}</span>{/if}
+                            </dd>
+                          </div>
+                        {/if}
                         <div><dt>檔案</dt><dd class="mono">{rawPath(msg)}</dd></div>
                       </dl>
                     {/if}
@@ -582,6 +858,72 @@
                     </div>
                   {/if}
 
+                  {#if authHasFail(msg.auth)}
+                    <div class="auth-warning" role="alert">
+                      <ShieldAlert size={15} />
+                      <span>這封信的 DKIM/SPF/DMARC 驗證有項目失敗，寄件人可能被偽造，請勿輕信內容中的連結與附件。</span>
+                    </div>
+                  {/if}
+
+                  {#if msg.calendar}
+                    {@const inv = msg.calendar}
+                    <section class="invite-card" class:cancelled={inv.status.toUpperCase() === 'CANCELLED' || inv.method.toUpperCase() === 'CANCEL'} class:superseded={inv.superseded} aria-label="行事曆邀請">
+                      <div class="invite-head">
+                        <span class="invite-icon"><CalendarDays size={18} /></span>
+                        <div class="invite-title-block">
+                          <strong>{inv.summary || msg.subject}</strong>
+                          <span class="invite-method">
+                            {#if inv.method.toUpperCase() === 'CANCEL' || inv.status.toUpperCase() === 'CANCELLED'}
+                              活動已取消
+                            {:else if inv.method.toUpperCase() === 'REPLY'}
+                              邀請回覆
+                            {:else if inv.superseded}
+                              已被更新版邀請取代
+                            {:else}
+                              行事曆邀請
+                            {/if}
+                            {#if inv.sequence > 0} · 第 {inv.sequence} 版{/if}
+                          </span>
+                        </div>
+                        {#if inviteRsvp(msg)}
+                          <span class="invite-rsvp-state">{partstatLabel(inviteRsvp(msg) === 'accepted' ? 'ACCEPTED' : inviteRsvp(msg) === 'tentative' ? 'TENTATIVE' : 'DECLINED')}</span>
+                        {/if}
+                      </div>
+                      <dl class="invite-meta">
+                        <div><dt><Clock size={13} /> 時間</dt><dd>{formatInviteWhen(inv)}{#if inv.rrule}<span class="invite-rrule">重複：{inv.rrule}</span>{/if}</dd></div>
+                        {#if inv.location}<div><dt><MapPin size={13} /> 地點</dt><dd>{inv.location}</dd></div>{/if}
+                        {#if inv.organizer}<div><dt><Users size={13} /> 組織者</dt><dd>{contactLabel(inv.organizer)}</dd></div>{/if}
+                        {#if inv.attendees.length > 0}
+                          <div>
+                            <dt><Users size={13} /> 參與者</dt>
+                            <dd class="invite-attendees">
+                              {#each inv.attendees as att (att.email)}
+                                <span class="invite-attendee">
+                                  {att.name || att.email}{#if isMe(att.email)}（你）{/if}
+                                  <em>{partstatLabel(attendeePartstat(msg, att.email, att.partstat))}</em>
+                                </span>
+                              {/each}
+                            </dd>
+                          </div>
+                        {/if}
+                      </dl>
+                      {#if canRsvp(msg)}
+                        <div class="invite-actions">
+                          <button type="button" class="invite-btn accept" class:active={inviteRsvp(msg) === 'accepted'} disabled={rsvpBusyId === msg.id} onclick={() => submitRsvp(msg, 'accepted')}>
+                            <Check size={14} /> 接受
+                          </button>
+                          <button type="button" class="invite-btn" class:active={inviteRsvp(msg) === 'tentative'} disabled={rsvpBusyId === msg.id} onclick={() => submitRsvp(msg, 'tentative')}>
+                            <Clock size={14} /> 暫定
+                          </button>
+                          <button type="button" class="invite-btn decline" class:active={inviteRsvp(msg) === 'declined'} disabled={rsvpBusyId === msg.id} onclick={() => submitRsvp(msg, 'declined')}>
+                            <X size={14} /> 拒絕
+                          </button>
+                          {#if rsvpBusyId === msg.id}<span class="invite-busy">寄送回覆中…</span>{/if}
+                        </div>
+                      {/if}
+                    </section>
+                  {/if}
+
                   <MarkdownView markdown={msg.bodyMd} />
 
                   {#if msg.attachments.length > 0}
@@ -609,16 +951,36 @@
                     </div>
                   {/if}
 
-                  {#if !isLatest && msg.folder !== 'drafts'}
+                  {#if msg.folder !== 'drafts' && (!isLatest || hasOriginal(msg))}
                     <div class="msg-inline-actions">
-                      <button type="button" class="inline-reply-btn" onclick={() => onReply(msg)}>
-                        <Reply size={14} />
-                        回覆這封
-                      </button>
-                      <button type="button" class="inline-reply-btn" onclick={() => toggleExpanded(msg.id)}>
-                        <ChevronUp size={14} />
-                        收合
-                      </button>
+                      {#if !isLatest}
+                        <button type="button" class="inline-reply-btn" onclick={() => onReply(msg)}>
+                          <Reply size={14} />
+                          回覆這封
+                        </button>
+                      {/if}
+                      {#if hasOriginal(msg)}
+                        <button
+                          type="button"
+                          class="inline-reply-btn"
+                          onclick={() => downloadOriginal(msg)}
+                          disabled={emlBusyId === msg.id}
+                          title="從郵件伺服器重抓原始郵件 (.eml) 下載"
+                        >
+                          <Download size={14} />
+                          {emlBusyId === msg.id ? '抓取中…' : '下載原始郵件 (.eml)'}
+                        </button>
+                        <button type="button" class="inline-reply-btn" onclick={() => openForwardOriginal(msg)}>
+                          <Send size={14} />
+                          轉寄原文
+                        </button>
+                      {/if}
+                      {#if !isLatest}
+                        <button type="button" class="inline-reply-btn" onclick={() => toggleExpanded(msg.id)}>
+                          <ChevronUp size={14} />
+                          收合
+                        </button>
+                      {/if}
                     </div>
                   {/if}
                 </div>
@@ -670,6 +1032,43 @@
           <span class="foot-dot"></span>
           此對話的每一封郵件都已存成 Markdown 檔案（{rawPath(latest)}）
         </footer>
+      </div>
+    </div>
+  {/if}
+  {#if forwardTarget}
+    <div class="forward-overlay" role="presentation" onclick={() => !forwardBusy && (forwardTarget = null)}>
+      <div
+        class="forward-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="轉寄原始郵件"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.key === 'Escape' && !forwardBusy && (forwardTarget = null)}
+        tabindex="-1"
+      >
+        <h3>轉寄原始郵件</h3>
+        <p class="forward-subject">「{forwardTarget.subject}」將以 .eml 附件寄出，原文從郵件伺服器重抓並驗證雜湊。</p>
+        <label>
+          <span>收件人</span>
+          <input type="text" bind:value={forwardTo} placeholder="name@example.com（多位以逗號分隔）" disabled={forwardBusy} />
+        </label>
+        <label>
+          <span>副本（選填）</span>
+          <input type="text" bind:value={forwardCc} placeholder="cc@example.com" disabled={forwardBusy} />
+        </label>
+        <label>
+          <span>附註（選填）</span>
+          <textarea bind:value={forwardNote} rows="3" placeholder="給收件人的話…" disabled={forwardBusy}></textarea>
+        </label>
+        <div class="forward-actions">
+          <button type="button" class="btn btn-soft" onclick={() => (forwardTarget = null)} disabled={forwardBusy}>
+            取消
+          </button>
+          <button type="button" class="btn btn-primary" onclick={submitForwardOriginal} disabled={forwardBusy}>
+            <Send size={14} />
+            {forwardBusy ? '寄送中…' : '轉寄原文'}
+          </button>
+        </div>
       </div>
     </div>
   {/if}
@@ -1890,5 +2289,288 @@
     .quick-reply-icon {
       display: none;
     }
+  }
+
+  .forward-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(20, 33, 26, 0.42);
+    backdrop-filter: blur(3px);
+  }
+
+  .forward-dialog {
+    width: min(480px, 100%);
+    padding: 22px;
+    border-radius: 16px;
+    background: var(--card-strong, #fffdf8);
+    box-shadow: 0 24px 60px -18px rgba(20, 33, 26, 0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .forward-dialog h3 {
+    margin: 0;
+    font-size: 16px;
+    color: var(--ink);
+  }
+
+  .forward-subject {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+
+  .forward-dialog label {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink-2);
+  }
+
+  .forward-dialog input,
+  .forward-dialog textarea {
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 400;
+    color: var(--ink);
+    background: #fff;
+    resize: vertical;
+  }
+
+  .forward-dialog input:focus,
+  .forward-dialog textarea:focus {
+    outline: 2px solid color-mix(in srgb, var(--forest) 45%, transparent);
+    border-color: var(--forest);
+  }
+
+  .forward-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .auth-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    margin-right: 4px;
+    border-radius: 6px;
+    font-size: 10px;
+    font-weight: 750;
+    line-height: 1;
+    vertical-align: middle;
+  }
+  .auth-badge.pass {
+    color: #14532d;
+    background: rgba(34, 197, 94, 0.16);
+  }
+  .auth-badge.fail {
+    color: #fff;
+    background: #dc2626;
+  }
+  .auth-badge.warn {
+    color: #92400e;
+    background: rgba(245, 158, 11, 0.2);
+  }
+  .auth-badge.none {
+    color: var(--ink-3);
+    background: rgba(20, 33, 26, 0.07);
+  }
+  .auth-raw {
+    display: block;
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .auth-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-bottom: 16px;
+    padding: 11px 13px;
+    border-radius: 12px;
+    border: 1px solid rgba(220, 38, 38, 0.35);
+    background: rgba(220, 38, 38, 0.08);
+    color: #991b1b;
+    font-size: 12.5px;
+    font-weight: 650;
+    line-height: 1.5;
+  }
+  .invite-card {
+    margin-bottom: 18px;
+    padding: 15px 16px;
+    border-radius: 15px;
+    border: 1px solid rgba(30, 91, 72, 0.22);
+    background: linear-gradient(180deg, rgba(30, 91, 72, 0.06), rgba(30, 91, 72, 0.02));
+  }
+  .invite-card.cancelled {
+    border-color: rgba(220, 38, 38, 0.3);
+    background: rgba(220, 38, 38, 0.05);
+  }
+  .invite-card.superseded {
+    opacity: 0.62;
+  }
+  .invite-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+  }
+  .invite-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    color: #fff;
+    background: var(--forest, #1e5b48);
+  }
+  .invite-card.cancelled .invite-icon {
+    background: #dc2626;
+  }
+  .invite-title-block {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .invite-title-block strong {
+    font-size: 15px;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .invite-method {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .invite-rsvp-state {
+    flex: none;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 800;
+    color: #14532d;
+    background: rgba(34, 197, 94, 0.16);
+  }
+  .invite-meta {
+    display: grid;
+    gap: 7px;
+    margin: 13px 0 0;
+    font-size: 12.5px;
+  }
+  .invite-meta > div {
+    display: flex;
+    gap: 10px;
+  }
+  .invite-meta dt {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    width: 74px;
+    color: var(--faint);
+    font-weight: 700;
+  }
+  .invite-meta dd {
+    margin: 0;
+    color: var(--ink-2);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .invite-rrule {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+  }
+  .invite-attendees {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .invite-attendee {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(20, 33, 26, 0.06);
+    font-size: 11.5px;
+  }
+  .invite-attendee em {
+    font-style: normal;
+    font-weight: 750;
+    color: var(--muted);
+  }
+  .invite-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px dashed rgba(30, 91, 72, 0.2);
+  }
+  .invite-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 9px;
+    border: 1px solid var(--line-strong, rgba(20, 33, 26, 0.18));
+    background: #fff;
+    font-size: 12.5px;
+    font-weight: 750;
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+  .invite-btn:hover:not(:disabled) {
+    border-color: var(--forest, #1e5b48);
+    color: var(--forest, #1e5b48);
+  }
+  .invite-btn.accept.active {
+    background: #16a34a;
+    border-color: #16a34a;
+    color: #fff;
+  }
+  .invite-btn.decline.active {
+    background: #dc2626;
+    border-color: #dc2626;
+    color: #fff;
+  }
+  .invite-btn.active:not(.accept):not(.decline) {
+    background: rgba(245, 158, 11, 0.25);
+    border-color: rgba(245, 158, 11, 0.6);
+  }
+  .invite-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .invite-busy {
+    font-size: 11.5px;
+    color: var(--muted);
   }
 </style>

@@ -245,6 +245,13 @@ impl SeedCtx {
             category: spec.category.to_string(),
             cover: spec.cover.map(|c| c.to_string()),
             message_id: None,
+            imap_uid: None,
+            uid_validity: None,
+            imap_folder: None,
+            raw_sha256: None,
+            raw_size: None,
+            calendar: None,
+            auth: None,
             body_md: spec.body,
         });
     }

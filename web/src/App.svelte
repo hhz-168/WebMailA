@@ -173,7 +173,36 @@
 
   onMount(() => {
     void loadBootstrap()
+    // IMAP IDLE push: poll sync status and refresh the list when new mail lands.
+    void pollSyncStatus(true)
+    const timer = setInterval(() => void pollSyncStatus(), 10000)
+    return () => clearInterval(timer)
   })
+
+  let lastSeenSyncAt: string | null = null
+  let syncBaselineReady = false
+
+  async function pollSyncStatus(isBaseline = false) {
+    try {
+      const status = await api.syncStatus()
+      if (isBaseline || !syncBaselineReady) {
+        lastSeenSyncAt = status.lastSyncAt
+        syncBaselineReady = true
+        return
+      }
+      if (status.lastSyncAt && status.lastSyncAt !== lastSeenSyncAt) {
+        lastSeenSyncAt = status.lastSyncAt
+        if (status.lastAdded > 0) {
+          // Refresh list + folder unread counts only; do not disturb the reader
+          // or an in-progress compose.
+          await refreshAll({ closeIfMissing: false })
+          pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播同步到收件匣')
+        }
+      }
+    } catch {
+      // Backend briefly unreachable; the next poll retries.
+    }
+  }
 
   async function loadBootstrap() {
     bootError = ''

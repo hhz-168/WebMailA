@@ -72,6 +72,111 @@ pub struct UploadInfo {
     pub office: bool,
 }
 
+
+/// One attendee of a calendar invite (iCalendar ATTENDEE).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarAttendee {
+    #[serde(default)]
+    pub name: String,
+    pub email: String,
+    /// NEEDS-ACTION | ACCEPTED | TENTATIVE | DECLINED | DELEGATED (upper-case, as sent)
+    #[serde(default)]
+    pub partstat: String,
+    /// REQ-PARTICIPANT | OPT-PARTICIPANT | CHAIR | NON-PARTICIPANT
+    #[serde(default)]
+    pub role: String,
+}
+
+/// Structured calendar invite parsed from a text/calendar part or .ics
+/// attachment at sync time. The original .ics is also kept as an attachment.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarInvite {
+    pub uid: String,
+    /// REQUEST | CANCEL | REPLY | PUBLISH (upper-case; empty when unknown)
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub sequence: u32,
+    #[serde(default)]
+    pub summary: String,
+    /// ISO date (all-day) or naive/UTC ISO datetime, e.g. 2026-12-25T10:00:00
+    /// with `timezone` naming the zone, or ...Z for UTC.
+    #[serde(default)]
+    pub dtstart: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtend: Option<String>,
+    /// Original DTSTART/DTEND property lines, echoed verbatim in RSVP replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtstart_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtend_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub all_day: bool,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<Contact>,
+    #[serde(default)]
+    pub attendees: Vec<CalendarAttendee>,
+    #[serde(default)]
+    pub description: String,
+    /// CONFIRMED | TENTATIVE | CANCELLED (upper-case, as sent)
+    #[serde(default)]
+    pub status: String,
+    /// RRULE value kept verbatim (not expanded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rrule: Option<String>,
+    /// Local RSVP state: accepted | tentative | declined (set after replying).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsvp: Option<String>,
+    /// True when a newer SEQUENCE for the same UID has been imported.
+    #[serde(default)]
+    pub superseded: bool,
+}
+
+/// One method result inside Authentication-Results (dkim/spf/dmarc).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthMethodResult {
+    /// pass | fail | softfail | neutral | none | temperror | permerror | ...
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+/// Authentication evidence recorded at sync time. `source` distinguishes the
+/// receiving server's verdict ("server", from Authentication-Results) from a
+/// future local cryptographic verification ("local-verify"). When the server
+/// gave no verdict but the message carries a DKIM-Signature, only
+/// `dkim_signed`/`dkim_domain` are set — that is NOT a pass.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthResults {
+    #[serde(default = "default_auth_source")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dkim: Option<AuthMethodResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spf: Option<AuthMethodResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmarc: Option<AuthMethodResult>,
+    /// Authentication-Results header value(s) verbatim, for the detail view.
+    #[serde(default)]
+    pub raw: String,
+    #[serde(default)]
+    pub dkim_signed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dkim_domain: Option<String>,
+}
+
+fn default_auth_source() -> String {
+    "server".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Email {
@@ -108,6 +213,27 @@ pub struct Email {
     /// RFC 5322 Message-ID header (for mail synced from an IMAP server).
     #[serde(default)]
     pub message_id: Option<String>,
+    /// IMAP UID on the source server (synced mail only); with `uid_validity` and
+    /// `imap_folder` this pinpoints the original message for a later .eml re-fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid_validity: Option<u32>,
+    /// Source IMAP folder the message was synced from (e.g. "INBOX").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_folder: Option<String>,
+    /// SHA-256 (hex) of the raw RFC 822 bytes as fetched, for re-fetch verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_sha256: Option<String>,
+    /// Size in bytes of the raw RFC 822 message as fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_size: Option<u64>,
+    /// Calendar invite parsed at sync time (text/calendar or .ics part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarInvite>,
+    /// DKIM/SPF/DMARC evidence recorded at sync time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthResults>,
     #[serde(default)]
     pub body_md: String,
 }

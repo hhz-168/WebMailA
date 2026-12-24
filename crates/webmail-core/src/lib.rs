@@ -3,6 +3,8 @@
 //! This crate is shared by the standalone Axum web server (Docker / browser) and the
 //! Tauri desktop shell, so both targets behave identically.
 
+pub mod calendar;
+pub mod idle;
 pub mod mailio;
 pub mod markdown;
 pub mod media;

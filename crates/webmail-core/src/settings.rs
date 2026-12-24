@@ -25,6 +25,9 @@ pub struct AccountSettings {
     pub imap_security: String,
     pub imap_folder: String,
     pub sync_limit: u32,
+    /// Watch the IMAP folder with IDLE and sync automatically on new mail.
+    #[serde(default = "default_auto_sync")]
+    pub auto_sync: bool,
     pub smtp_host: String,
     pub smtp_port: u16,
     /// tls | starttls | none
@@ -43,6 +46,7 @@ impl Default for AccountSettings {
             imap_security: "tls".to_string(),
             imap_folder: DEFAULT_IMAP_FOLDER.to_string(),
             sync_limit: DEFAULT_SYNC_LIMIT,
+            auto_sync: true,
             smtp_host: String::new(),
             smtp_port: DEFAULT_SMTP_PORT,
             smtp_security: "tls".to_string(),
@@ -133,11 +137,16 @@ impl AccountSettings {
         next.imap_security = update.imap_security.clone();
         next.imap_folder = update.imap_folder.clone();
         next.sync_limit = update.sync_limit;
+        next.auto_sync = update.auto_sync;
         next.smtp_host = update.smtp_host.clone();
         next.smtp_port = update.smtp_port;
         next.smtp_security = update.smtp_security.clone();
         next.normalized()
     }
+}
+
+fn default_auto_sync() -> bool {
+    true
 }
 
 fn normalize_security(value: &str, fallback: &str) -> String {
@@ -162,6 +171,7 @@ pub struct PublicSettings {
     pub imap_security: String,
     pub imap_folder: String,
     pub sync_limit: u32,
+    pub auto_sync: bool,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_security: String,
@@ -181,6 +191,7 @@ impl From<&AccountSettings> for PublicSettings {
             imap_security: s.imap_security.clone(),
             imap_folder: s.imap_folder.clone(),
             sync_limit: s.sync_limit,
+            auto_sync: s.auto_sync,
             smtp_host: s.smtp_host.clone(),
             smtp_port: s.smtp_port,
             smtp_security: s.smtp_security.clone(),
@@ -203,6 +214,8 @@ pub struct SettingsUpdate {
     pub imap_security: String,
     pub imap_folder: String,
     pub sync_limit: u32,
+    #[serde(default = "default_auto_sync")]
+    pub auto_sync: bool,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_security: String,
@@ -221,6 +234,7 @@ impl Default for SettingsUpdate {
             imap_security: base.imap_security,
             imap_folder: base.imap_folder,
             sync_limit: base.sync_limit,
+            auto_sync: base.auto_sync,
             smtp_host: base.smtp_host,
             smtp_port: base.smtp_port,
             smtp_security: base.smtp_security,

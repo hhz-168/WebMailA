@@ -565,6 +565,213 @@ impl Store {
         Ok(render_email_markdown(email))
     }
 
+    pub fn email_by_id(&self, email_id: &str) -> Result<Email, StoreError> {
+        let state = self.state.read().unwrap();
+        state
+            .emails
+            .iter()
+            .find(|e| e.id == email_id)
+            .cloned()
+            .ok_or(StoreError::EmailNotFound)
+    }
+
+    /// Record where an original message lives on the IMAP server (and its raw
+    /// SHA-256 baseline) after a successful .eml re-fetch located it, so the
+    /// next download can go straight to that UID. Goes through the normal
+    /// vault write path (Markdown front matter + index).
+    pub fn backfill_raw_metadata(
+        &self,
+        email_id: &str,
+        imap_uid: Option<u32>,
+        uid_validity: Option<u32>,
+        imap_folder: &str,
+        raw_sha256: &str,
+        raw_size: u64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        let email = state
+            .emails
+            .iter_mut()
+            .find(|e| e.id == email_id)
+            .ok_or(StoreError::EmailNotFound)?;
+        email.imap_uid = imap_uid;
+        email.uid_validity = uid_validity;
+        email.imap_folder = Some(imap_folder.to_string());
+        email.raw_sha256 = Some(raw_sha256.to_string());
+        email.raw_size = Some(raw_size);
+        let email = email.clone();
+        self.write_md(&email)?;
+        self.persist_locked(&state)?;
+        Ok(())
+    }
+
+    /// Backfill calendar/auth parsed from a re-fetched original .eml into a
+    /// legacy record that was imported before those fields existed. Only
+    /// fills missing values; existing data is never overwritten.
+    pub fn backfill_auth_calendar(
+        &self,
+        email_id: &str,
+        calendar: Option<CalendarInvite>,
+        auth: Option<AuthResults>,
+    ) -> Result<(), StoreError> {
+        if calendar.is_none() && auth.is_none() {
+            return Ok(());
+        }
+        let mut state = self.state.write().unwrap();
+        let email = state
+            .emails
+            .iter_mut()
+            .find(|e| e.id == email_id)
+            .ok_or(StoreError::EmailNotFound)?;
+        let mut touched = false;
+        if email.calendar.is_none() && calendar.is_some() {
+            email.calendar = calendar;
+            touched = true;
+        }
+        if email.auth.is_none() && auth.is_some() {
+            email.auth = auth;
+            touched = true;
+        }
+        if touched {
+            let email = email.clone();
+            self.write_md(&email)?;
+            self.persist_locked(&state)?;
+        }
+        Ok(())
+    }
+
+    /// Record the local RSVP state on an invite after the reply was sent.
+    pub fn mark_rsvp(&self, email_id: &str, response: &str) -> Result<Email, StoreError> {
+        let partstat = match response {
+            "accepted" => "ACCEPTED",
+            "tentative" => "TENTATIVE",
+            "declined" => "DECLINED",
+            _ => return Err(StoreError::Invalid(format!("不支援的回覆：{response}"))),
+        };
+        let own = self.settings.read().unwrap().email.clone();
+        let mut state = self.state.write().unwrap();
+        let email = state
+            .emails
+            .iter_mut()
+            .find(|e| e.id == email_id)
+            .ok_or(StoreError::EmailNotFound)?;
+        let invite = email
+            .calendar
+            .as_mut()
+            .ok_or_else(|| StoreError::Invalid("這封郵件沒有行事曆邀請".to_string()))?;
+        invite.rsvp = Some(response.to_string());
+        for attendee in invite.attendees.iter_mut() {
+            if attendee.email.eq_ignore_ascii_case(&own) {
+                attendee.partstat = partstat.to_string();
+            }
+        }
+        let email = email.clone();
+        self.write_md(&email)?;
+        self.persist_locked(&state)?;
+        Ok(email)
+    }
+
+    /// Prepare an RSVP reply message (METHOD:REPLY is attached at SMTP time
+    /// by the caller). Validates that this is a REQUEST invite from someone
+    /// else; the reply goes to the organizer, in the same thread.
+    pub fn prepare_rsvp(
+        &self,
+        source: &Email,
+        response: &str,
+        note: &str,
+    ) -> Result<PreparedSend, StoreError> {
+        let (verb, partstat) = match response {
+            "accepted" => ("接受", "ACCEPTED"),
+            "tentative" => ("暫定", "TENTATIVE"),
+            "declined" => ("拒絕", "DECLINED"),
+            _ => return Err(StoreError::Invalid(format!("不支援的回覆：{response}"))),
+        };
+        let invite = source
+            .calendar
+            .as_ref()
+            .ok_or_else(|| StoreError::Invalid("這封郵件沒有行事曆邀請".to_string()))?;
+        if !invite.method.eq_ignore_ascii_case("REQUEST") {
+            return Err(StoreError::Invalid(
+                "只有邀請（REQUEST）可以回覆接受/暫定/拒絕".to_string(),
+            ));
+        }
+        if invite.status.eq_ignore_ascii_case("CANCELLED") {
+            return Err(StoreError::Invalid("這場活動已取消，不需要回覆".to_string()));
+        }
+        let organizer = invite
+            .organizer
+            .clone()
+            .unwrap_or_else(|| source.from.clone());
+        let own = self.settings.read().unwrap().email.clone();
+        if organizer.email.eq_ignore_ascii_case(&own) {
+            return Err(StoreError::Invalid(
+                "你是這場活動的組織者，不需要回覆自己的邀請".to_string(),
+            ));
+        }
+        let title = if invite.summary.trim().is_empty() {
+            source.subject.clone()
+        } else {
+            invite.summary.clone()
+        };
+        let subject = format!("{verb}：{title}");
+        let mut body = format!("我{verb}了行事曆邀請「{title}」。");
+        if !invite.dtstart.is_empty() {
+            body.push_str(&format!("\n時間：{}", invite.dtstart.replace('T', " ")));
+            if let Some(tz) = &invite.timezone {
+                body.push_str(&format!("（{tz}）"));
+            }
+        }
+        if !invite.location.trim().is_empty() {
+            body.push_str(&format!("\n地點：{}", invite.location.trim()));
+        }
+        let note = note.trim();
+        if !note.is_empty() {
+            body.push_str(&format!("\n\n{note}"));
+        }
+        let mut reply_invite = invite.clone();
+        reply_invite.method = "REPLY".to_string();
+        reply_invite.rsvp = Some(response.to_string());
+        for attendee in reply_invite.attendees.iter_mut() {
+            if attendee.email.eq_ignore_ascii_case(&own) {
+                attendee.partstat = partstat.to_string();
+            }
+        }
+        let account_email = own;
+        let email = Email {
+            id: new_id("m"),
+            thread_id: source.thread_id.clone(),
+            folder: "sent".to_string(),
+            from: self.account_contact(),
+            to: vec![organizer],
+            cc: vec![],
+            bcc: vec![],
+            subject,
+            snippet: make_snippet(&body),
+            date: Utc::now(),
+            read: true,
+            starred: false,
+            important: false,
+            labels: vec![],
+            attachments: vec![],
+            category: "primary".to_string(),
+            cover: None,
+            message_id: Some(new_message_id(&account_email)),
+            imap_uid: None,
+            uid_validity: None,
+            imap_folder: None,
+            raw_sha256: None,
+            raw_size: None,
+            calendar: Some(reply_invite),
+            auth: None,
+            body_md: body,
+        };
+        Ok(PreparedSend {
+            email,
+            draft_id: None,
+            in_reply_to: source.message_id.clone(),
+        })
+    }
+
     // ------------------------------------------------------------------
     // Mutations
     // ------------------------------------------------------------------
@@ -892,6 +1099,13 @@ impl Store {
             category: "primary".to_string(),
             cover: None,
             message_id: Some(new_message_id(&self.settings.read().unwrap().email)),
+            imap_uid: None,
+            uid_validity: None,
+            imap_folder: None,
+            raw_sha256: None,
+            raw_size: None,
+            calendar: None,
+            auth: None,
             body_md: body,
         };
 
@@ -1038,11 +1252,87 @@ impl Store {
             category: "primary".to_string(),
             cover: None,
             message_id: Some(new_message_id(&account_email)),
+            imap_uid: None,
+            uid_validity: None,
+            imap_folder: None,
+            raw_sha256: None,
+            raw_size: None,
+            calendar: None,
+            auth: None,
             body_md: body,
         };
         let in_reply_to = target.as_ref().and_then(|t| t.message_id.clone());
         let draft_id = draft_idx.map(|i| state.emails[i].id.clone());
         Ok(PreparedSend { email, draft_id, in_reply_to })
+    }
+
+    /// Prepare a "forward original" message: the original .eml travels as a
+    /// message/rfc822 attachment (added by the caller at SMTP time only, so no
+    /// .eml copy is retained in the vault), with a short summary in the body.
+    pub fn prepare_forward_original(
+        &self,
+        source: &Email,
+        to_raw: &[String],
+        cc_raw: &[String],
+        note: &str,
+    ) -> Result<PreparedSend, StoreError> {
+        let state = self.state.read().unwrap();
+        let to = parse_recipients_strict(to_raw, &state.emails);
+        if to.is_empty() {
+            return Err(StoreError::Invalid("請至少填寫一位有效的收件人".to_string()));
+        }
+        let cc = parse_recipients_strict(cc_raw, &state.emails);
+        let base = normalize_subject(&source.subject);
+        let subject = if source.subject.trim().to_lowercase().starts_with("fwd:") {
+            source.subject.trim().to_string()
+        } else {
+            format!("Fwd: {base}")
+        };
+        let mut body = String::new();
+        let note = note.trim();
+        if !note.is_empty() {
+            body.push_str(note);
+            body.push_str("\n\n");
+        }
+        body.push_str("---------- 轉寄的原始郵件 ----------\n");
+        body.push_str(&format!("寄件人：{}\n", source.from.formatted()));
+        body.push_str(&format!("日期：{}\n", source.date.format("%Y-%m-%d %H:%M UTC")));
+        body.push_str(&format!("主旨：{}\n", source.subject));
+        if !source.to.is_empty() {
+            let recipients = source.to.iter().map(|c| c.formatted()).collect::<Vec<_>>().join("、");
+            body.push_str(&format!("收件人：{recipients}\n"));
+        }
+        body.push_str("\n原始郵件以 .eml 附件附上，可用郵件軟體開啟查看完整內容與附件。");
+        let account_email = self.settings.read().unwrap().email.clone();
+        let email = Email {
+            id: new_id("m"),
+            thread_id: new_id("t"),
+            folder: "sent".to_string(),
+            from: self.account_contact(),
+            to,
+            cc,
+            bcc: vec![],
+            subject,
+            snippet: make_snippet(&body),
+            date: Utc::now(),
+            read: true,
+            starred: false,
+            important: false,
+            labels: vec![],
+            attachments: vec![],
+            category: "primary".to_string(),
+            cover: None,
+            message_id: Some(new_message_id(&account_email)),
+            imap_uid: None,
+            uid_validity: None,
+            imap_folder: None,
+            raw_sha256: None,
+            raw_size: None,
+            calendar: None,
+            auth: None,
+            body_md: body,
+        };
+        Ok(PreparedSend { email, draft_id: None, in_reply_to: None })
     }
 
     /// Persist a prepared outgoing message into the Sent folder and remove its draft.
@@ -1095,6 +1385,22 @@ impl Store {
                     existing.starred = msg.starred;
                     touched = true;
                 }
+                if existing.imap_uid.is_none() && msg.imap_uid.is_some() {
+                    existing.imap_uid = msg.imap_uid;
+                    existing.uid_validity = msg.uid_validity;
+                    existing.imap_folder = Some(msg.folder.clone());
+                    existing.raw_sha256 = Some(msg.raw_sha256.clone());
+                    existing.raw_size = Some(msg.raw_size);
+                    touched = true;
+                }
+                if existing.calendar.is_none() && msg.calendar.is_some() {
+                    existing.calendar = msg.calendar.clone();
+                    touched = true;
+                }
+                if existing.auth.is_none() && msg.auth.is_some() {
+                    existing.auth = msg.auth.clone();
+                    touched = true;
+                }
                 if touched {
                     self.write_md(existing)?;
                     changed = true;
@@ -1132,8 +1438,51 @@ impl Store {
                 category: "primary".to_string(),
                 cover: None,
                 message_id: msg.message_id.clone(),
+                imap_uid: msg.imap_uid,
+                uid_validity: msg.uid_validity,
+                imap_folder: Some(msg.folder.clone()),
+                raw_sha256: Some(msg.raw_sha256.clone()),
+                raw_size: Some(msg.raw_size),
+                calendar: msg.calendar.clone(),
+                auth: msg.auth.clone(),
                 body_md: body,
             };
+
+            // Calendar invite updates: same UID with a higher SEQUENCE (or a
+            // CANCEL) supersedes older cards; an older update arriving late
+            // is itself marked superseded. Cards stay in the thread either way.
+            if let Some(invite) = &email.calendar {
+                if !invite.uid.is_empty() {
+                    let uid = invite.uid.clone();
+                    let seq = invite.sequence;
+                    let is_cancel = invite.method.eq_ignore_ascii_case("CANCEL");
+                    let mut incoming_superseded = false;
+                    for other in state.emails.iter_mut() {
+                        let Some(other_inv) = other.calendar.as_mut() else { continue };
+                        if other_inv.uid != uid {
+                            continue;
+                        }
+                        if seq > other_inv.sequence || (is_cancel && seq >= other_inv.sequence) {
+                            if !other_inv.superseded {
+                                other_inv.superseded = true;
+                                let snapshot = other.clone();
+                                self.write_md(&snapshot)?;
+                            }
+                        } else if other_inv.sequence > seq
+                            || (other_inv.method.eq_ignore_ascii_case("CANCEL")
+                                && other_inv.sequence >= seq
+                                && !is_cancel)
+                        {
+                            incoming_superseded = true;
+                        }
+                    }
+                    if incoming_superseded {
+                        if let Some(inv) = email.calendar.as_mut() {
+                            inv.superseded = true;
+                        }
+                    }
+                }
+            }
 
             for (idx, incoming_att) in msg.attachments.iter().enumerate() {
                 let att_id = format!("att-{}", short_hash(&format!("{}:{}:{}", email.id, idx, incoming_att.name)));

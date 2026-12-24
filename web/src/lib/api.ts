@@ -3,11 +3,13 @@ import type {
   BulkAction,
   BulkResult,
   DraftRequest,
+  ForwardOriginalRequest,
   SendRequest,
   SettingsPublic,
   SettingsTestResult,
   SettingsUpdate,
   SyncReport,
+  SyncStatus,
   ThreadDetail,
   ThreadQueryParams,
   ThreadSummary,
@@ -281,5 +283,78 @@ export const api = {
 
   sync(): Promise<SyncReport> {
     return request<SyncReport>('/api/sync', { method: 'POST' })
+  },
+
+  syncStatus(): Promise<SyncStatus> {
+    return request<SyncStatus>('/api/sync/status')
+  },
+
+  /** Download the original .eml, re-fetched from the mail server on demand. */
+  async downloadEml(emailId: string): Promise<void> {
+    let res: Response
+    try {
+      res = await fetch(apiUrl(`/api/emails/${encodeURIComponent(emailId)}/eml`))
+    } catch {
+      throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+    }
+    if (!res.ok) {
+      let message = `下載原始郵件失敗（HTTP ${res.status}）`
+      try {
+        const data = (await res.json()) as { error?: string }
+        if (data?.error) message = data.error
+      } catch {
+        // ignore
+      }
+      throw new ApiError(message, res.status)
+    }
+    const blob = await res.blob()
+    let filename = 'original.eml'
+    const disposition = res.headers.get('content-disposition') ?? ''
+    const utf8Name = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+    const plainName = disposition.match(/filename="([^"]+)"/i)
+    if (utf8Name) {
+      try {
+        filename = decodeURIComponent(utf8Name[1])
+      } catch {
+        filename = utf8Name[1]
+      }
+    } else if (plainName) {
+      filename = plainName[1]
+    }
+    if (isTauriRuntime()) {
+      await openExternal(apiUrl(`/api/emails/${encodeURIComponent(emailId)}/eml`))
+      return
+    }
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.rel = 'noopener'
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(url), 4000)
+  },
+
+  rsvp(
+    emailId: string,
+    response: 'accepted' | 'tentative' | 'declined',
+    note = ''
+  ): Promise<{ id: string; delivered?: boolean }> {
+    return request(`/api/emails/${encodeURIComponent(emailId)}/rsvp`, {
+      method: 'POST',
+      body: JSON.stringify({ response, note })
+    })
+  },
+
+  forwardOriginal(
+    emailId: string,
+    req: ForwardOriginalRequest
+  ): Promise<{ id: string; threadId: string; delivered?: boolean }> {
+    return request(`/api/emails/${encodeURIComponent(emailId)}/forward-original`, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    })
   }
 }

@@ -13,9 +13,11 @@ use std::time::Duration;
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use webmail_core::idle::SyncCoordinator;
 use webmail_core::mailio;
 use webmail_core::media::render_media;
-use webmail_core::model::{Bootstrap, ThreadDetail, ThreadSummary};
+use webmail_core::mailio::{RawEml, RawEmlError};
+use webmail_core::model::{Attachment, Bootstrap, ThreadDetail, ThreadSummary};
 use webmail_core::office::{OfficeError, OnlyOfficeConfig};
 use webmail_core::settings::{PublicSettings, SettingsUpdate};
 use webmail_core::store::StoreError;
@@ -27,6 +29,7 @@ mod office_page;
 pub struct AppState {
     pub store: Arc<Store>,
     pub http: reqwest::Client,
+    pub sync: Arc<SyncCoordinator>,
 }
 
 impl AppState {
@@ -35,7 +38,7 @@ impl AppState {
             .timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { store, http }
+        Self { store, http, sync: Arc::new(SyncCoordinator::new()) }
     }
 }
 
@@ -44,6 +47,8 @@ impl AppState {
 /// the root returns a short JSON service notice.
 pub fn build_router(store: Arc<Store>, static_dir: Option<PathBuf>) -> Router {
     let state = AppState::new(store);
+    // IMAP IDLE push sync (no-op when autoSync is off / IMAP unconfigured).
+    state.sync.start(state.store.clone());
     let api = api_router().fallback(api_not_found);
     let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
 
@@ -113,7 +118,11 @@ fn api_router() -> Router<AppState> {
         .route("/settings", get(get_settings).put(update_settings))
         .route("/settings/test", post(test_settings))
         .route("/sync", post(sync_mailbox))
+        .route("/sync/status", get(sync_status))
         .route("/emails/{id}/markdown", get(email_markdown))
+        .route("/emails/{id}/eml", get(email_eml))
+        .route("/emails/{id}/forward-original", post(forward_original))
+        .route("/emails/{id}/rsvp", post(rsvp))
         .route("/emails/{email_id}/attachments/{attachment_id}", get(attachment))
         .route("/media/{key}", get(media))
         .route("/office/editor", get(office_editor))
@@ -148,6 +157,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "onlyoffice": state.store.onlyoffice_enabled(),
+        "idle": state.sync.status(),
         "vault": state.store.vault_dir().to_string_lossy(),
     }))
 }
@@ -293,7 +303,11 @@ async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
 
 async fn update_settings(State(state): State<AppState>, Json(req): Json<SettingsUpdate>) -> Response {
     match state.store.update_settings(&req) {
-        Ok(settings) => Json(settings).into_response(),
+        Ok(settings) => {
+            // Let the IDLE watcher reconnect with the new settings right away.
+            state.sync.notify_settings_changed();
+            Json(settings).into_response()
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -371,12 +385,18 @@ async fn sync_mailbox(State(state): State<AppState>) -> Response {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫");
     }
     let store = state.store.clone();
-    let result = tokio::task::spawn_blocking(move || mailio::sync_mailbox(&store, &settings)).await;
+    let coordinator = state.sync.clone();
+    let result =
+        tokio::task::spawn_blocking(move || coordinator.run_sync_blocking(&store, &settings)).await;
     match result {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(message)) => error_json(StatusCode::BAD_GATEWAY, message),
         Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("同步工作失敗：{err}")),
     }
+}
+
+async fn sync_status(State(state): State<AppState>) -> Json<webmail_core::idle::SyncStatus> {
+    Json(state.sync.status())
 }
 
 async fn email_markdown(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -389,6 +409,233 @@ async fn email_markdown(State(state): State<AppState>, Path(id): Path<String>) -
             .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應")),
         Err(err) => store_error_response(err),
     }
+}
+
+
+fn raw_eml_error_response(err: RawEmlError) -> Response {
+    let status = match &err {
+        RawEmlError::NotFound(_) => StatusCode::NOT_FOUND,
+        RawEmlError::HashMismatch(_) => StatusCode::CONFLICT,
+        RawEmlError::Invalid(_) => StatusCode::BAD_REQUEST,
+        RawEmlError::Upstream(_) => StatusCode::BAD_GATEWAY,
+    };
+    error_json(status, err.message().to_string())
+}
+
+/// Re-fetch one original .eml from the IMAP server (blocking) and backfill
+/// the vault metadata when the message was located via the fallback search.
+async fn refetch_raw_eml(state: &AppState, email_id: &str) -> Result<RawEml, Response> {
+    let email = state.store.email_by_id(email_id).map_err(store_error_response)?;
+    let settings = state.store.settings();
+    let task_email = email.clone();
+    let raw = tokio::task::spawn_blocking(move || mailio::fetch_raw_eml(&settings, &task_email))
+        .await
+        .map_err(|err| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("重抓原始郵件工作失敗：{err}")))?
+        .map_err(raw_eml_error_response)?;
+    // Legacy mail: also backfill calendar/auth parsed from the original.
+    if let Err(err) = state
+        .store
+        .backfill_auth_calendar(&email.id, raw.calendar.clone(), raw.auth.clone())
+    {
+        eprintln!("[webmaila] 回填行事曆/驗證資料失敗（{}）：{err}", email.id);
+    }
+    if raw.backfill {
+        if let Err(err) = state.store.backfill_raw_metadata(
+            &email.id,
+            raw.imap_uid,
+            raw.uid_validity,
+            &raw.folder,
+            &raw.sha256,
+            raw.size,
+        ) {
+            eprintln!("[webmaila] 回填原始郵件 metadata 失敗（{}）：{err}", email.id);
+        }
+    }
+    Ok(raw)
+}
+
+/// ASCII fallback filename for Content-Disposition (RFC 5987 carries the
+/// real, possibly Chinese, name in filename*).
+fn ascii_eml_filename(filename: &str) -> String {
+    let stem = filename.strip_suffix(".eml").unwrap_or(filename);
+    let ascii: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    let ascii = ascii.trim_matches('-');
+    if ascii.is_empty() {
+        "original.eml".to_string()
+    } else {
+        format!("{ascii}.eml")
+    }
+}
+
+async fn email_eml(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let raw = match refetch_raw_eml(&state, &id).await {
+        Ok(raw) => raw,
+        Err(resp) => return resp,
+    };
+    let encoded = utf8_percent_encode(&raw.filename, NON_ALPHANUMERIC).to_string();
+    let cd = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{encoded}",
+        ascii_eml_filename(&raw.filename)
+    );
+    let content_disposition =
+        HeaderValue::from_str(&cd).unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "message/rfc822")
+        .header(header::CONTENT_DISPOSITION, content_disposition)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(raw.bytes))
+        .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應"));
+    resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForwardOriginalRequest {
+    #[serde(default)]
+    to: Vec<String>,
+    #[serde(default)]
+    cc: Vec<String>,
+    #[serde(default)]
+    note: String,
+}
+
+async fn forward_original(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ForwardOriginalRequest>,
+) -> Response {
+    let source = match state.store.email_by_id(&id) {
+        Ok(email) => email,
+        Err(err) => return store_error_response(err),
+    };
+    let settings = state.store.settings();
+    if !settings.smtp_configured() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "尚未設定 SMTP 寄信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫，才能轉寄原文",
+        );
+    }
+    // Validate recipients before touching the mail server.
+    let prepared = match state.store.prepare_forward_original(&source, &req.to, &req.cc, &req.note) {
+        Ok(prepared) => prepared,
+        Err(err) => return store_error_response(err),
+    };
+    let raw = match refetch_raw_eml(&state, &id).await {
+        Ok(raw) => raw,
+        Err(resp) => return resp,
+    };
+    let attachment = Attachment {
+        id: "original-eml".to_string(),
+        name: raw.filename.clone(),
+        mime: "message/rfc822".to_string(),
+        size: raw.size,
+        kind: "other".to_string(),
+        office: false,
+    };
+    let email = prepared.email.clone();
+    let task_settings = settings.clone();
+    let delivered = match tokio::task::spawn_blocking(move || {
+        mailio::send_via_smtp(&task_settings, &email, None, &[(attachment, raw.bytes)])
+    })
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(message)) => return error_json(StatusCode::BAD_GATEWAY, message),
+        Err(err) => {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("寄送工作失敗：{err}"));
+        }
+    };
+    match state.store.finalize_send(prepared) {
+        Ok(email) => {
+            let mut value = serde_json::to_value(&email).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("delivered".to_string(), Value::Bool(delivered));
+            }
+            (StatusCode::CREATED, Json(value)).into_response()
+        }
+        Err(err) => store_error_response(err),
+    }
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RsvpRequest {
+    response: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// Reply to a calendar invite: sends a METHOD:REPLY text/calendar part to
+/// the organizer, saves the sent copy, and records the local RSVP state.
+async fn rsvp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RsvpRequest>,
+) -> Response {
+    let source = match state.store.email_by_id(&id) {
+        Ok(email) => email,
+        Err(err) => return store_error_response(err),
+    };
+    let settings = state.store.settings();
+    if !settings.smtp_configured() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "尚未設定 SMTP 寄信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫，才能回覆邀請",
+        );
+    }
+    let prepared = match state.store.prepare_rsvp(&source, &req.response, &req.note) {
+        Ok(prepared) => prepared,
+        Err(err) => return store_error_response(err),
+    };
+    let partstat = match req.response.as_str() {
+        "accepted" => "ACCEPTED",
+        "tentative" => "TENTATIVE",
+        "declined" => "DECLINED",
+        _ => unreachable!("prepare_rsvp validated the response"),
+    };
+    let invite = source.calendar.clone().expect("prepare_rsvp checked invite");
+    let me = state.store.account_contact();
+    let ics = webmail_core::calendar::build_rsvp_ics(&invite, &me, partstat);
+    let email = prepared.email.clone();
+    let in_reply_to = prepared.in_reply_to.clone();
+    let task_settings = settings.clone();
+    let delivered = match tokio::task::spawn_blocking(move || {
+        mailio::send_via_smtp_calendar(
+            &task_settings,
+            &email,
+            in_reply_to.as_deref(),
+            &[],
+            Some((&ics, "REPLY")),
+        )
+    })
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(message)) => return error_json(StatusCode::BAD_GATEWAY, message),
+        Err(err) => {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("寄送工作失敗：{err}"));
+        }
+    };
+    let sent = match state.store.finalize_send(prepared) {
+        Ok(email) => email,
+        Err(err) => return store_error_response(err),
+    };
+    let updated = match state.store.mark_rsvp(&id, &req.response) {
+        Ok(email) => email,
+        Err(err) => return store_error_response(err),
+    };
+    let mut value = serde_json::to_value(&updated).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("delivered".to_string(), Value::Bool(delivered));
+        obj.insert("sentEmailId".to_string(), Value::String(sent.id));
+    }
+    (StatusCode::CREATED, Json(value)).into_response()
 }
 
 #[derive(Deserialize)]

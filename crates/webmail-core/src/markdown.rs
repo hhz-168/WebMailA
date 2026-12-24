@@ -300,6 +300,31 @@ pub fn render_email_markdown(email: &Email) -> String {
     if let Some(message_id) = &email.message_id {
         out.push_str(&format!("message_id: {}\n", yaml_string(message_id)));
     }
+    if let Some(imap_uid) = email.imap_uid {
+        out.push_str(&format!("imap_uid: {imap_uid}\n"));
+    }
+    if let Some(uid_validity) = email.uid_validity {
+        out.push_str(&format!("uid_validity: {uid_validity}\n"));
+    }
+    if let Some(imap_folder) = &email.imap_folder {
+        out.push_str(&format!("imap_folder: {}\n", yaml_string(imap_folder)));
+    }
+    if let Some(raw_sha256) = &email.raw_sha256 {
+        out.push_str(&format!("raw_sha256: {}\n", yaml_string(raw_sha256)));
+    }
+    if let Some(raw_size) = email.raw_size {
+        out.push_str(&format!("raw_size: {raw_size}\n"));
+    }
+    if let Some(calendar) = &email.calendar {
+        if let Ok(json) = serde_json::to_string(calendar) {
+            out.push_str(&format!("calendar: {json}\n"));
+        }
+    }
+    if let Some(auth) = &email.auth {
+        if let Ok(json) = serde_json::to_string(auth) {
+            out.push_str(&format!("auth: {json}\n"));
+        }
+    }
     out.push_str(&format!("snippet: {}\n", yaml_string(&email.snippet)));
     out.push_str("attachments:\n");
     if email.attachments.is_empty() {

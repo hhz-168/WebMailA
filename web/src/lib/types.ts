@@ -23,6 +23,49 @@ export interface UploadInfo {
   office: boolean
 }
 
+
+export interface CalendarAttendee {
+  name: string
+  email: string
+  partstat: string
+  role: string
+}
+
+export interface CalendarInvite {
+  uid: string
+  method: string
+  sequence: number
+  summary: string
+  dtstart: string
+  dtend?: string | null
+  timezone?: string | null
+  allDay: boolean
+  location: string
+  organizer?: Contact | null
+  attendees: CalendarAttendee[]
+  description: string
+  status: string
+  rrule?: string | null
+  rsvp?: string | null
+  superseded: boolean
+}
+
+export interface AuthMethodResult {
+  result: string
+  domain?: string | null
+}
+
+export interface AuthResults {
+  /** "server" = receiving server verdict; reserved "local-verify" for future DKIM crypto check */
+  source: string
+  dkim?: AuthMethodResult | null
+  spf?: AuthMethodResult | null
+  dmarc?: AuthMethodResult | null
+  raw: string
+  dkimSigned: boolean
+  dkimDomain?: string | null
+}
+
 export interface Email {
   id: string
   threadId: string
@@ -41,7 +84,22 @@ export interface Email {
   attachments: Attachment[]
   category: string
   cover: string | null
+  /** Present on mail synced from IMAP; enables original .eml re-fetch. */
+  messageId?: string | null
+  imapUid?: number | null
+  uidValidity?: number | null
+  imapFolder?: string | null
+  rawSha256?: string | null
+  rawSize?: number | null
+  calendar?: CalendarInvite | null
+  auth?: AuthResults | null
   bodyMd: string
+}
+
+export interface ForwardOriginalRequest {
+  to: string[]
+  cc?: string[]
+  note?: string
 }
 
 export interface ThreadSummary {
@@ -110,6 +168,7 @@ export interface SettingsPublic {
   imapSecurity: MailSecurity | string
   imapFolder: string
   syncLimit: number
+  autoSync: boolean
   smtpHost: string
   smtpPort: number
   smtpSecurity: MailSecurity | string
@@ -127,6 +186,7 @@ export interface SettingsUpdate {
   imapSecurity: string
   imapFolder: string
   syncLimit: number
+  autoSync: boolean
   smtpHost: string
   smtpPort: number
   smtpSecurity: string
@@ -143,6 +203,15 @@ export interface SettingsTestResult {
   smtp: ProtocolCheck
 }
 
+export interface SyncStatus {
+  enabled: boolean
+  state: 'disabled' | 'connecting' | 'idle' | 'syncing' | 'backoff' | 'error' | string
+  folder: string
+  lastSyncAt: string | null
+  lastAdded: number
+  lastError: string | null
+}
+
 export interface SyncReport {
   folder: string
   totalInMailbox: number
@@ -151,6 +220,8 @@ export interface SyncReport {
   updated: number
   skipped: number
   errors: string[]
+  incremental?: boolean
+  lastUid?: number
 }
 
 export interface Bootstrap {

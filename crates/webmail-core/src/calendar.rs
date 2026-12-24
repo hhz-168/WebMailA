@@ -1,0 +1,434 @@
+//! Minimal iCalendar (RFC 5545) invite parsing and RSVP reply building.
+//!
+//! Deliberately hand-written instead of pulling in an icalendar crate: we only
+//! need the first VEVENT's invite fields, RRULE is kept verbatim (not
+//! expanded), and the original .ics is preserved as an attachment anyway.
+
+use crate::model::{CalendarAttendee, CalendarInvite, Contact};
+use chrono::Utc;
+
+#[derive(Clone, Debug)]
+struct IcsProperty {
+    name: String,
+    params: Vec<(String, String)>,
+    value: String,
+    /// Original unfolded line, e.g. `DTSTART;TZID=Asia/Taipei:20261225T100000`.
+    raw_line: String,
+}
+
+impl IcsProperty {
+    fn param(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Unfold continuation lines (RFC 5545 §3.1) and split name/params/value.
+/// Parameter values may be quoted and contain ':' or ';'.
+fn parse_properties(text: &str) -> Vec<IcsProperty> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
+            let cont = raw[1..].to_string();
+            lines.last_mut().unwrap().push_str(&cont);
+        } else if !raw.trim().is_empty() {
+            lines.push(raw.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        // Find the ':' separating params from value, outside quotes.
+        let mut in_quote = false;
+        let mut split = None;
+        for (i, ch) in line.char_indices() {
+            match ch {
+                '"' => in_quote = !in_quote,
+                ':' if !in_quote => {
+                    split = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(split) = split else { continue };
+        let (head, value) = line.split_at(split);
+        let value = &value[1..];
+        let mut segments = split_unquoted(head, ';');
+        if segments.is_empty() {
+            continue;
+        }
+        let name = segments.remove(0).trim().to_ascii_uppercase();
+        let mut params = Vec::new();
+        for seg in segments {
+            if let Some((k, v)) = seg.split_once('=') {
+                params.push((
+                    k.trim().to_ascii_uppercase(),
+                    v.trim().trim_matches('"').to_string(),
+                ));
+            }
+        }
+        out.push(IcsProperty {
+            name,
+            params,
+            value: value.to_string(),
+            raw_line: line,
+        });
+    }
+    out
+}
+
+fn split_unquoted(s: &str, delim: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                cur.push(ch);
+            }
+            c if c == delim && !in_quote => {
+                parts.push(cur.clone());
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+/// RFC 5545 TEXT unescaping: \\n \\, \\; \\\\.
+fn unescape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn escape_text(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
+}
+
+/// `mailto:ming@example.com` (any case, optional angle brackets) -> email.
+fn mailto_email(value: &str) -> String {
+    let v = value.trim().trim_matches(|c| c == '<' || c == '>');
+    let v = v
+        .strip_prefix("mailto:")
+        .or_else(|| v.strip_prefix("MAILTO:"))
+        .unwrap_or(v);
+    v.trim().trim_matches(|c| c == '<' || c == '>').to_string()
+}
+
+/// Convert an iCalendar DATE / DATE-TIME value into the stored ISO form.
+/// Returns (iso, timezone, all_day).
+fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
+    let value = prop.value.trim();
+    let tzid = prop.param("TZID").map(|s| s.trim().trim_matches('"').to_string());
+    let is_date = prop
+        .param("VALUE")
+        .map(|v| v.eq_ignore_ascii_case("DATE"))
+        .unwrap_or(false)
+        || (value.len() == 8 && value.chars().all(|c| c.is_ascii_digit()));
+    if is_date && value.len() == 8 {
+        return (
+            format!("{}-{}-{}", &value[0..4], &value[4..6], &value[6..8]),
+            None,
+            true,
+        );
+    }
+    // DATE-TIME: YYYYMMDDTHHMMSS[Z]
+    let (core, utc) = match value.strip_suffix('Z') {
+        Some(rest) => (rest, true),
+        None => (value, false),
+    };
+    if core.len() == 15 && core.as_bytes().get(8) == Some(&b'T') {
+        let iso = format!(
+            "{}-{}-{}T{}:{}:{}",
+            &core[0..4],
+            &core[4..6],
+            &core[6..8],
+            &core[9..11],
+            &core[11..13],
+            &core[13..15]
+        );
+        if utc {
+            return (format!("{iso}Z"), Some("UTC".to_string()), false);
+        }
+        return (iso, tzid, false);
+    }
+    // Unrecognised shape: keep verbatim so the UI can still show something.
+    (value.to_string(), tzid, false)
+}
+
+/// Parse the first VEVENT of an iCalendar payload into a structured invite.
+/// `method_hint` comes from the Content-Type `method` parameter and wins over
+/// the METHOD property when both are present.
+pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<CalendarInvite> {
+    let props = parse_properties(text);
+    if !props.iter().any(|p| p.name == "BEGIN" && p.value.eq_ignore_ascii_case("VEVENT")) {
+        return None;
+    }
+    let mut invite = CalendarInvite {
+        uid: String::new(),
+        method: method_hint.unwrap_or_default().trim().to_ascii_uppercase(),
+        sequence: 0,
+        summary: String::new(),
+        dtstart: String::new(),
+        dtend: None,
+        dtstart_raw: None,
+        dtend_raw: None,
+        timezone: None,
+        all_day: false,
+        location: String::new(),
+        organizer: None,
+        attendees: Vec::new(),
+        description: String::new(),
+        status: String::new(),
+        rrule: None,
+        rsvp: None,
+        superseded: false,
+    };
+    let mut in_event = false;
+    for prop in &props {
+        match prop.name.as_str() {
+            "BEGIN" if prop.value.eq_ignore_ascii_case("VEVENT") => in_event = true,
+            "END" if prop.value.eq_ignore_ascii_case("VEVENT") => break,
+            "METHOD" if invite.method.is_empty() => {
+                invite.method = prop.value.trim().to_ascii_uppercase();
+            }
+            _ if !in_event => {}
+            "UID" => invite.uid = prop.value.trim().to_string(),
+            "SEQUENCE" => invite.sequence = prop.value.trim().parse().unwrap_or(0),
+            "SUMMARY" => invite.summary = unescape_text(prop.value.trim()),
+            "LOCATION" => invite.location = unescape_text(prop.value.trim()),
+            "DESCRIPTION" => invite.description = unescape_text(prop.value.trim()),
+            "STATUS" => invite.status = prop.value.trim().to_ascii_uppercase(),
+            "RRULE" => invite.rrule = Some(prop.value.trim().to_string()),
+            "DTSTART" => {
+                let (iso, tz, all_day) = convert_datetime(prop);
+                invite.dtstart = iso;
+                invite.timezone = tz;
+                invite.all_day = all_day;
+                invite.dtstart_raw = Some(prop.raw_line.clone());
+            }
+            "DTEND" => {
+                let (iso, _, _) = convert_datetime(prop);
+                invite.dtend = Some(iso);
+                invite.dtend_raw = Some(prop.raw_line.clone());
+            }
+            "ORGANIZER" => {
+                let email = mailto_email(&prop.value);
+                if email.contains('@') {
+                    invite.organizer = Some(Contact::new(
+                        prop.param("CN").unwrap_or_default().trim().to_string(),
+                        email,
+                    ));
+                }
+            }
+            "ATTENDEE" => {
+                let email = mailto_email(&prop.value);
+                if email.contains('@') {
+                    invite.attendees.push(CalendarAttendee {
+                        name: prop.param("CN").unwrap_or_default().trim().to_string(),
+                        email,
+                        partstat: prop
+                            .param("PARTSTAT")
+                            .unwrap_or("NEEDS-ACTION")
+                            .trim()
+                            .to_ascii_uppercase(),
+                        role: prop
+                            .param("ROLE")
+                            .unwrap_or("REQ-PARTICIPANT")
+                            .trim()
+                            .to_ascii_uppercase(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if invite.uid.is_empty() && invite.summary.is_empty() && invite.dtstart.is_empty() {
+        return None;
+    }
+    Some(invite)
+}
+
+/// Fold a content line to <= 75 octets per RFC 5545 (continuation = CRLF + space),
+/// never splitting a multi-byte character.
+fn fold_line(line: &str) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let len = ch.len_utf8();
+        if col + len > 74 {
+            out.push_str("\r\n ");
+            col = 1;
+        }
+        out.push(ch);
+        col += len;
+    }
+    out
+}
+
+/// Build a METHOD:REPLY iCalendar payload answering `invite` as `me`.
+/// `partstat` is ACCEPTED / TENTATIVE / DECLINED.
+pub fn build_rsvp_ics(invite: &CalendarInvite, me: &Contact, partstat: &str) -> String {
+    let mut lines: Vec<String> = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "PRODID:-//WebMailA//Calendar RSVP//ZH-TW".to_string(),
+        "VERSION:2.0".to_string(),
+        "METHOD:REPLY".to_string(),
+        "BEGIN:VEVENT".to_string(),
+        format!("UID:{}", invite.uid),
+        format!("SEQUENCE:{}", invite.sequence),
+        format!("DTSTAMP:{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
+    ];
+    if let Some(raw) = &invite.dtstart_raw {
+        lines.push(raw.clone());
+    }
+    if let Some(raw) = &invite.dtend_raw {
+        lines.push(raw.clone());
+    }
+    if !invite.summary.is_empty() {
+        lines.push(format!("SUMMARY:{}", escape_text(&invite.summary)));
+    }
+    if let Some(org) = &invite.organizer {
+        if org.name.trim().is_empty() {
+            lines.push(format!("ORGANIZER:mailto:{}", org.email));
+        } else {
+            lines.push(format!(
+                "ORGANIZER;CN={}:mailto:{}",
+                org.name.trim().replace(['"', ';', ':', ','], " "),
+                org.email
+            ));
+        }
+    }
+    let cn = me.name.trim().replace(['"', ';', ':', ','], " ");
+    if cn.is_empty() {
+        lines.push(format!(
+            "ATTENDEE;PARTSTAT={partstat}:mailto:{}",
+            me.email.trim()
+        ));
+    } else {
+        lines.push(format!(
+            "ATTENDEE;CN={cn};PARTSTAT={partstat}:mailto:{}",
+            me.email.trim()
+        ));
+    }
+    lines.push("END:VEVENT".to_string());
+    lines.push("END:VCALENDAR".to_string());
+    lines
+        .iter()
+        .map(|l| fold_line(l))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        + "\r\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INVITE: &str = "BEGIN:VCALENDAR\r\n\
+PRODID:-//Test//EN\r\n\
+VERSION:2.0\r\n\
+METHOD:REQUEST\r\n\
+BEGIN:VTIMEZONE\r\n\
+TZID:Asia/Taipei\r\n\
+END:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\n\
+UID:evt-123@webmaila.test\r\n\
+SEQUENCE:2\r\n\
+DTSTAMP:20261224T040000Z\r\n\
+DTSTART;TZID=Asia/Taipei:20261225T100000\r\n\
+DTEND;TZID=Asia/Taipei:20261225T110000\r\n\
+SUMMARY:產品會議\\, 第一季\\; 檢討\r\n\
+LOCATION:台北辦公室 3F\\, 會議室 A\r\n\
+DESCRIPTION:第一行\\n第二行，這是一段很長很長的說明文字用來測試折行處理是否正確還原\r\n 延續行內容\r\n\
+ORGANIZER;CN=李小華:mailto:hua.li@webmaila.test\r\n\
+ATTENDEE;CN=王小明;PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT:mailto:ming.wang@webmaila.test\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED;ROLE=OPT-PARTICIPANT:mailto:qiang.chen@webmaila.test\r\n\
+RRULE:FREQ=WEEKLY;COUNT=4\r\n\
+STATUS:CONFIRMED\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    #[test]
+    fn parses_invite_with_tzid_and_escapes() {
+        let inv = parse_calendar_invite(INVITE, Some("REQUEST")).unwrap();
+        assert_eq!(inv.uid, "evt-123@webmaila.test");
+        assert_eq!(inv.method, "REQUEST");
+        assert_eq!(inv.sequence, 2);
+        assert_eq!(inv.summary, "產品會議, 第一季; 檢討");
+        assert_eq!(inv.location, "台北辦公室 3F, 會議室 A");
+        assert_eq!(inv.dtstart, "2026-12-25T10:00:00");
+        assert_eq!(inv.dtend.as_deref(), Some("2026-12-25T11:00:00"));
+        assert_eq!(inv.timezone.as_deref(), Some("Asia/Taipei"));
+        assert!(!inv.all_day);
+        assert!(inv.description.contains("第一行\n第二行"));
+        assert!(inv.description.contains("延續行內容"));
+        let org = inv.organizer.unwrap();
+        assert_eq!(org.email, "hua.li@webmaila.test");
+        assert_eq!(org.name, "李小華");
+        assert_eq!(inv.attendees.len(), 2);
+        assert_eq!(inv.attendees[0].partstat, "NEEDS-ACTION");
+        assert_eq!(inv.attendees[1].role, "OPT-PARTICIPANT");
+        assert_eq!(inv.rrule.as_deref(), Some("FREQ=WEEKLY;COUNT=4"));
+        assert_eq!(inv.status, "CONFIRMED");
+    }
+
+    #[test]
+    fn parses_all_day_and_utc_and_cancel() {
+        let ics = "BEGIN:VCALENDAR\nMETHOD:CANCEL\nBEGIN:VEVENT\nUID:evt-9\nSEQUENCE:3\nDTSTART;VALUE=DATE:20261226\nDTEND;VALUE=DATE:20261227\nSUMMARY:全天活動\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.method, "CANCEL");
+        assert!(inv.all_day);
+        assert_eq!(inv.dtstart, "2026-12-26");
+        assert_eq!(inv.status, "CANCELLED");
+
+        let ics2 = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:evt-10\nDTSTART:20261225T020000Z\nSUMMARY:UTC 會議\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv2 = parse_calendar_invite(ics2, None).unwrap();
+        assert_eq!(inv2.dtstart, "2026-12-25T02:00:00Z");
+        assert_eq!(inv2.timezone.as_deref(), Some("UTC"));
+    }
+
+    #[test]
+    fn rejects_non_calendar() {
+        assert!(parse_calendar_invite("hello world", None).is_none());
+        assert!(parse_calendar_invite("BEGIN:VCALENDAR\nEND:VCALENDAR\n", None).is_none());
+    }
+
+    #[test]
+    fn rsvp_reply_round_trips() {
+        let inv = parse_calendar_invite(INVITE, Some("REQUEST")).unwrap();
+        let me = Contact::new("王小明", "ming.wang@webmaila.test");
+        let ics = build_rsvp_ics(&inv, &me, "ACCEPTED");
+        assert!(ics.contains("METHOD:REPLY"));
+        assert!(ics.contains("UID:evt-123@webmaila.test"));
+        assert!(ics.contains("SEQUENCE:2"));
+        assert!(ics.contains("PARTSTAT=ACCEPTED"));
+        assert!(ics.contains("DTSTART;TZID=Asia/Taipei:20261225T100000"));
+        let back = parse_calendar_invite(&ics, Some("REPLY")).unwrap();
+        assert_eq!(back.method, "REPLY");
+        assert_eq!(back.attendees[0].email, "ming.wang@webmaila.test");
+        assert_eq!(back.attendees[0].partstat, "ACCEPTED");
+        assert_eq!(back.organizer.unwrap().email, "hua.li@webmaila.test");
+    }
+}

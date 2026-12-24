@@ -17,7 +17,7 @@
     Settings,
     X
   } from '@lucide/svelte'
-  import type { ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport } from '@/lib/types'
+  import type { ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport, SyncStatus } from '@/lib/types'
   import { api } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
 
@@ -126,6 +126,7 @@
   let hasPassword = $state(false)
   let testResult = $state<{ imap: ProtocolCheck; smtp: ProtocolCheck } | null>(null)
   let syncResult = $state<SyncReport | null>(null)
+  let idleStatus = $state<SyncStatus | null>(null)
   let justSaved = $state(false)
 
   let form = $state<SettingsUpdate>({
@@ -138,6 +139,7 @@
     imapSecurity: 'tls',
     imapFolder: 'INBOX',
     syncLimit: 100,
+    autoSync: true,
     smtpHost: '',
     smtpPort: 465,
     smtpSecurity: 'tls'
@@ -168,6 +170,41 @@
 
   onMount(() => {
     void loadSettings()
+    void refreshIdleStatus()
+    const timer = setInterval(() => void refreshIdleStatus(), 5000)
+    return () => clearInterval(timer)
+  })
+
+  async function refreshIdleStatus() {
+    try {
+      idleStatus = await api.syncStatus()
+    } catch {
+      // status display is best-effort; keep the last known value
+    }
+  }
+
+  const idleStatusText = $derived.by(() => {
+    if (!idleStatus) return '正在查詢即時推播狀態…'
+    if (!idleStatus.enabled || idleStatus.state === 'disabled') return '即時推播已停用'
+    switch (idleStatus.state) {
+      case 'idle':
+        return `已連線即時推播（${idleStatus.folder || 'INBOX'}），新信會自動同步`
+      case 'syncing':
+        return '正在同步收信…'
+      case 'connecting':
+        return '正在連線即時推播…'
+      case 'backoff':
+        return '即時推播連線失敗，稍後自動重連'
+      default:
+        return `即時推播狀態：${idleStatus.state}`
+    }
+  })
+
+  const idleLastSyncText = $derived.by(() => {
+    if (!idleStatus?.lastSyncAt) return ''
+    const when = new Date(idleStatus.lastSyncAt)
+    if (Number.isNaN(when.getTime())) return ''
+    return `上次同步 ${when.toLocaleString()}${idleStatus.lastAdded > 0 ? `（新增 ${idleStatus.lastAdded} 封）` : ''}`
   })
 
   function hydrate(s: SettingsPublic) {
@@ -182,6 +219,7 @@
       imapSecurity: s.imapSecurity || 'tls',
       imapFolder: s.imapFolder || 'INBOX',
       syncLimit: Number(s.syncLimit) || 100,
+      autoSync: s.autoSync !== false,
       smtpHost: s.smtpHost ?? '',
       smtpPort: Number(s.smtpPort) || 465,
       smtpSecurity: s.smtpSecurity || 'tls'
@@ -212,6 +250,7 @@
       imapSecurity: form.imapSecurity,
       imapFolder: form.imapFolder.trim() || 'INBOX',
       syncLimit: Math.min(1000, Math.max(1, Number(form.syncLimit) || 100)),
+      autoSync: form.autoSync,
       smtpHost: form.smtpHost.trim(),
       smtpPort: Number(form.smtpPort) || 0,
       smtpSecurity: form.smtpSecurity
@@ -260,6 +299,7 @@
       hydrate(saved)
       justSaved = true
       await onSaved(saved)
+      void refreshIdleStatus()
       if (!options?.silent) {
         pushToast('帳號設定已儲存', 'success', imapReady && smtpReady ? 'IMAP 與 SMTP 設定已寫入 data/settings.json' : '已更新帳號顯示資訊')
       }
@@ -531,7 +571,34 @@
               <span class="label">每次同步最新封數</span>
               <input type="number" min="1" max="1000" bind:value={form.syncLimit} oninput={markDirty} placeholder="100" />
             </label>
+            <label class="field toggle-field">
+              <span class="label">即時推播同步（IMAP IDLE）</span>
+              <span class="toggle-row">
+                <button
+                  type="button"
+                  class="toggle"
+                  class:on={form.autoSync}
+                  role="switch"
+                  aria-checked={form.autoSync}
+                  aria-label="即時推播同步"
+                  onclick={() => {
+                    form.autoSync = !form.autoSync
+                    markDirty()
+                  }}
+                >
+                  <span class="toggle-knob"></span>
+                </button>
+                <span class="toggle-text">{form.autoSync ? '開啟：新信到達自動同步' : '關閉：只在手動同步時收信'}</span>
+              </span>
+            </label>
           </div>
+          <p class="card-note idle-status" class:ready={idleStatus?.state === 'idle'}>
+            <Inbox size={13} />
+            <span>
+              {idleStatusText}{#if idleLastSyncText} · {idleLastSyncText}{/if}
+              {#if idleStatus?.lastError}<br />最近錯誤：{idleStatus.lastError}{/if}
+            </span>
+          </p>
           <p class="card-note">
             <Inbox size={13} />
             使用 <code>BODY.PEEK[]</code> 下載，不會改動伺服器上的已讀狀態；已同步過的郵件以 Message-ID 去重，不會重複建立 Markdown 檔。
@@ -1381,5 +1448,54 @@
     .foot-right :global(.btn) {
       flex: 1;
     }
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 36px;
+  }
+
+  .toggle {
+    position: relative;
+    flex: none;
+    width: 42px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid rgba(20, 33, 26, 0.18);
+    border-radius: 999px;
+    background: rgba(20, 33, 26, 0.14);
+    cursor: pointer;
+    transition: background 0.16s var(--ease);
+  }
+
+  .toggle.on {
+    background: var(--forest, #2e6b4f);
+    border-color: transparent;
+  }
+
+  .toggle-knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+    transition: transform 0.16s var(--ease);
+  }
+
+  .toggle.on .toggle-knob {
+    transform: translateX(18px);
+  }
+
+  .toggle-text {
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .idle-status.ready {
+    color: var(--forest, #2e6b4f);
   }
 </style>
