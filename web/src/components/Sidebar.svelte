@@ -2,9 +2,12 @@
   import {
     Archive,
     AtSign,
+    ChevronRight,
     Copy,
     Database,
     FilePen,
+    Folder,
+    FolderOpen,
     Image as ImageIcon,
     Inbox,
     PanelLeftClose,
@@ -24,6 +27,7 @@
   import { pushToast } from '@/lib/toast.svelte'
   import { LABEL_COLORS, nextLabelColor } from '@/lib/labels'
   import { popover } from '@/lib/popover'
+  import { ancestorPaths, buildFolderTree, flattenFolderTree } from '@/lib/folderTree'
 
   interface Props {
     folders: FolderInfo[]
@@ -117,6 +121,53 @@
       }
     })
   )
+
+  const customFolders = $derived(folders.filter((f) => f.custom))
+  // Only selectable folders get an icon in the collapsed rail; the
+  // expanded sidebar renders the full hierarchy tree.
+  const railFolders = $derived(customFolders.filter((f) => f.selectable !== false))
+  const folderTree = $derived(buildFolderTree(customFolders))
+
+  const TREE_COLLAPSED_KEY = 'webmaila.folderTree.collapsed'
+  function loadCollapsedPaths(): Set<string> {
+    try {
+      const raw = localStorage.getItem(TREE_COLLAPSED_KEY)
+      const arr = raw ? (JSON.parse(raw) as unknown) : []
+      return new Set(Array.isArray(arr) ? arr.filter((v) => typeof v === 'string') : [])
+    } catch {
+      return new Set()
+    }
+  }
+  let collapsedPaths = $state<Set<string>>(loadCollapsedPaths())
+  const treeRows = $derived(flattenFolderTree(folderTree, collapsedPaths))
+
+  function toggleTreeNode(path: string) {
+    const next = new Set(collapsedPaths)
+    if (next.has(path)) next.delete(path)
+    else next.add(path)
+    collapsedPaths = next
+    try {
+      localStorage.setItem(TREE_COLLAPSED_KEY, JSON.stringify([...next]))
+    } catch {
+      // storage unavailable: expansion just won't persist
+    }
+  }
+
+  // Always reveal the folder currently being viewed.
+  $effect(() => {
+    const active = customFolders.find((f) => f.id === activeFolder)
+    const ancestors = ancestorPaths(active)
+    if (ancestors.some((a) => collapsedPaths.has(a))) {
+      const next = new Set(collapsedPaths)
+      for (const a of ancestors) next.delete(a)
+      collapsedPaths = next
+      try {
+        localStorage.setItem(TREE_COLLAPSED_KEY, JSON.stringify([...next]))
+      } catch {
+        // ignore
+      }
+    }
+  })
 
   let copied = $state(false)
 
@@ -262,6 +313,91 @@
         </li>
       {/each}
     </ul>
+
+    {#if customFolders.length > 0}
+      <div class="side-section-label">伺服器資料夾</div>
+      {#if collapsed}
+        <!-- Icon rail: hierarchy cannot be drawn at 64px, so list the
+             selectable folders flat; the tooltip carries the full path
+             so same-named leaves stay distinguishable. -->
+        <ul class="nav-list">
+          {#each railFolders as folder (folder.id)}
+            {@const active = !activeLabel && activeFolder === folder.id}
+            <li>
+              <button
+                class="nav-item"
+                class:active
+                onclick={() => pickFolder(folder.id)}
+                title={`${folder.imapName ?? folder.name ?? folder.id}：${folder.unread} 封未讀 · 共 ${folder.total} 封`}
+                aria-label={`資料夾 ${folder.imapName ?? folder.name ?? folder.id}`}
+                aria-current={active ? 'page' : undefined}
+              >
+                <Folder size={17} strokeWidth={active ? 2.25 : 1.9} class="nav-icon" />
+                <span class="nav-label">{folder.name ?? folder.imapName ?? folder.id}</span>
+                {#if folder.unread > 0}
+                  <span class="nav-count">{folder.unread}</span>
+                {/if}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <ul class="nav-list folder-tree" role="tree" aria-label="伺服器資料夾樹">
+          {#each treeRows as row (row.node.path)}
+            {@const node = row.node}
+            {@const active = !activeLabel && node.folderId !== null && activeFolder === node.folderId}
+            {@const badge = !row.expanded && row.hasChildren ? node.subtreeUnread : node.unread}
+            <li role="treeitem" aria-expanded={row.hasChildren ? row.expanded : undefined} aria-selected={active}>
+              <div
+                class="tree-row"
+                class:active
+                class:intermediate={!node.selectable}
+                style:padding-left="{4 + node.depth * 15}px"
+              >
+                {#if row.hasChildren}
+                  <button
+                    type="button"
+                    class="tree-toggle"
+                    class:expanded={row.expanded}
+                    onclick={() => toggleTreeNode(node.path)}
+                    title={row.expanded ? `收合「${node.path}」` : `展開「${node.path}」`}
+                    aria-label={row.expanded ? `收合 ${node.path}` : `展開 ${node.path}`}
+                    aria-expanded={row.expanded}
+                  >
+                    <ChevronRight size={13} strokeWidth={2.4} />
+                  </button>
+                {:else}
+                  <span class="tree-toggle-spacer"></span>
+                {/if}
+                <button
+                  type="button"
+                  class="tree-item"
+                  onclick={() => {
+                    if (node.selectable && node.folderId) pickFolder(node.folderId)
+                    else if (row.hasChildren) toggleTreeNode(node.path)
+                  }}
+                  title={node.selectable
+                    ? `${node.path}：${node.unread} 封未讀 · 共 ${node.total} 封`
+                    : `${node.path}（上層資料夾，未同步或不可選取，點擊展開/收合）`}
+                  aria-label={`資料夾 ${node.path}`}
+                  aria-current={active ? 'page' : undefined}
+                >
+                  {#if row.hasChildren && row.expanded}
+                    <FolderOpen size={16} strokeWidth={active ? 2.25 : 1.9} class="nav-icon" />
+                  {:else}
+                    <Folder size={16} strokeWidth={active ? 2.25 : 1.9} class="nav-icon" />
+                  {/if}
+                  <span class="nav-label">{node.name}</span>
+                  {#if badge > 0}
+                    <span class="nav-count" title={!row.expanded && row.hasChildren ? `含子資料夾共 ${badge} 封未讀` : undefined}>{badge}</span>
+                  {/if}
+                </button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
 
     <div class="side-divider"></div>
 
@@ -653,6 +789,96 @@
   .nav-item.active .nav-count.total {
     color: var(--ink-2);
     background: rgba(20, 33, 26, 0.09);
+  }
+
+  .tree-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 36px;
+    padding-right: 6px;
+    border-radius: 11px;
+    color: rgba(244, 238, 226, 0.74);
+    transition:
+      background-color 0.16s var(--ease),
+      color 0.16s var(--ease);
+  }
+
+  .tree-row:hover {
+    background: rgba(255, 255, 255, 0.075);
+    color: #fffaf0;
+  }
+
+  .tree-row.active {
+    background: linear-gradient(180deg, #fbf7ee 0%, #f1eadc 100%);
+    color: #16281f;
+    box-shadow:
+      0 10px 20px -12px rgba(0, 0, 0, 0.55),
+      inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  }
+
+  .tree-row.intermediate {
+    color: rgba(244, 238, 226, 0.48);
+  }
+
+  .tree-row.intermediate .tree-item {
+    font-weight: 550;
+  }
+
+  .tree-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 22px;
+    flex: none;
+    border-radius: 6px;
+    color: inherit;
+    opacity: 0.75;
+    transition: transform 0.15s var(--ease), background-color 0.14s var(--ease);
+  }
+
+  .tree-toggle:hover {
+    background: rgba(255, 255, 255, 0.12);
+    opacity: 1;
+  }
+
+  .tree-toggle.expanded {
+    transform: rotate(90deg);
+  }
+
+  .tree-toggle-spacer {
+    width: 18px;
+    flex: none;
+  }
+
+  .tree-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0 4px;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.005em;
+    text-align: left;
+    color: inherit;
+  }
+
+  .tree-row.active .tree-item {
+    font-weight: 750;
+  }
+
+  .tree-row.active :global(.nav-icon) {
+    opacity: 1;
+    color: var(--forest);
+  }
+
+  .tree-row.active .nav-count {
+    color: #fff8ef;
+    background: var(--ember);
   }
 
   .label-dot {

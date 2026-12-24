@@ -303,6 +303,12 @@
       case 'all':
         return '所有郵件'
       default:
+        // Custom server folder: show the leaf name of imap:<path>.
+        if (id.startsWith('imap:')) {
+          const path = id.slice(5)
+          const parts = path.split(/[/.]/).filter(Boolean)
+          return parts[parts.length - 1] ?? path
+        }
         return id
     }
   }

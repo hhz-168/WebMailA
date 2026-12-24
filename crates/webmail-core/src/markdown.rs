@@ -309,6 +309,14 @@ pub fn render_email_markdown(email: &Email) -> String {
     if let Some(imap_folder) = &email.imap_folder {
         out.push_str(&format!("imap_folder: {}\n", yaml_string(imap_folder)));
     }
+    if !email.imap_locations.is_empty() {
+        if let Ok(json) = serde_json::to_string(&email.imap_locations) {
+            out.push_str(&format!("imap_locations: {json}\n"));
+        }
+    }
+    if email.remote_deleted {
+        out.push_str("remote_deleted: true\n");
+    }
     if let Some(raw_sha256) = &email.raw_sha256 {
         out.push_str(&format!("raw_sha256: {}\n", yaml_string(raw_sha256)));
     }

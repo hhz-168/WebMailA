@@ -24,6 +24,11 @@ pub struct AccountSettings {
     /// tls | starttls | none
     pub imap_security: String,
     pub imap_folder: String,
+    /// Server folders selected for sync (wire names). Empty = legacy
+    /// single-folder settings; `sync_folders()` then falls back to
+    /// `imap_folder` so old settings keep behaving exactly as before.
+    #[serde(default)]
+    pub imap_folders: Vec<String>,
     pub sync_limit: u32,
     /// Watch the IMAP folder with IDLE and sync automatically on new mail.
     #[serde(default = "default_auto_sync")]
@@ -45,6 +50,7 @@ impl Default for AccountSettings {
             imap_port: DEFAULT_IMAP_PORT,
             imap_security: "tls".to_string(),
             imap_folder: DEFAULT_IMAP_FOLDER.to_string(),
+            imap_folders: Vec::new(),
             sync_limit: DEFAULT_SYNC_LIMIT,
             auto_sync: true,
             smtp_host: String::new(),
@@ -72,6 +78,24 @@ impl AccountSettings {
         }
     }
 
+    /// Folders to sync: the checked list when present, else the legacy
+    /// single folder. INBOX is always first (IDLE priority).
+    pub fn sync_folders(&self) -> Vec<String> {
+        let mut folders: Vec<String> = Vec::new();
+        for name in &self.imap_folders {
+            let name = name.trim();
+            if !name.is_empty() && !folders.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                folders.push(name.to_string());
+            }
+        }
+        if folders.is_empty() {
+            let folder = self.imap_folder.trim();
+            folders.push(if folder.is_empty() { DEFAULT_IMAP_FOLDER.to_string() } else { folder.to_string() });
+        }
+        folders.sort_by_key(|f| if f.eq_ignore_ascii_case("INBOX") { 0 } else { 1 });
+        folders
+    }
+
     pub fn display_name(&self) -> String {
         let name = self.name.trim();
         if !name.is_empty() {
@@ -93,6 +117,17 @@ impl AccountSettings {
         if self.imap_folder.is_empty() {
             self.imap_folder = DEFAULT_IMAP_FOLDER.to_string();
         }
+        let mut seen: Vec<String> = Vec::new();
+        self.imap_folders.retain(|name| {
+            let name = name.trim().to_string();
+            if name.is_empty() || seen.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
+                false
+            } else {
+                seen.push(name);
+                true
+            }
+        });
+        self.imap_folders = seen;
         if self.imap_port == 0 {
             self.imap_port = DEFAULT_IMAP_PORT;
         }
@@ -136,6 +171,9 @@ impl AccountSettings {
         next.imap_port = update.imap_port;
         next.imap_security = update.imap_security.clone();
         next.imap_folder = update.imap_folder.clone();
+        // An empty list from an older client means "keep the legacy single
+        // folder" — normalized() + sync_folders() handle the fallback.
+        next.imap_folders = update.imap_folders.clone();
         next.sync_limit = update.sync_limit;
         next.auto_sync = update.auto_sync;
         next.smtp_host = update.smtp_host.clone();
@@ -170,6 +208,11 @@ pub struct PublicSettings {
     pub imap_port: u16,
     pub imap_security: String,
     pub imap_folder: String,
+    /// Server folders selected for sync (wire names). Empty = legacy
+    /// single-folder settings; `sync_folders()` then falls back to
+    /// `imap_folder` so old settings keep behaving exactly as before.
+    #[serde(default)]
+    pub imap_folders: Vec<String>,
     pub sync_limit: u32,
     pub auto_sync: bool,
     pub smtp_host: String,
@@ -190,6 +233,7 @@ impl From<&AccountSettings> for PublicSettings {
             imap_port: s.imap_port,
             imap_security: s.imap_security.clone(),
             imap_folder: s.imap_folder.clone(),
+            imap_folders: s.sync_folders(),
             sync_limit: s.sync_limit,
             auto_sync: s.auto_sync,
             smtp_host: s.smtp_host.clone(),
@@ -213,6 +257,11 @@ pub struct SettingsUpdate {
     pub imap_port: u16,
     pub imap_security: String,
     pub imap_folder: String,
+    /// Server folders selected for sync (wire names). Empty = legacy
+    /// single-folder settings; `sync_folders()` then falls back to
+    /// `imap_folder` so old settings keep behaving exactly as before.
+    #[serde(default)]
+    pub imap_folders: Vec<String>,
     pub sync_limit: u32,
     #[serde(default = "default_auto_sync")]
     pub auto_sync: bool,
@@ -233,6 +282,7 @@ impl Default for SettingsUpdate {
             imap_port: base.imap_port,
             imap_security: base.imap_security,
             imap_folder: base.imap_folder,
+            imap_folders: base.imap_folders,
             sync_limit: base.sync_limit,
             auto_sync: base.auto_sync,
             smtp_host: base.smtp_host,

@@ -1,24 +1,27 @@
-//! IMAP IDLE watcher: keeps a long-lived IMAP connection in IDLE state and runs the
-//! regular mailbox sync whenever the server reports a change, so new mail lands in the
-//! Markdown vault within seconds instead of waiting for a manual sync.
+//! IMAP IDLE watchers: one long-lived IDLE connection per synced folder
+//! (capped), running the regular sync whenever the server reports a change,
+//! so new mail lands in the Markdown vault within seconds.
 //!
 //! Design notes:
-//! - One background thread per process, started by the server layer (`build_router`),
-//!   so both the standalone web server and the Tauri desktop backend get push sync.
-//! - The IDLE wait uses a short read timeout (keepalive disabled) so the thread wakes
-//!   up periodically and can notice settings changes (account / host / folder /
-//!   password / autoSync toggle) without needing to interrupt a blocked socket read.
-//!   Each wake-up that times out simply re-issues IDLE, which also satisfies the
-//!   RFC 2177 advice to refresh IDLE at least every 29 minutes.
-//! - Syncs triggered here and manual `POST /api/sync` share one mutex through
-//!   [`SyncCoordinator`]: manual sync waits its turn, IDLE-triggered sync skips and
-//!   retries on the next wake-up if a sync is already running.
-//! - Connection / login failures retry with exponential backoff (5s doubling to a
-//!   5-minute cap). If a server does not support IDLE, the wait fails (or the imap
-//!   crate panics on the tagged NO response, which we catch) and the reconnect loop
-//!   degrades to periodic polling via the initial sync on each reconnect.
+//! - A supervisor thread (started by the server layer, so web + Tauri both
+//!   get push sync) watches settings; on any connection-relevant change it
+//!   bumps an epoch and respawns the per-folder watcher threads, which exit
+//!   on their next wake-up when their epoch is stale.
+//! - At most [`MAX_IDLE_FOLDERS`] folders get an IDLE connection (INBOX
+//!   first, then the checked order — Gmail allows ~15 simultaneous
+//!   connections per account, other clients included, so 5 is a safe cap).
+//!   Remaining checked folders are polled every [`POLL_INTERVAL`].
+//! - Syncs share one mutex through [`SyncCoordinator`]: manual sync waits
+//!   its turn, watcher-triggered syncs skip and retry on the next wake-up
+//!   if a sync is already running.
+//! - The IDLE wait uses a short read timeout (keepalive disabled) so
+//!   threads wake periodically to notice epoch changes; re-issuing IDLE
+//!   also satisfies the RFC 2177 refresh advice.
+//! - Connection failures retry with exponential backoff (5s → 5min cap).
+//!   Servers without IDLE degrade to reconnect-polling via the initial
+//!   sync on each reconnect.
 
-use crate::mailio::{connect_imap, sync_mailbox, SyncReport};
+use crate::mailio::{connect_imap, sync_folders, sync_mailbox, SyncReport};
 use crate::settings::AccountSettings;
 use crate::store::Store;
 use chrono::Utc;
@@ -29,25 +32,42 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How long one IDLE wait blocks before waking to re-check settings / pending syncs.
+/// How long one IDLE wait blocks before waking to re-check epoch / pending.
 const IDLE_WAKE_INTERVAL: Duration = Duration::from_secs(5);
-/// Poll cadence while disabled or unconfigured.
-const DISABLED_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const BACKOFF_START: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Simultaneous IDLE connections cap (see module docs).
+pub const MAX_IDLE_FOLDERS: usize = 5;
+/// Poll cadence for checked folders beyond the IDLE cap.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Per-folder watcher state inside [`SyncStatus`].
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderSyncStatus {
+    pub folder: String,
+    /// disabled | connecting | idle | syncing | backoff | polling | error
+    pub state: String,
+    /// idle | poll
+    pub mode: String,
+    pub last_sync_at: Option<String>,
+    pub last_added: usize,
+    pub last_error: Option<String>,
+}
 
 /// Snapshot of the watcher / sync state, returned by `GET /api/sync/status`.
+/// Flat fields mirror the primary folder for older clients; `folders` is
+/// the full per-folder breakdown.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
-    /// autoSync is on and IMAP is configured.
     pub enabled: bool,
-    /// disabled | connecting | idle | syncing | backoff | error
     pub state: String,
     pub folder: String,
     pub last_sync_at: Option<String>,
     pub last_added: usize,
     pub last_error: Option<String>,
+    pub folders: Vec<FolderSyncStatus>,
 }
 
 impl Default for SyncStatus {
@@ -59,15 +79,17 @@ impl Default for SyncStatus {
             last_sync_at: None,
             last_added: 0,
             last_error: None,
+            folders: Vec::new(),
         }
     }
 }
 
-/// Shared coordination point between the IDLE watcher thread and manual sync requests.
+/// Shared coordination point between watcher threads and manual sync.
 pub struct SyncCoordinator {
     status: Mutex<SyncStatus>,
     sync_lock: Mutex<()>,
     generation: AtomicU64,
+    epoch: AtomicU64,
     started: AtomicBool,
 }
 
@@ -83,6 +105,7 @@ impl SyncCoordinator {
             status: Mutex::new(SyncStatus::default()),
             sync_lock: Mutex::new(()),
             generation: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             started: AtomicBool::new(false),
         }
     }
@@ -91,8 +114,7 @@ impl SyncCoordinator {
         self.status.lock().unwrap().clone()
     }
 
-    /// Bump the generation so the watcher drops its current IDLE connection and
-    /// reconnects with fresh settings. Called after settings are saved.
+    /// Bump the generation so watchers reconnect with fresh settings.
     pub fn notify_settings_changed(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -101,86 +123,198 @@ impl SyncCoordinator {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn set_state(&self, enabled: bool, state: &str, folder: &str) {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn set_overall(&self, enabled: bool, state: &str, folders: &[String]) {
         let mut status = self.status.lock().unwrap();
         status.enabled = enabled;
         status.state = state.to_string();
-        if !folder.is_empty() {
-            status.folder = folder.to_string();
+        if let Some(first) = folders.first() {
+            status.folder = first.clone();
+        }
+        // Prune per-folder entries that are no longer checked.
+        status
+            .folders
+            .retain(|f| folders.iter().any(|name| name.eq_ignore_ascii_case(&f.folder)));
+        for (idx, folder) in folders.iter().enumerate() {
+            if !status
+                .folders
+                .iter()
+                .any(|f| f.folder.eq_ignore_ascii_case(folder))
+            {
+                status.folders.push(FolderSyncStatus {
+                    folder: folder.clone(),
+                    state: if enabled { "connecting".to_string() } else { "disabled".to_string() },
+                    mode: if idx < MAX_IDLE_FOLDERS { "idle" } else { "poll" }.to_string(),
+                    last_sync_at: None,
+                    last_added: 0,
+                    last_error: None,
+                });
+            }
+        }
+        // Keep the checked order.
+        status.folders.sort_by_key(|f| {
+            folders
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&f.folder))
+                .unwrap_or(usize::MAX)
+        });
+        for (idx, entry) in status.folders.iter_mut().enumerate() {
+            entry.mode = if idx < MAX_IDLE_FOLDERS { "idle" } else { "poll" }.to_string();
+            if !enabled {
+                entry.state = "disabled".to_string();
+            }
         }
     }
 
-    fn record_sync_ok(&self, report: &SyncReport) {
+    fn set_folder_state(&self, folder: &str, state: &str) {
+        let mut status = self.status.lock().unwrap();
+        if let Some(entry) = status
+            .folders
+            .iter_mut()
+            .find(|f| f.folder.eq_ignore_ascii_case(folder))
+        {
+            entry.state = state.to_string();
+        }
+        // Aggregate: syncing wins, then idle/connecting, then backoff.
+        if status.enabled {
+            status.state = if status.folders.iter().any(|f| f.state == "syncing") {
+                "syncing".to_string()
+            } else if status
+                .folders
+                .iter()
+                .any(|f| matches!(f.state.as_str(), "idle" | "polling"))
+            {
+                "idle".to_string()
+            } else if status.folders.iter().any(|f| f.state == "connecting") {
+                "connecting".to_string()
+            } else if status.folders.iter().any(|f| f.state == "backoff") {
+                "backoff".to_string()
+            } else {
+                status.state.clone()
+            };
+        }
+    }
+
+    fn record_report(&self, report: &SyncReport) {
         let mut status = self.status.lock().unwrap();
         status.last_sync_at = Some(Utc::now().to_rfc3339());
         status.last_added = report.added;
-        status.folder = report.folder.clone();
-        status.last_error = None;
+        if report.errors.is_empty() {
+            status.last_error = None;
+        } else {
+            status.last_error = Some(report.errors.join("；"));
+        }
+        for folder_report in &report.folders {
+            if let Some(entry) = status
+                .folders
+                .iter_mut()
+                .find(|f| f.folder.eq_ignore_ascii_case(&folder_report.folder))
+            {
+                entry.last_sync_at = Some(Utc::now().to_rfc3339());
+                entry.last_added = folder_report.added;
+                entry.last_error = if folder_report.errors.is_empty() {
+                    None
+                } else {
+                    Some(folder_report.errors.join("；"))
+                };
+            }
+        }
     }
 
-    fn record_sync_err(&self, message: &str) {
+    fn record_error(&self, folder: Option<&str>, message: &str) {
         let mut status = self.status.lock().unwrap();
         status.last_error = Some(message.to_string());
-    }
-
-    /// Manual sync: waits for any in-flight sync to finish, then runs.
-    pub fn run_sync_blocking(&self, store: &Store, settings: &AccountSettings) -> Result<SyncReport, String> {
-        let _guard = self.sync_lock.lock().unwrap();
-        self.run_sync_locked(store, settings)
-    }
-
-    /// IDLE-triggered sync: returns `None` when another sync is already running;
-    /// the caller keeps a pending flag and retries on the next wake-up.
-    fn try_run_sync(&self, store: &Store, settings: &AccountSettings) -> Option<Result<SyncReport, String>> {
-        let _guard = self.sync_lock.try_lock().ok()?;
-        Some(self.run_sync_locked(store, settings))
-    }
-
-    fn run_sync_locked(&self, store: &Store, settings: &AccountSettings) -> Result<SyncReport, String> {
-        let folder = folder_of(settings);
-        let was_enabled = self.status.lock().unwrap().enabled;
-        self.set_state(was_enabled, "syncing", &folder);
-        let result = sync_mailbox(store, settings);
-        match &result {
-            Ok(report) => self.record_sync_ok(report),
-            Err(message) => self.record_sync_err(message),
+        if let Some(folder) = folder {
+            if let Some(entry) = status
+                .folders
+                .iter_mut()
+                .find(|f| f.folder.eq_ignore_ascii_case(folder))
+            {
+                entry.last_error = Some(message.to_string());
+            }
         }
-        // Restore a resting state; the watcher corrects it on its next cycle anyway.
-        self.set_state(was_enabled, if was_enabled { "idle" } else { "disabled" }, &folder);
+    }
+
+    /// Manual sync (all checked folders): waits for in-flight syncs.
+    pub fn run_sync_blocking(
+        &self,
+        store: &Store,
+        settings: &AccountSettings,
+    ) -> Result<SyncReport, String> {
+        let _guard = self.sync_lock.lock().unwrap();
+        self.run_sync_locked(store, settings, None)
+    }
+
+    /// Watcher-triggered sync of specific folders; `None` when another sync
+    /// is already running (caller retries on the next wake-up).
+    fn try_run_sync_folders(
+        &self,
+        store: &Store,
+        settings: &AccountSettings,
+        folders: &[String],
+    ) -> Option<Result<SyncReport, String>> {
+        let _guard = self.sync_lock.try_lock().ok()?;
+        Some(self.run_sync_locked(store, settings, Some(folders)))
+    }
+
+    fn run_sync_locked(
+        &self,
+        store: &Store,
+        settings: &AccountSettings,
+        only: Option<&[String]>,
+    ) -> Result<SyncReport, String> {
+        let targets: Vec<String> = match only {
+            Some(folders) => folders.to_vec(),
+            None => settings.sync_folders(),
+        };
+        for folder in &targets {
+            self.set_folder_state(folder, "syncing");
+        }
+        let result = match only {
+            Some(folders) => sync_folders(store, settings, Some(folders)),
+            None => sync_mailbox(store, settings),
+        };
+        match &result {
+            Ok(report) => {
+                self.record_report(report);
+                for folder in &targets {
+                    self.set_folder_state(folder, "idle");
+                }
+            }
+            Err(message) => {
+                self.record_error(targets.first().map(|s| s.as_str()), message);
+                for folder in &targets {
+                    self.set_folder_state(folder, "backoff");
+                }
+            }
+        }
         result
     }
 
-    /// Start the watcher thread (idempotent; later calls are no-ops).
+    /// Start the supervisor thread (idempotent; later calls are no-ops).
     pub fn start(self: &Arc<Self>, store: Arc<Store>) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
         let coordinator = self.clone();
         std::thread::Builder::new()
-            .name("webmaila-imap-idle".to_string())
-            .spawn(move || watcher_loop(&coordinator, &store))
+            .name("webmaila-imap-supervisor".to_string())
+            .spawn(move || supervisor_loop(&coordinator, &store))
             .ok();
     }
 }
 
-fn folder_of(settings: &AccountSettings) -> String {
-    let folder = settings.imap_folder.trim();
-    if folder.is_empty() {
-        "INBOX".to_string()
-    } else {
-        folder.to_string()
-    }
-}
-
-/// The subset of settings that decides where/how the watcher connects. Any change
-/// means the current IDLE session must be dropped and rebuilt.
+/// The subset of settings that decides where/how watchers connect.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct WatchKey {
     auto_sync: bool,
     host: String,
     port: u16,
     security: String,
-    folder: String,
+    folders: Vec<String>,
     username: String,
     password: String,
     sync_limit: u32,
@@ -193,7 +327,7 @@ impl From<&AccountSettings> for WatchKey {
             host: s.imap_host.trim().to_string(),
             port: s.imap_port,
             security: s.imap_security.clone(),
-            folder: folder_of(s),
+            folders: s.sync_folders(),
             username: s.login_username(),
             password: s.password.clone(),
             sync_limit: s.sync_limit,
@@ -205,109 +339,167 @@ fn next_backoff(current: Duration) -> Duration {
     (current * 2).min(BACKOFF_MAX)
 }
 
-enum SessionEnd {
-    /// Settings changed while connected; reconnect immediately with the new ones.
-    SettingsChanged,
-}
-
-fn watcher_loop(coordinator: &SyncCoordinator, store: &Store) {
-    let mut backoff = BACKOFF_START;
+fn supervisor_loop(coordinator: &Arc<SyncCoordinator>, store: &Arc<Store>) {
+    let mut current: Option<(WatchKey, u64)> = None;
     loop {
         let settings = store.settings();
         let key = WatchKey::from(&settings);
         let generation = coordinator.generation();
-
-        if !settings.auto_sync || !settings.imap_configured() || settings.password.is_empty() {
-            coordinator.set_state(false, "disabled", &key.folder);
-            sleep_unless_changed(store, coordinator, &key, generation, DISABLED_POLL_INTERVAL);
-            continue;
-        }
-
-        coordinator.set_state(true, "connecting", &key.folder);
-        match run_session(coordinator, store, &settings, &key, generation, &mut backoff) {
-            Ok(SessionEnd::SettingsChanged) => {
-                backoff = BACKOFF_START;
+        let changed = current
+            .as_ref()
+            .map(|(k, g)| k != &key || *g != generation)
+            .unwrap_or(true);
+        if changed {
+            current = Some((key.clone(), generation));
+            let epoch = coordinator.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            let enabled =
+                settings.auto_sync && settings.imap_configured() && !settings.password.is_empty();
+            coordinator.set_overall(enabled, if enabled { "connecting" } else { "disabled" }, &key.folders);
+            if enabled {
+                let (idle_folders, poll_folders) = split_watch_folders(&key.folders);
+                for folder in idle_folders {
+                    let coordinator = coordinator.clone();
+                    let store = store.clone();
+                    std::thread::Builder::new()
+                        .name(format!("webmaila-idle-{folder}"))
+                        .spawn(move || idle_folder_loop(&coordinator, &store, &folder, epoch))
+                        .ok();
+                }
+                if !poll_folders.is_empty() {
+                    let coordinator = coordinator.clone();
+                    let store = store.clone();
+                    std::thread::Builder::new()
+                        .name("webmaila-imap-poll".to_string())
+                        .spawn(move || poll_loop(&coordinator, &store, &poll_folders, epoch))
+                        .ok();
+                }
             }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// First MAX_IDLE_FOLDERS get IDLE connections; the rest are polled.
+fn split_watch_folders(folders: &[String]) -> (Vec<String>, Vec<String>) {
+    let idle = folders.iter().take(MAX_IDLE_FOLDERS).cloned().collect();
+    let poll = folders.iter().skip(MAX_IDLE_FOLDERS).cloned().collect();
+    (idle, poll)
+}
+
+fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], epoch: u64) {
+    // Catch up once, then on the poll cadence.
+    let mut first = true;
+    loop {
+        if coordinator.epoch() != epoch {
+            return;
+        }
+        if first {
+            first = false;
+        } else {
+            let mut slept = Duration::ZERO;
+            while slept < POLL_INTERVAL {
+                if coordinator.epoch() != epoch {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                slept += Duration::from_secs(1);
+            }
+        }
+        if coordinator.epoch() != epoch {
+            return;
+        }
+        let settings = store.settings();
+        for folder in folders {
+            coordinator.set_folder_state(folder, "polling");
+        }
+        match coordinator.try_run_sync_folders(store, &settings, folders) {
+            Some(Ok(_)) => {
+                for folder in folders {
+                    coordinator.set_folder_state(folder, "polling");
+                }
+            }
+            Some(Err(message)) => {
+                coordinator.record_error(folders.first().map(|s| s.as_str()), &message);
+                for folder in folders {
+                    coordinator.set_folder_state(folder, "backoff");
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, epoch: u64) {
+    let mut backoff = BACKOFF_START;
+    loop {
+        if coordinator.epoch() != epoch {
+            return;
+        }
+        let settings = store.settings();
+        coordinator.set_folder_state(folder, "connecting");
+        match run_idle_session(coordinator, store, &settings, folder, epoch, &mut backoff) {
+            Ok(()) => return, // epoch changed
             Err(message) => {
-                coordinator.record_sync_err(&message);
-                coordinator.set_state(true, "backoff", &key.folder);
-                eprintln!("[webmaila] IMAP IDLE 連線失敗，{} 秒後重連：{message}", backoff.as_secs());
-                sleep_unless_changed(store, coordinator, &key, generation, backoff);
+                if coordinator.epoch() != epoch {
+                    return;
+                }
+                coordinator.record_error(Some(folder), &message);
+                coordinator.set_folder_state(folder, "backoff");
+                eprintln!(
+                    "[webmaila] IMAP IDLE（{folder}）連線失敗，{} 秒後重連：{message}",
+                    backoff.as_secs()
+                );
+                let mut slept = Duration::ZERO;
+                while slept < backoff {
+                    if coordinator.epoch() != epoch {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    slept += Duration::from_millis(500);
+                }
                 backoff = next_backoff(backoff);
             }
         }
     }
 }
 
-/// Sleep up to `total`, waking early when settings (or the generation) change.
-fn sleep_unless_changed(
-    store: &Store,
-    coordinator: &SyncCoordinator,
-    key: &WatchKey,
-    generation: u64,
-    total: Duration,
-) {
-    let step = Duration::from_millis(500);
-    let mut slept = Duration::ZERO;
-    while slept < total {
-        if coordinator.generation() != generation {
-            return;
-        }
-        if WatchKey::from(&store.settings()) != *key {
-            return;
-        }
-        let nap = step.min(total - slept);
-        std::thread::sleep(nap);
-        slept += nap;
-    }
-}
-
-fn settings_changed(store: &Store, coordinator: &SyncCoordinator, key: &WatchKey, generation: u64) -> bool {
-    coordinator.generation() != generation || WatchKey::from(&store.settings()) != *key
-}
-
-fn run_session(
+fn run_idle_session(
     coordinator: &SyncCoordinator,
     store: &Store,
     settings: &AccountSettings,
-    key: &WatchKey,
-    generation: u64,
+    folder: &str,
+    epoch: u64,
     backoff: &mut Duration,
-) -> Result<SessionEnd, String> {
-    // Catch up on mail that arrived while we were offline / disabled.
+) -> Result<(), String> {
+    // Catch up on mail that arrived while offline / disabled.
+    let folders = vec![folder.to_string()];
     let mut pending_sync = false;
-    match coordinator.try_run_sync(store, settings) {
+    match coordinator.try_run_sync_folders(store, settings, &folders) {
         Some(Ok(_)) => {}
         Some(Err(message)) => return Err(message),
         None => pending_sync = true,
     }
-    if settings_changed(store, coordinator, key, generation) {
-        return Ok(SessionEnd::SettingsChanged);
+    if coordinator.epoch() != epoch {
+        return Ok(());
     }
 
     let mut session = connect_imap(settings)?;
     session
-        .select(&key.folder)
-        .map_err(|e| format!("無法開啟 IMAP 資料夾「{}」：{e}", key.folder))?;
-    // Connected and watching: reset the reconnect backoff.
+        .select(folder)
+        .map_err(|e| format!("無法開啟 IMAP 資料夾「{folder}」：{e}"))?;
     *backoff = BACKOFF_START;
-    coordinator.set_state(true, "idle", &key.folder);
-    {
-        let mut status = coordinator.status.lock().unwrap();
-        status.last_error = None;
-    }
+    coordinator.set_folder_state(folder, "idle");
 
     loop {
-        if settings_changed(store, coordinator, key, generation) {
+        if coordinator.epoch() != epoch {
             let _ = session.logout();
-            return Ok(SessionEnd::SettingsChanged);
+            return Ok(());
         }
-
         if pending_sync {
-            match coordinator.try_run_sync(store, settings) {
+            match coordinator.try_run_sync_folders(store, settings, &folders) {
                 Some(Ok(_)) => {
                     pending_sync = false;
-                    coordinator.set_state(true, "idle", &key.folder);
+                    coordinator.set_folder_state(folder, "idle");
                 }
                 Some(Err(message)) => {
                     let _ = session.logout();
@@ -315,26 +507,21 @@ fn run_session(
                 }
                 None => {}
             }
-            if settings_changed(store, coordinator, key, generation) {
+            if coordinator.epoch() != epoch {
                 let _ = session.logout();
-                return Ok(SessionEnd::SettingsChanged);
+                return Ok(());
             }
         }
 
-        // One IDLE wait. The handle's Drop sends DONE, so scope it tightly: after a
-        // mailbox change we sync on a separate connection, then re-enter IDLE here.
         let outcome = {
             let mut handle = session.idle();
             handle.timeout(IDLE_WAKE_INTERVAL);
             handle.keepalive(false);
-            // The imap crate panics (unreachable!) if the server rejects IDLE with a
-            // tagged NO/BAD instead of a continuation; treat that as a plain error so
-            // the watcher backs off and retries instead of dying.
             match catch_unwind(AssertUnwindSafe(|| handle.wait_while(stop_on_any))) {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(e)) => {
                     drop(handle);
-                    return Err(format!("IMAP IDLE 等待失敗：{e}"));
+                    return Err(format!("IMAP IDLE 等待失敗（{folder}）：{e}"));
                 }
                 Err(_) => {
                     drop(handle);
@@ -344,18 +531,18 @@ fn run_session(
         };
 
         match outcome {
-            WaitOutcome::MailboxChanged => match coordinator.try_run_sync(store, settings) {
-                Some(Ok(_)) => coordinator.set_state(true, "idle", &key.folder),
-                Some(Err(message)) => {
-                    let _ = session.logout();
-                    return Err(message);
+            WaitOutcome::MailboxChanged => {
+                match coordinator.try_run_sync_folders(store, settings, &folders) {
+                    Some(Ok(_)) => coordinator.set_folder_state(folder, "idle"),
+                    Some(Err(message)) => {
+                        let _ = session.logout();
+                        return Err(message);
+                    }
+                    None => pending_sync = true,
                 }
-                None => pending_sync = true,
-            },
+            }
             WaitOutcome::TimedOut => {
-                // Periodic wake-up: loop re-checks settings / pending sync, then
-                // re-issues IDLE (also the RFC 2177 keepalive refresh).
-                coordinator.set_state(true, "idle", &key.folder);
+                coordinator.set_folder_state(folder, "idle");
             }
         }
     }
@@ -400,10 +587,10 @@ mod tests {
         assert_ne!(base_key, WatchKey::from(&changed));
 
         let mut changed = base.clone();
-        changed.imap_folder = "Archive".to_string();
+        changed.imap_folders = vec!["INBOX".to_string(), "Sent Items".to_string()];
         assert_ne!(base_key, WatchKey::from(&changed));
 
-        // Display-name-only changes must not drop the IDLE connection.
+        // Display-name-only changes must not drop IDLE connections.
         let mut changed = base.clone();
         changed.name = "New Name".to_string();
         assert_eq!(base_key, WatchKey::from(&changed));
@@ -411,14 +598,24 @@ mod tests {
 
     #[test]
     fn auto_sync_defaults_on_for_legacy_settings_json() {
-        // settings.json written before autoSync existed must load with it enabled.
         let legacy = r#"{"name":"Ming","email":"ming@example.com","imapHost":"imap.example.com"}"#;
         let parsed: AccountSettings = serde_json::from_str(legacy).unwrap();
         assert!(parsed.auto_sync);
+        // Legacy single-folder settings sync just that folder.
+        assert_eq!(parsed.sync_folders(), vec!["INBOX".to_string()]);
 
         let update: crate::settings::SettingsUpdate =
             serde_json::from_str(r#"{"email":"ming@example.com"}"#).unwrap();
         assert!(update.auto_sync);
+    }
+
+    #[test]
+    fn idle_cap_splits_poll_folders() {
+        let folders: Vec<String> = (0..8).map(|i| format!("Folder{i}")).collect();
+        let (idle, poll) = split_watch_folders(&folders);
+        assert_eq!(idle.len(), MAX_IDLE_FOLDERS);
+        assert_eq!(poll.len(), 3);
+        assert_eq!(poll[0], "Folder5");
     }
 
     #[test]
@@ -433,10 +630,17 @@ mod tests {
         coordinator.notify_settings_changed();
         assert_eq!(coordinator.generation(), before + 1);
 
-        coordinator.set_state(true, "idle", "INBOX");
+        coordinator.set_overall(
+            true,
+            "connecting",
+            &["INBOX".to_string(), "Sent Items".to_string()],
+        );
+        coordinator.set_folder_state("INBOX", "idle");
         let status = coordinator.status();
         assert!(status.enabled);
-        assert_eq!(status.state, "idle");
         assert_eq!(status.folder, "INBOX");
+        assert_eq!(status.folders.len(), 2);
+        assert_eq!(status.folders[0].state, "idle");
+        assert_eq!(status.folders[0].mode, "idle");
     }
 }

@@ -122,6 +122,7 @@ fn api_router() -> Router<AppState> {
         .route("/settings/test", post(test_settings))
         .route("/sync", post(sync_mailbox))
         .route("/sync/status", get(sync_status))
+        .route("/imap/folders", get(imap_folders_saved).post(imap_folders_for_settings))
         .route("/emails/{id}/markdown", get(email_markdown))
         .route("/emails/{id}/eml", get(email_eml))
         .route("/emails/{id}/forward-original", post(forward_original))
@@ -222,11 +223,136 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
     }
 }
 
+/// Bulk actions. Move/delete actions on synced mail are applied on the
+/// IMAP server FIRST (UID MOVE / permanent delete); only successes are
+/// mirrored locally, failures are reported per message and leave the
+/// local copy untouched. Local/demo mail keeps the local-only behavior.
 async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Response {
-    match state.store.bulk(req) {
-        Ok(result) => Json(result).into_response(),
-        Err(err) => store_error_response(err),
+    let move_target = match req.action.as_str() {
+        "archive" => Some("archive"),
+        "trash" => Some("trash"),
+        "junk" => Some("junk"),
+        "inbox" | "restore" => Some("inbox"),
+        "delete" => Some("delete"),
+        _ => None,
+    };
+    let settings = state.store.settings();
+    let server_sync = move_target.is_some()
+        && settings.imap_configured()
+        && !settings.password.is_empty();
+    if !server_sync {
+        return match state.store.bulk(req) {
+            Ok(result) => Json(result).into_response(),
+            Err(err) => store_error_response(err),
+        };
     }
+    let target = move_target.unwrap();
+    let emails = state.store.emails_by_ids(&req.ids);
+    let (synced, local_ids): (Vec<_>, Vec<String>) = {
+        let mut synced = Vec::new();
+        let mut local = Vec::new();
+        for email in emails {
+            if email.imap_locations.is_empty() {
+                local.push(email.id.clone());
+            } else {
+                synced.push(email);
+            }
+        }
+        (synced, local)
+    };
+    // Ids not found locally still go through the local path (no-op there).
+    let known: std::collections::HashSet<String> = synced
+        .iter()
+        .map(|e| e.id.clone())
+        .chain(local_ids.iter().cloned())
+        .collect();
+    let mut local_ids = local_ids;
+    for id in &req.ids {
+        if !known.contains(id) {
+            local_ids.push(id.clone());
+        }
+    }
+
+    let mut result = webmail_core::model::BulkResult {
+        updated: 0,
+        deleted: Vec::new(),
+        server_moved: 0,
+        errors: Vec::new(),
+    };
+    if !synced.is_empty() {
+        let items: Vec<mailio::ServerMoveItem> = synced
+            .iter()
+            .map(|email| {
+                // Delete outside trash/junk/drafts means "move to trash"
+                // (same semantics as the local bulk action).
+                let item_target = if target == "delete"
+                    && !matches!(email.folder.as_str(), "trash" | "junk" | "drafts")
+                {
+                    "trash".to_string()
+                } else {
+                    target.to_string()
+                };
+                mailio::ServerMoveItem {
+                    email: email.clone(),
+                    target: item_target,
+                }
+            })
+            .collect();
+        let defs = state.store.server_folders();
+        let task_settings = settings.clone();
+        let outcomes = tokio::task::spawn_blocking(move || {
+            mailio::apply_server_moves(&task_settings, &defs, &items)
+        })
+        .await;
+        match outcomes {
+            Ok(Ok(outcomes)) => {
+                for outcome in outcomes {
+                    if let Some(message) = outcome.error {
+                        result.errors.push(message);
+                        continue;
+                    }
+                    result.server_moved += 1;
+                    if outcome.target == "delete" {
+                        match state.store.remove_emails(&[outcome.email_id.clone()]) {
+                            Ok(removed) => result.deleted.extend(removed),
+                            Err(err) => result.errors.push(err.to_string()),
+                        }
+                    } else {
+                        match state.store.apply_remote_move(
+                            &outcome.email_id,
+                            &outcome.target,
+                            &outcome.source_folder,
+                            outcome.new_location,
+                        ) {
+                            Ok(()) => result.updated += 1,
+                            Err(err) => result.errors.push(err.to_string()),
+                        }
+                    }
+                }
+            }
+            Ok(Err(message)) => {
+                // Whole-server failure: nothing was mirrored locally.
+                result.errors.push(message);
+            }
+            Err(err) => {
+                result.errors.push(format!("伺服器移動工作失敗：{err}"));
+            }
+        }
+    }
+    if !local_ids.is_empty() {
+        match state.store.bulk(BulkRequest {
+            ids: local_ids,
+            action: req.action.clone(),
+            label: req.label.clone(),
+        }) {
+            Ok(local) => {
+                result.updated += local.updated;
+                result.deleted.extend(local.deleted);
+            }
+            Err(err) => return store_error_response(err),
+        }
+    }
+    Json(result).into_response()
 }
 
 async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) -> Response {
@@ -437,6 +563,53 @@ async fn sync_mailbox(State(state): State<AppState>) -> Response {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(message)) => error_json(StatusCode::BAD_GATEWAY, message),
         Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("同步工作失敗：{err}")),
+    }
+}
+
+
+/// Discover server folders (LIST + SPECIAL-USE + STATUS) using the saved
+/// settings, and persist the defs for the sidebar / move targets.
+async fn imap_folders_saved(State(state): State<AppState>) -> Response {
+    let settings = state.store.settings();
+    discover_folders(&state, settings).await
+}
+
+/// Same discovery with unsaved form settings (settings modal picker).
+async fn imap_folders_for_settings(
+    State(state): State<AppState>,
+    Json(req): Json<SettingsUpdate>,
+) -> Response {
+    let settings = match state.store.merge_settings_update(&req) {
+        Ok(settings) => settings,
+        Err(err) => return store_error_response(err),
+    };
+    discover_folders(&state, settings).await
+}
+
+async fn discover_folders(
+    state: &AppState,
+    settings: webmail_core::settings::AccountSettings,
+) -> Response {
+    if !settings.imap_configured() {
+        return error_json(StatusCode::BAD_REQUEST, "尚未設定 IMAP 收信伺服器");
+    }
+    if settings.password.is_empty() {
+        return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼）");
+    }
+    let result =
+        tokio::task::spawn_blocking(move || mailio::list_imap_folders(&settings)).await;
+    match result {
+        Ok(Ok(folders)) => {
+            let defs: Vec<_> = folders.iter().map(|f| f.def()).collect();
+            if let Err(err) = state.store.save_server_folders(defs) {
+                eprintln!("[webmaila] 儲存伺服器資料夾定義失敗：{err}");
+            }
+            Json(folders).into_response()
+        }
+        Ok(Err(message)) => error_json(StatusCode::BAD_GATEWAY, message),
+        Err(err) => {
+            error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("資料夾探索工作失敗：{err}"))
+        }
     }
 }
 

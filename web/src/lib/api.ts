@@ -4,6 +4,7 @@ import type {
   BulkResult,
   DraftRequest,
   ForwardOriginalRequest,
+  ImapFolderInfo,
   LabelDeleteResult,
   LabelInfo,
   SendRequest,
@@ -344,6 +345,15 @@ export const api = {
 
   syncStatus(): Promise<SyncStatus> {
     return request<SyncStatus>('/api/sync/status')
+  },
+
+  /** Discover server folders (LIST + SPECIAL-USE + STATUS) with the
+   *  unsaved form settings, for the settings folder picker. */
+  imapFolders(req: SettingsUpdate): Promise<ImapFolderInfo[]> {
+    return request<ImapFolderInfo[]>('/api/imap/folders', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    })
   },
 
   /** Download the original .eml, re-fetched from the mail server on demand. */

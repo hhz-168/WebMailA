@@ -17,7 +17,7 @@
     Settings,
     X
   } from '@lucide/svelte'
-  import type { ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport, SyncStatus } from '@/lib/types'
+  import type { ImapFolderInfo, ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport, SyncStatus } from '@/lib/types'
   import { api } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
 
@@ -128,6 +128,65 @@
   let syncResult = $state<SyncReport | null>(null)
   let idleStatus = $state<SyncStatus | null>(null)
   let justSaved = $state(false)
+  let serverFolders = $state<ImapFolderInfo[]>([])
+  let foldersLoading = $state(false)
+  let foldersError = $state('')
+
+  const SPECIAL_LABELS: Record<string, string> = {
+    sent: '已寄出',
+    drafts: '草稿',
+    trash: '垃圾桶',
+    junk: '垃圾郵件',
+    archive: '封存',
+    all: '全部郵件（虛擬）',
+    flagged: '已加星號（虛擬）'
+  }
+
+  async function loadServerFolders() {
+    if (foldersLoading || !form.imapHost.trim()) return
+    foldersLoading = true
+    foldersError = ''
+    try {
+      const folders = await api.imapFolders(buildPayload())
+      serverFolders = folders
+      // First discovery with no stored selection: adopt the server-side
+      // defaults (INBOX + special-use folders) into the form.
+      if (form.imapFolders.length === 0) {
+        form.imapFolders = folders.filter((f) => f.selected && f.selectable).map((f) => f.name)
+      }
+    } catch (err) {
+      foldersError = (err as Error).message || '無法列出伺服器資料夾'
+    } finally {
+      foldersLoading = false
+    }
+  }
+
+  function toggleSyncFolder(folder: ImapFolderInfo) {
+    if (!folder.selectable) return
+    if (form.imapFolders.some((f) => f.toLowerCase() === folder.name.toLowerCase())) {
+      form.imapFolders = form.imapFolders.filter(
+        (f) => f.toLowerCase() !== folder.name.toLowerCase()
+      )
+    } else {
+      form.imapFolders = [...form.imapFolders, folder.name]
+    }
+    markDirty()
+  }
+
+  function folderChecked(folder: ImapFolderInfo): boolean {
+    return form.imapFolders.some((f) => f.toLowerCase() === folder.name.toLowerCase())
+  }
+
+  function folderDepth(folder: ImapFolderInfo): number {
+    if (!folder.delimiter) return 0
+    return folder.displayName.split(folder.delimiter).length - 1
+  }
+
+  function folderLeafName(folder: ImapFolderInfo): string {
+    if (!folder.delimiter) return folder.displayName
+    const parts = folder.displayName.split(folder.delimiter)
+    return parts[parts.length - 1] || folder.displayName
+  }
 
   let form = $state<SettingsUpdate>({
     name: '',
@@ -138,6 +197,7 @@
     imapPort: 993,
     imapSecurity: 'tls',
     imapFolder: 'INBOX',
+    imapFolders: [],
     syncLimit: 100,
     autoSync: true,
     smtpHost: '',
@@ -188,7 +248,9 @@
     if (!idleStatus.enabled || idleStatus.state === 'disabled') return '即時推播已停用'
     switch (idleStatus.state) {
       case 'idle':
-        return `已連線即時推播（${idleStatus.folder || 'INBOX'}），新信會自動同步`
+        const watched = idleStatus.folders?.filter((f) => f.mode === 'idle').length ?? 1
+        const polled = idleStatus.folders?.filter((f) => f.mode === 'poll').length ?? 0
+        return `已連線即時推播（${watched} 個資料夾${polled > 0 ? `，另 ${polled} 個定期輪詢` : ''}），新信會自動同步`
       case 'syncing':
         return '正在同步收信…'
       case 'connecting':
@@ -218,6 +280,7 @@
       imapPort: Number(s.imapPort) || 993,
       imapSecurity: s.imapSecurity || 'tls',
       imapFolder: s.imapFolder || 'INBOX',
+      imapFolders: s.imapFolders ?? [],
       syncLimit: Number(s.syncLimit) || 100,
       autoSync: s.autoSync !== false,
       smtpHost: s.smtpHost ?? '',
@@ -232,6 +295,9 @@
     try {
       const settings = await api.getSettings()
       hydrate(settings)
+      if (settings.imapConfigured && settings.hasPassword) {
+        void loadServerFolders()
+      }
     } catch (err) {
       loadError = (err as Error).message || '無法載入帳號設定'
     } finally {
@@ -249,6 +315,7 @@
       imapPort: Number(form.imapPort) || 0,
       imapSecurity: form.imapSecurity,
       imapFolder: form.imapFolder.trim() || 'INBOX',
+      imapFolders: [...form.imapFolders],
       syncLimit: Math.min(1000, Math.max(1, Number(form.syncLimit) || 100)),
       autoSync: form.autoSync,
       smtpHost: form.smtpHost.trim(),
@@ -326,7 +393,7 @@
       syncResult = report
       await onSynced(report)
       const addedText = report.added > 0 ? `新增 ${report.added} 封郵件` : '沒有新郵件'
-      pushToast(`同步完成：${addedText}`, 'success', `${report.folder} 共 ${report.totalInMailbox} 封，檢查 ${report.fetched} 封，略過 ${report.skipped} 封已存在郵件`)
+      pushToast(`同步完成：${addedText}`, 'success', `${report.folders?.length ?? 1} 個資料夾共 ${report.totalInMailbox} 封，檢查 ${report.fetched} 封，略過 ${report.skipped} 封已存在郵件`)
     } catch (err) {
       errorMessage = (err as Error).message || '同步郵件失敗'
       pushToast('同步郵件失敗', 'error', errorMessage)
@@ -568,7 +635,7 @@
               />
             </label>
             <label class="field">
-              <span class="label">每次同步最新封數</span>
+              <span class="label">每資料夾首次同步最新封數</span>
               <input type="number" min="1" max="1000" bind:value={form.syncLimit} oninput={markDirty} placeholder="100" />
             </label>
             <label class="field toggle-field">
@@ -591,6 +658,64 @@
                 <span class="toggle-text">{form.autoSync ? '開啟：新信到達自動同步' : '關閉：只在手動同步時收信'}</span>
               </span>
             </label>
+          </div>
+          <div class="folder-picker">
+            <div class="folder-picker-head">
+              <span class="label">同步資料夾（可複選）</span>
+              <button
+                type="button"
+                class="folder-refresh"
+                onclick={() => void loadServerFolders()}
+                disabled={foldersLoading || !imapReady}
+                title={imapReady ? '重新向伺服器查詢資料夾清單' : '請先填寫 IMAP 伺服器與密碼'}
+              >
+                <RotateCw size={13} class={foldersLoading ? 'spinning' : ''} />
+                {foldersLoading ? '查詢中…' : '重新整理清單'}
+              </button>
+            </div>
+            {#if foldersError}
+              <p class="folder-error"><CircleAlert size={13} />{foldersError}</p>
+            {:else if serverFolders.length === 0}
+              <p class="folder-empty">
+                {imapReady
+                  ? '尚未取得伺服器資料夾清單；未勾選時只同步上方「收件匣資料夾」。'
+                  : '填寫 IMAP 伺服器與密碼後，可在此勾選要同步的資料夾。'}
+              </p>
+            {:else}
+              <ul class="folder-list">
+                {#each serverFolders as folder (folder.name)}
+                  <li>
+                    <label
+                      class="folder-row"
+                      class:disabled={!folder.selectable}
+                      style:padding-left="{10 + folderDepth(folder) * 16}px"
+                      title={folder.selectable ? folder.displayName : `${folder.displayName}（不可選取）`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={folderChecked(folder)}
+                        disabled={!folder.selectable}
+                        onchange={() => toggleSyncFolder(folder)}
+                      />
+                      <span class="folder-name">{folderLeafName(folder)}</span>
+                      {#if folder.specialUse}
+                        <span class="folder-special">{SPECIAL_LABELS[folder.specialUse] ?? folder.specialUse}</span>
+                      {/if}
+                      <span class="folder-count">
+                        {#if folder.messages !== null}
+                          {folder.messages} 封{#if folder.unseen} · {folder.unseen} 未讀{/if}
+                        {/if}
+                      </span>
+                    </label>
+                  </li>
+                {/each}
+              </ul>
+              <p class="folder-note">
+                已勾選 {form.imapFolders.length} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。
+                勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。
+                封存/刪除/垃圾郵件會同步移動伺服器上的郵件。
+              </p>
+            {/if}
           </div>
           <p class="card-note idle-status" class:ready={idleStatus?.state === 'idle'}>
             <Inbox size={13} />
@@ -671,7 +796,17 @@
 
         {#if syncResult}
           <section class="result-card sync-result" aria-live="polite">
-            <h3>同步結果 · {syncResult.folder}</h3>
+            <h3>同步結果 · {syncResult.folders?.length ?? 1} 個資料夾</h3>
+            {#if syncResult.folders?.length}
+              <ul class="sync-folder-rows">
+                {#each syncResult.folders as fr (fr.folder)}
+                  <li>
+                    <strong>{fr.folder}</strong>
+                    <span>共 {fr.totalInMailbox} 封 · 新增 {fr.added} · 更新 {fr.updated} · 略過 {fr.skipped}{fr.reconciled ? ` · 校正 ${fr.reconciled}` : ''}</span>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
             <div class="sync-stats">
               <div><span>信箱總數</span><strong>{syncResult.totalInMailbox}</strong></div>
               <div><span>下載解析</span><strong>{syncResult.fetched}</strong></div>
@@ -1149,6 +1284,119 @@
   .eye-btn:hover {
     color: var(--ink);
     background: rgba(20, 33, 26, 0.07);
+  }
+
+  .folder-picker {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(20, 33, 26, 0.08);
+  }
+
+  .folder-picker-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .folder-refresh {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border: 1px solid rgba(20, 33, 26, 0.14);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .folder-refresh:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .folder-list {
+    list-style: none;
+    margin: 9px 0 0;
+    padding: 0;
+    max-height: 220px;
+    overflow-y: auto;
+    border: 1px solid rgba(20, 33, 26, 0.09);
+    border-radius: 10px;
+  }
+
+  .folder-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    font-size: 12.5px;
+    color: var(--ink);
+    cursor: pointer;
+  }
+
+  .folder-row:hover {
+    background: rgba(20, 33, 26, 0.04);
+  }
+
+  .folder-row.disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .folder-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .folder-special {
+    flex: none;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(30, 91, 72, 0.1);
+    color: var(--forest);
+    font-size: 10.5px;
+  }
+
+  .folder-count {
+    margin-left: auto;
+    flex: none;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .folder-empty,
+  .folder-note {
+    margin: 8px 0 0;
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+
+  .folder-error {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 8px 0 0;
+    font-size: 11.5px;
+    color: #b3261e;
+  }
+
+  .sync-folder-rows {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .sync-folder-rows li {
+    display: flex;
+    gap: 10px;
+    padding: 3px 0;
   }
 
   .card-note {

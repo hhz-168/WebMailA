@@ -298,7 +298,7 @@
           // Refresh list + folder unread counts only; do not disturb the reader
           // or an in-progress compose.
           await refreshAll({ closeIfMissing: false })
-          pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播同步到收件匣')
+          pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
         }
       }
     } catch {
@@ -827,7 +827,7 @@
     const count = ids.length
     if (action === 'delete') {
       const ok = window.confirm(
-        `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，無法復原。`
+        `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`
       )
       if (!ok) return
     }
@@ -840,7 +840,8 @@
     const neighbour = removesOpened ? nextThreadCandidate(threads, selectedThreadId, ids) : null
     bulkBusy = true
     try {
-      await api.bulk(emailIds, action, label)
+      const bulkResult = await api.bulk(emailIds, action, label)
+      const serverErrors = bulkResult.errors ?? []
       if (openedAffected) patchReaderState(action, label)
       checkedSummaries = patchSummaryList(checkedSummaries, ids, action, label)
       baseSummaries = patchSummaryList(baseSummaries, ids, action, label)
@@ -861,7 +862,16 @@
           selectThread(neighbour)
         } else closeReader()
       }
-      if (opts?.toast !== false) toastBulk(action, label, count)
+      if (serverErrors.length > 0) {
+        // Server move failed for some mail: those stayed put locally too.
+        pushToast(
+          `有 ${serverErrors.length} 封未能同步到伺服器，已保留原位置`,
+          'error',
+          serverErrors[0]
+        )
+      } else if (opts?.toast !== false) {
+        toastBulk(action, label, count)
+      }
     } catch (err) {
       pushToast('操作失敗', 'error', (err as Error).message)
     } finally {

@@ -886,6 +886,13 @@
                     </div>
                   {/if}
 
+                  {#if msg.remoteDeleted}
+                    <div class="remote-deleted-note" role="note">
+                      <ShieldAlert size={15} />
+                      <span>這封信已不在伺服器的任何同步資料夾中（可能被其他裝置刪除）。本機副本保留，原始郵件無法再從伺服器重抓。</span>
+                    </div>
+                  {/if}
+
                   {#if authHasFail(msg.auth)}
                     <div class="auth-warning" role="alert">
                       <ShieldAlert size={15} />
@@ -2448,6 +2455,20 @@
     color: var(--muted);
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+  }
+  .remote-deleted-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-bottom: 16px;
+    padding: 11px 13px;
+    border-radius: 12px;
+    border: 1px solid rgba(217, 119, 6, 0.35);
+    background: rgba(217, 119, 6, 0.08);
+    color: #92400e;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.5;
   }
   .auth-warning {
     display: flex;

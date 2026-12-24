@@ -82,6 +82,42 @@ struct PersistedState {
     /// means the user deleted every label and must not be re-seeded.
     #[serde(default)]
     labels: Option<Vec<LabelDef>>,
+    /// Server folders seen via IMAP LIST (for sidebar custom folders and
+    /// special-use move targets). Refreshed on discovery and every sync.
+    #[serde(default)]
+    server_folders: Vec<ServerFolderDef>,
+}
+
+
+/// Insert or refresh one server location on an email (keyed by folder).
+fn upsert_location(email: &mut Email, folder: &str, uid: Option<u32>, uid_validity: Option<u32>) {
+    if let Some(loc) = email
+        .imap_locations
+        .iter_mut()
+        .find(|loc| folder_names_equal(&loc.folder, folder))
+    {
+        if uid.is_some() {
+            loc.uid = uid;
+        }
+        if uid_validity.is_some() {
+            loc.uid_validity = uid_validity;
+        }
+    } else {
+        email.imap_locations.push(ImapLocation {
+            folder: folder.to_string(),
+            uid,
+            uid_validity,
+        });
+    }
+}
+
+/// Local view id for a server folder, using discovered defs when available
+/// and falling back to INBOX/custom mapping.
+fn local_id_for_server_folder(defs: &[ServerFolderDef], server_folder: &str) -> String {
+    if let Some(def) = defs.iter().find(|d| folder_names_equal(&d.name, server_folder)) {
+        return def.local_id.clone();
+    }
+    local_folder_id(server_folder, None)
 }
 
 fn preset_label_defs() -> Vec<LabelDef> {
@@ -183,7 +219,7 @@ impl Store {
             vault_dir,
             index_path,
             settings_path,
-            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![], labels: None }),
+            state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![], labels: None, server_folders: Vec::new() }),
             settings: RwLock::new(loaded_settings),
             version: AtomicU64::new(0),
             list_cache: RwLock::new(None),
@@ -216,7 +252,7 @@ impl Store {
         for email in &output.emails {
             self.write_md(email)?;
         }
-        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails, labels: Some(preset_label_defs()) };
+        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails, labels: Some(preset_label_defs()), server_folders: Vec::new() };
         self.persist(&persisted)?;
         *self.state.write().unwrap() = persisted;
         Ok(())
@@ -410,7 +446,15 @@ impl Store {
     // Markdown vault helpers
     // ------------------------------------------------------------------
     fn md_rel_path(email: &Email) -> String {
-        format!("mail/{}/{}.md", email.folder, email.id)
+        // Custom server folder ids (`imap:<name>`) may contain characters
+        // that are illegal or hierarchical in paths; store those under a
+        // hashed directory. The front matter keeps the real folder id.
+        let dir = if is_custom_folder_id(&email.folder) {
+            format!("imap-{}", short_hash(&email.folder))
+        } else {
+            email.folder.clone()
+        };
+        format!("mail/{}/{}.md", dir, email.id)
     }
 
     fn md_path(&self, email: &Email) -> PathBuf {
@@ -489,6 +533,12 @@ impl Store {
                 id: id.to_string(),
                 unread: unread_threads.len() as u64,
                 total: all_threads.len() as u64,
+                name: None,
+                imap_name: None,
+                special_use: None,
+                custom: false,
+                delimiter: None,
+                selectable: true,
             }
         };
 
@@ -501,6 +551,57 @@ impl Store {
         folders.push(folder_info("archive", &|e| e.folder == "archive"));
         folders.push(folder_info("junk", &|e| e.folder == "junk"));
         folders.push(folder_info("trash", &|e| e.folder == "trash"));
+        // Custom server folders that are selected for sync (or still hold
+        // local mail), in discovery order.
+        let sync_selected = self.settings.read().unwrap().sync_folders();
+        // Paths that will be visible (selected or holding local mail);
+        // their ancestors are exposed too so the sidebar tree can show
+        // the hierarchy even when a parent itself is not synced.
+        let visible_paths: Vec<String> = state
+            .server_folders
+            .iter()
+            .filter(|def| is_custom_folder_id(&def.local_id))
+            .filter(|def| {
+                sync_selected.iter().any(|f| folder_names_equal(f, &def.name))
+                    || emails.iter().any(|e| e.folder == def.local_id)
+            })
+            .map(|def| def.display_name.clone())
+            .collect();
+        for def in &state.server_folders {
+            if !is_custom_folder_id(&def.local_id) {
+                continue;
+            }
+            let selected = sync_selected.iter().any(|f| folder_names_equal(f, &def.name));
+            let mut info = folder_info(&def.local_id, &|e| e.folder == def.local_id);
+            let is_ancestor = match &def.delimiter {
+                Some(delim) if !delim.is_empty() => {
+                    let prefix = format!("{}{}", def.display_name, delim);
+                    visible_paths.iter().any(|p| p.starts_with(&prefix))
+                }
+                _ => false,
+            };
+            if !selected && info.total == 0 && !is_ancestor {
+                continue;
+            }
+            let leaf = match &def.delimiter {
+                Some(delim) if !delim.is_empty() => def
+                    .display_name
+                    .rsplit(delim.as_str())
+                    .next()
+                    .unwrap_or(&def.display_name)
+                    .to_string(),
+                _ => def.display_name.clone(),
+            };
+            info.name = Some(leaf);
+            info.imap_name = Some(def.display_name.clone());
+            info.special_use = def.special_use.clone();
+            info.custom = true;
+            info.delimiter = def.delimiter.clone();
+            // A parent that is not synced has no local view to open even
+            // if the server would allow SELECT: tree node only.
+            info.selectable = def.selectable && (selected || info.total > 0);
+            folders.push(info);
+        }
 
         let labels: Vec<LabelInfo> = label_defs(&state)
             .iter()
@@ -847,6 +948,8 @@ impl Store {
         email.imap_uid = imap_uid;
         email.uid_validity = uid_validity;
         email.imap_folder = Some(imap_folder.to_string());
+        upsert_location(email, imap_folder, imap_uid, uid_validity);
+        email.remote_deleted = false;
         email.raw_sha256 = Some(raw_sha256.to_string());
         email.raw_size = Some(raw_size);
         let email = email.clone();
@@ -1009,6 +1112,8 @@ impl Store {
             imap_uid: None,
             uid_validity: None,
             imap_folder: None,
+            imap_locations: vec![],
+            remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
             calendar: Some(reply_invite),
@@ -1128,7 +1233,7 @@ impl Store {
         if updated > 0 || !deleted.is_empty() {
             self.persist_locked(&state)?;
         }
-        Ok(BulkResult { updated, deleted })
+        Ok(BulkResult { updated, deleted, server_moved: 0, errors: Vec::new() })
     }
 
     // ------------------------------------------------------------------
@@ -1357,6 +1462,8 @@ impl Store {
             imap_uid: None,
             uid_validity: None,
             imap_folder: None,
+            imap_locations: vec![],
+            remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
             calendar: None,
@@ -1510,6 +1617,8 @@ impl Store {
             imap_uid: None,
             uid_validity: None,
             imap_folder: None,
+            imap_locations: vec![],
+            remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
             calendar: None,
@@ -1581,6 +1690,8 @@ impl Store {
             imap_uid: None,
             uid_validity: None,
             imap_folder: None,
+            imap_locations: vec![],
+            remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
             calendar: None,
@@ -1615,6 +1726,144 @@ impl Store {
         }
     }
 
+
+    // ------------------------------------------------------------------
+    // Server folders / multi-folder sync support
+    // ------------------------------------------------------------------
+    pub fn server_folders(&self) -> Vec<ServerFolderDef> {
+        self.state.read().unwrap().server_folders.clone()
+    }
+
+    /// Persist the latest LIST discovery (sidebar + move targets).
+    pub fn save_server_folders(&self, defs: Vec<ServerFolderDef>) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        if state.server_folders != defs {
+            state.server_folders = defs;
+            self.persist_locked(&state)?;
+        }
+        Ok(())
+    }
+
+    pub fn emails_by_ids(&self, ids: &[String]) -> Vec<Email> {
+        let state = self.state.read().unwrap();
+        ids.iter()
+            .filter_map(|id| state.emails.iter().find(|e| &e.id == id).cloned())
+            .collect()
+    }
+
+    /// After a successful server-side move: point the local copy at the new
+    /// folder/location. `new_location` is None when the new UID could not be
+    /// determined yet; the next sync of the target folder reconciles it and
+    /// .eml re-fetch falls back to Message-ID search meanwhile.
+    pub fn apply_remote_move(
+        &self,
+        email_id: &str,
+        target_local_folder: &str,
+        source_server_folder: &str,
+        new_location: Option<ImapLocation>,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        let email = state
+            .emails
+            .iter_mut()
+            .find(|e| e.id == email_id)
+            .ok_or(StoreError::EmailNotFound)?;
+        email
+            .imap_locations
+            .retain(|loc| !folder_names_equal(&loc.folder, source_server_folder));
+        if let Some(loc) = new_location {
+            email.imap_uid = loc.uid;
+            email.uid_validity = loc.uid_validity;
+            email.imap_folder = Some(loc.folder.clone());
+            upsert_location(email, &loc.folder.clone(), loc.uid, loc.uid_validity);
+        }
+        email.remote_deleted = false;
+        self.move_email(email, target_local_folder)?;
+        self.persist_locked(&state)?;
+        Ok(())
+    }
+
+    /// Remove local copies after a successful server permanent delete.
+    pub fn remove_emails(&self, ids: &[String]) -> Result<Vec<String>, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let mut removed = Vec::new();
+        for id in ids {
+            if let Some(email) = state.emails.iter().find(|e| &e.id == id) {
+                self.remove_email_files(email);
+                removed.push(id.clone());
+            }
+        }
+        if !removed.is_empty() {
+            state.emails.retain(|e| !removed.contains(&e.id));
+            self.persist_locked(&state)?;
+        }
+        Ok(removed)
+    }
+
+    /// Reconcile one synced folder against the UIDs currently on the server:
+    /// locations whose UID vanished (moved away / expunged by another
+    /// client) are dropped. A message left with no locations at all is
+    /// flagged `remote_deleted` and KEPT locally (it may be the only copy);
+    /// if it still lives in another synced folder, the local view follows
+    /// it there. Returns how many records changed.
+    pub fn reconcile_folder(
+        &self,
+        server_folder: &str,
+        present_uids: &HashSet<u32>,
+        uid_validity: Option<u32>,
+    ) -> Result<usize, StoreError> {
+        let mut state = self.state.write().unwrap();
+        let defs = state.server_folders.clone();
+        let mut changed = 0usize;
+        for email in state.emails.iter_mut() {
+            let had_location = email
+                .imap_locations
+                .iter()
+                .any(|loc| folder_names_equal(&loc.folder, server_folder));
+            if !had_location {
+                continue;
+            }
+            let before = email.imap_locations.len();
+            email.imap_locations.retain(|loc| {
+                if !folder_names_equal(&loc.folder, server_folder) {
+                    return true;
+                }
+                match (loc.uid, loc.uid_validity, uid_validity) {
+                    // UIDVALIDITY changed: old UIDs are meaningless.
+                    (Some(_), Some(old), Some(new)) if old != new => false,
+                    (Some(uid), _, _) => present_uids.contains(&uid),
+                    // No UID recorded: cannot prove disappearance; keep.
+                    (None, _, _) => true,
+                }
+            });
+            if email.imap_locations.len() == before {
+                continue;
+            }
+            changed += 1;
+            if email.imap_locations.is_empty() {
+                // Gone from the server (or moved to an unsynced folder).
+                // Conservative: keep the local copy, flag it.
+                email.remote_deleted = true;
+            } else {
+                email.remote_deleted = false;
+                let folder_has_location = email.imap_locations.iter().any(|loc| {
+                    local_id_for_server_folder(&defs, &loc.folder) == email.folder
+                });
+                if !folder_has_location {
+                    let next_local =
+                        local_id_for_server_folder(&defs, &email.imap_locations[0].folder.clone());
+                    self.move_email(email, &next_local)?;
+                    continue;
+                }
+            }
+            self.write_md(email)?;
+        }
+        if changed > 0 {
+            self.persist_locked(&state)?;
+        }
+        Ok(changed)
+    }
+
     // ------------------------------------------------------------------
     // IMAP import
     // ------------------------------------------------------------------
@@ -1626,18 +1875,24 @@ impl Store {
             return Ok(report);
         }
         let mut state = self.state.write().unwrap();
+        let defs = state.server_folders.clone();
         let mut changed = false;
 
         for msg in messages {
             let id = format!("m-{}", short_hash(&msg.dedupe_key));
             if let Some(existing) = state.emails.iter_mut().find(|e| e.id == id) {
                 let mut touched = false;
-                if existing.read != msg.read {
-                    existing.read = msg.read;
+                // Multi-folder: record this server location alongside any
+                // others (same message in several folders = one local copy).
+                // Read/starred are NOT overwritten: they are import-time
+                // state, and another folder's copy must not flip them.
+                let before_locations = existing.imap_locations.clone();
+                upsert_location(existing, &msg.folder, msg.imap_uid, msg.uid_validity);
+                if existing.imap_locations != before_locations {
                     touched = true;
                 }
-                if existing.starred != msg.starred {
-                    existing.starred = msg.starred;
+                if existing.remote_deleted {
+                    existing.remote_deleted = false;
                     touched = true;
                 }
                 if existing.imap_uid.is_none() && msg.imap_uid.is_some() {
@@ -1646,6 +1901,20 @@ impl Store {
                     existing.imap_folder = Some(msg.folder.clone());
                     existing.raw_sha256 = Some(msg.raw_sha256.clone());
                     existing.raw_size = Some(msg.raw_size);
+                    touched = true;
+                }
+                // Local view follows the message when its previous folder
+                // no longer holds a server location (moved on the server),
+                // but a deliberate local placement (archive/trash/...) whose
+                // location still exists is kept.
+                let folder_has_location = existing
+                    .imap_locations
+                    .iter()
+                    .any(|loc| local_id_for_server_folder(&defs, &loc.folder) == existing.folder);
+                if !folder_has_location && existing.folder != msg.local_folder {
+                    let snapshot_folder = existing.folder.clone();
+                    let _ = snapshot_folder;
+                    self.move_email(existing, &msg.local_folder)?;
                     touched = true;
                 }
                 if existing.calendar.is_none() && msg.calendar.is_some() {
@@ -1677,7 +1946,7 @@ impl Store {
             let mut email = Email {
                 id: id.clone(),
                 thread_id,
-                folder: "inbox".to_string(),
+                folder: msg.local_folder.clone(),
                 from,
                 to: msg.to.clone(),
                 cc: msg.cc.clone(),
@@ -1696,6 +1965,8 @@ impl Store {
                 imap_uid: msg.imap_uid,
                 uid_validity: msg.uid_validity,
                 imap_folder: Some(msg.folder.clone()),
+                imap_locations: vec![ImapLocation { folder: msg.folder.clone(), uid: msg.imap_uid, uid_validity: msg.uid_validity }],
+                remote_deleted: false,
                 raw_sha256: Some(msg.raw_sha256.clone()),
                 raw_size: Some(msg.raw_size),
                 calendar: msg.calendar.clone(),
@@ -3226,5 +3497,101 @@ mod tests {
         });
         assert!(after.is_empty());
         assert!(store.delete_label(&created.id).is_err());
+    }
+    fn incoming(folder: &str, local: &str, uid: u32) -> IncomingMessage {
+        IncomingMessage {
+            dedupe_key: "multi-1@example.com".to_string(),
+            message_id: Some("multi-1@example.com".to_string()),
+            references: vec![],
+            in_reply_to: vec![],
+            folder: folder.to_string(),
+            local_folder: local.to_string(),
+            from: Contact::new("Alice", "alice@example.com"),
+            to: vec![Contact::new("Ming", "ming@example.com")],
+            cc: vec![],
+            subject: "多資料夾測試".to_string(),
+            date: Utc::now(),
+            read: false,
+            starred: false,
+            body_md: "body".to_string(),
+            attachments: vec![],
+            imap_uid: Some(uid),
+            uid_validity: Some(7),
+            raw_sha256: "0".repeat(64),
+            raw_size: 100,
+            calendar: None,
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn multi_folder_import_dedupes_and_reconciles() {
+        let (_dir, store) = test_store();
+        store
+            .save_server_folders(vec![
+                ServerFolderDef {
+                    name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    delimiter: Some("/".into()),
+                    special_use: None,
+                    local_id: "inbox".into(),
+                    selectable: true,
+                },
+                ServerFolderDef {
+                    name: "專案/曜星".into(),
+                    display_name: "專案/曜星".into(),
+                    delimiter: Some("/".into()),
+                    special_use: None,
+                    local_id: "imap:專案/曜星".into(),
+                    selectable: true,
+                },
+            ])
+            .unwrap();
+
+        // Same message in INBOX and a custom folder: one local copy,
+        // two recorded locations, visible in the custom folder view
+        // after the INBOX copy disappears on the server.
+        let r1 = store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        assert_eq!(r1.added, 1);
+        let r2 = store
+            .import_incoming(vec![incoming("專案/曜星", "imap:專案/曜星", 3)])
+            .unwrap();
+        assert_eq!(r2.added, 0, "same Message-ID must not duplicate");
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(email.imap_locations.len(), 2);
+        assert_eq!(email.folder, "inbox", "primary view kept while INBOX location exists");
+
+        // Server-side: removed from INBOX only -> view follows to custom.
+        let present: HashSet<u32> = HashSet::new();
+        store.reconcile_folder("INBOX", &present, Some(7)).unwrap();
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(email.imap_locations.len(), 1);
+        assert_eq!(email.folder, "imap:專案/曜星");
+        assert!(!email.remote_deleted);
+        let custom = store.list_threads(&ThreadQuery {
+            folder: Some("imap:專案/曜星".into()),
+            ..Default::default()
+        });
+        assert!(custom.iter().any(|t| t.email_ids.contains(&id)));
+        // Bootstrap exposes the custom folder.
+        let boot = store.bootstrap();
+        assert!(boot
+            .folders
+            .iter()
+            .any(|f| f.custom && f.id == "imap:專案/曜星" && f.name.as_deref() == Some("曜星")));
+
+        // Gone everywhere: kept locally, flagged remote_deleted.
+        store.reconcile_folder("專案/曜星", &present, Some(7)).unwrap();
+        let email = store.email_by_id(&id).unwrap();
+        assert!(email.imap_locations.is_empty());
+        assert!(email.remote_deleted);
+
+        // Reappears: flag clears, location recorded again.
+        store.import_incoming(vec![incoming("INBOX", "inbox", 11)]).unwrap();
+        let email = store.email_by_id(&id).unwrap();
+        assert!(!email.remote_deleted);
+        assert_eq!(email.imap_locations.len(), 1);
+        assert_eq!(email.folder, "inbox");
     }
 }

@@ -3,7 +3,8 @@
 use crate::markdown::{html_to_markdown, make_snippet};
 use crate::calendar::parse_calendar_invite;
 use crate::model::{
-    normalize_subject, Attachment, AuthMethodResult, AuthResults, CalendarInvite, Contact, Email,
+    decode_modified_utf7, folder_names_equal, local_folder_id, normalize_subject, Attachment, AuthMethodResult, AuthResults, CalendarInvite,
+    Contact, Email, ImapLocation, ServerFolderDef,
 };
 use crate::settings::AccountSettings;
 use crate::store::Store;
@@ -43,7 +44,10 @@ pub struct IncomingMessage {
     pub references: Vec<String>,
     #[allow(dead_code)]
     pub in_reply_to: Vec<String>,
+    /// Server folder name the message was fetched from.
     pub folder: String,
+    /// Local view id that server folder maps to (inbox/sent/.../imap:<name>).
+    pub local_folder: String,
     pub from: Contact,
     pub to: Vec<Contact>,
     pub cc: Vec<Contact>,
@@ -68,6 +72,27 @@ pub struct IncomingMessage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FolderSyncReport {
+    pub folder: String,
+    pub local_folder: String,
+    pub total_in_mailbox: u32,
+    pub fetched: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    /// Records changed by server-side move/delete reconciliation.
+    pub reconciled: usize,
+    pub errors: Vec<String>,
+    /// True when this run only fetched UIDs newer than the saved sync state.
+    pub incremental: bool,
+    /// Highest IMAP UID now covered by the saved sync state (0 when unknown).
+    pub last_uid: u32,
+}
+
+/// Aggregate report for a multi-folder sync. The flat fields are totals
+/// across folders (kept for older clients); `folders` has the breakdown.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncReport {
     pub folder: String,
     pub total_in_mailbox: u32,
@@ -76,10 +101,35 @@ pub struct SyncReport {
     pub updated: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
-    /// True when this run only fetched UIDs newer than the saved sync state.
     pub incremental: bool,
-    /// Highest IMAP UID now covered by the saved sync state (0 when unknown).
     pub last_uid: u32,
+    #[serde(default)]
+    pub folders: Vec<FolderSyncReport>,
+}
+
+impl SyncReport {
+    fn aggregate(folders: Vec<FolderSyncReport>) -> Self {
+        let mut report = SyncReport {
+            folder: folders
+                .iter()
+                .map(|f| f.folder.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+            total_in_mailbox: folders.iter().map(|f| f.total_in_mailbox).sum(),
+            fetched: folders.iter().map(|f| f.fetched).sum(),
+            added: folders.iter().map(|f| f.added).sum(),
+            updated: folders.iter().map(|f| f.updated).sum(),
+            skipped: folders.iter().map(|f| f.skipped).sum(),
+            errors: folders.iter().flat_map(|f| f.errors.clone()).collect(),
+            incremental: !folders.is_empty() && folders.iter().all(|f| f.incremental),
+            last_uid: folders.iter().map(|f| f.last_uid).max().unwrap_or(0),
+            folders,
+        };
+        if report.folder.is_empty() {
+            report.folder = "INBOX".to_string();
+        }
+        report
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,15 +171,192 @@ pub fn test_imap(settings: &AccountSettings) -> Result<String, String> {
     Ok(format!("IMAP 連線成功：{folder} 共 {} 封郵件", mailbox.exists))
 }
 
-/// Incremental sync state persisted next to settings.json (never inside it): which
-/// account/folder/UIDVALIDITY the saved `last_uid` belongs to.
+// ---------------------------------------------------------------------------
+// Folder discovery (LIST + SPECIAL-USE + STATUS)
+// ---------------------------------------------------------------------------
+
+/// One server folder as shown in the settings folder picker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapFolderInfo {
+    /// Server folder name (wire form; stored in settings when checked).
+    pub name: String,
+    /// Human-readable name (modified UTF-7 decoded).
+    pub display_name: String,
+    pub delimiter: Option<String>,
+    /// sent | drafts | trash | junk | archive | all | flagged
+    pub special_use: Option<String>,
+    /// Local view id this folder maps to.
+    pub local_id: String,
+    pub selectable: bool,
+    pub messages: Option<u32>,
+    pub unseen: Option<u32>,
+    /// Checked in the current settings (or a sensible default when the
+    /// settings have never stored a folder list).
+    pub selected: bool,
+}
+
+impl ImapFolderInfo {
+    pub fn def(&self) -> ServerFolderDef {
+        ServerFolderDef {
+            name: self.name.clone(),
+            display_name: self.display_name.clone(),
+            delimiter: self.delimiter.clone(),
+            special_use: self.special_use.clone(),
+            local_id: self.local_id.clone(),
+            selectable: self.selectable,
+        }
+    }
+}
+
+/// Guess SPECIAL-USE from a conventional folder name (servers without
+/// RFC 6154). Matches the leaf segment, case-insensitively.
+pub fn guess_special_use(name: &str, delimiter: Option<&str>) -> Option<&'static str> {
+    let leaf = match delimiter {
+        Some(d) if !d.is_empty() => name.rsplit(d).next().unwrap_or(name),
+        _ => name.rsplit(['/', '.']).next().unwrap_or(name),
+    };
+    let leaf = decode_modified_utf7(leaf).trim().to_ascii_lowercase();
+    match leaf.as_str() {
+        "sent" | "sent items" | "sent mail" | "sent messages" | "已寄出" | "寄件備份" => Some("sent"),
+        "drafts" | "draft" | "草稿" => Some("drafts"),
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "垃圾桶" | "已刪除" => {
+            Some("trash")
+        }
+        "junk" | "junk mail" | "spam" | "垃圾郵件" => Some("junk"),
+        "archive" | "archives" | "封存" => Some("archive"),
+        "all mail" | "all" => Some("all"),
+        "flagged" | "starred" | "important" => Some("flagged"),
+        _ => None,
+    }
+}
+
+fn special_use_from_attributes(attributes: &[String]) -> Option<String> {
+    for attr in attributes {
+        let value = match attr.as_str() {
+            "Sent" => Some("sent"),
+            "Drafts" => Some("drafts"),
+            "Trash" => Some("trash"),
+            "Junk" => Some("junk"),
+            "Archive" => Some("archive"),
+            "All" => Some("all"),
+            "Flagged" => Some("flagged"),
+            _ => None,
+        };
+        if let Some(value) = value {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// LIST all server folders with SPECIAL-USE + STATUS counts.
+pub fn list_imap_folders(settings: &AccountSettings) -> Result<Vec<ImapFolderInfo>, String> {
+    let mut session = connect_imap(settings)?;
+    let result = list_folders_on_session(&mut session, settings);
+    let _ = session.logout();
+    result
+}
+
+fn list_folders_on_session(
+    session: &mut imap::Session<imap::Connection>,
+    settings: &AccountSettings,
+) -> Result<Vec<ImapFolderInfo>, String> {
+    let names = session
+        .list(None, Some("*"))
+        .map_err(|e| format!("無法列出 IMAP 資料夾：{e}"))?;
+    let checked = settings.sync_folders();
+    let legacy = settings.imap_folders.is_empty();
+    let mut folders: Vec<ImapFolderInfo> = Vec::new();
+    for name in names.iter() {
+        // The imap crate does not re-export NameAttribute; its Debug form is
+        // the variant name (Sent/Drafts/Trash/Junk/Archive/All/Flagged/
+        // NoSelect/...), which is stable enough to match on.
+        let attributes: Vec<String> = name
+            .attributes()
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect();
+        let server_name = name.name().to_string();
+        let delimiter = name.delimiter().map(|d| d.to_string());
+        let selectable = !attributes.iter().any(|a| a == "NoSelect");
+        let special_use = special_use_from_attributes(&attributes)
+            .or_else(|| guess_special_use(&server_name, delimiter.as_deref()).map(str::to_string));
+        let local_id = local_folder_id(&server_name, special_use.as_deref());
+        let (messages, unseen) = if selectable {
+            match session.status(&server_name, "(MESSAGES UNSEEN)") {
+                Ok(mailbox) => (Some(mailbox.exists), mailbox.unseen),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        // Default selection for legacy settings: INBOX + special-use
+        // folders (except virtual All/Flagged, which duplicate other mail).
+        let selected = if legacy {
+            server_name.eq_ignore_ascii_case("INBOX")
+                || matches!(
+                    special_use.as_deref(),
+                    Some("sent" | "drafts" | "trash" | "junk" | "archive")
+                )
+                || checked.iter().any(|f| folder_names_equal(f, &server_name))
+        } else {
+            checked.iter().any(|f| folder_names_equal(f, &server_name))
+        };
+        folders.push(ImapFolderInfo {
+            display_name: decode_modified_utf7(&server_name),
+            name: server_name,
+            delimiter,
+            special_use,
+            local_id,
+            selectable,
+            messages,
+            unseen,
+            selected,
+        });
+    }
+    // Stable, useful order: INBOX, special-use in view order, then custom A-Z.
+    let rank = |f: &ImapFolderInfo| -> (u8, String) {
+        let order = if f.name.eq_ignore_ascii_case("INBOX") {
+            0
+        } else {
+            match f.special_use.as_deref() {
+                Some("sent") => 1,
+                Some("drafts") => 2,
+                Some("archive") => 3,
+                Some("junk") => 4,
+                Some("trash") => 5,
+                Some("all") => 7,
+                Some("flagged") => 8,
+                _ => 6,
+            }
+        };
+        (order, f.display_name.to_lowercase())
+    };
+    folders.sort_by_key(rank);
+    Ok(folders)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental sync state (per folder)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderSyncState {
+    uid_validity: Option<u32>,
+    last_uid: u32,
+}
+
+/// Incremental sync state persisted next to settings.json: per-folder
+/// UIDVALIDITY + last synced UID. The v1 single-folder shape
+/// ({account, folder, uidValidity, lastUid}) is migrated on load.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncState {
     account: String,
-    folder: String,
-    uid_validity: Option<u32>,
-    last_uid: u32,
+    #[serde(default)]
+    folders: std::collections::HashMap<String, FolderSyncState>,
     updated_at: String,
 }
 
@@ -137,14 +364,56 @@ fn sync_state_path(store: &Store) -> std::path::PathBuf {
     store.data_dir().join("sync-state.json")
 }
 
-fn load_sync_state(store: &Store) -> Option<SyncState> {
-    let raw = std::fs::read(sync_state_path(store)).ok()?;
-    serde_json::from_slice(&raw).ok()
+fn parse_sync_state(raw: &[u8]) -> Option<SyncState> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if value.get("folders").is_some() {
+        return serde_json::from_value(value).ok();
+    }
+    // v1: {account, folder, uidValidity, lastUid, updatedAt}
+    let account = value.get("account")?.as_str()?.to_string();
+    let folder = value.get("folder")?.as_str()?.to_string();
+    let mut folders = std::collections::HashMap::new();
+    folders.insert(
+        folder,
+        FolderSyncState {
+            uid_validity: value
+                .get("uidValidity")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            last_uid: value
+                .get("lastUid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+        },
+    );
+    Some(SyncState {
+        account,
+        folders,
+        updated_at: value
+            .get("updatedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+fn load_sync_state(store: &Store, account: &str) -> SyncState {
+    let loaded = std::fs::read(sync_state_path(store))
+        .ok()
+        .and_then(|raw| parse_sync_state(&raw));
+    match loaded {
+        Some(state) if state.account == account => state,
+        _ => SyncState {
+            account: account.to_string(),
+            folders: std::collections::HashMap::new(),
+            updated_at: String::new(),
+        },
+    }
 }
 
 fn save_sync_state(store: &Store, state: &SyncState) {
-    // A failed state save only costs a re-fetch next time (Message-ID dedupe keeps
-    // the vault correct), so warn instead of failing an otherwise good sync.
+    // A failed state save only costs a re-fetch next time (Message-ID dedupe
+    // keeps the vault correct), so warn instead of failing a good sync.
     let result = serde_json::to_vec_pretty(state)
         .map_err(|e| e.to_string())
         .and_then(|bytes| std::fs::write(sync_state_path(store), bytes).map_err(|e| e.to_string()));
@@ -153,133 +422,489 @@ fn save_sync_state(store: &Store, state: &SyncState) {
     }
 }
 
-/// Decide the incremental starting point: only when the saved state belongs to the
-/// same account + folder, the server UIDVALIDITY still matches, and we have a
-/// non-zero last UID. Anything else means a full "latest sync_limit" fetch.
+/// Decide the incremental starting point for one folder: only when the saved
+/// UIDVALIDITY still matches and we have a non-zero last UID. Anything else
+/// means a full "latest sync_limit" fetch for that folder.
 fn incremental_from(
-    state: Option<&SyncState>,
-    account: &str,
+    state: &SyncState,
     folder: &str,
     uid_validity: Option<u32>,
 ) -> Option<u32> {
-    let state = state?;
-    if state.account != account || state.folder != folder {
-        return None;
-    }
-    match (state.uid_validity, uid_validity) {
-        (Some(saved), Some(current)) if saved == current && state.last_uid > 0 => Some(state.last_uid),
+    let saved = state
+        .folders
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(folder))
+        .map(|(_, s)| s)?;
+    match (saved.uid_validity, uid_validity) {
+        (Some(saved_v), Some(current)) if saved_v == current && saved.last_uid > 0 => {
+            Some(saved.last_uid)
+        }
         _ => None,
     }
 }
 
-/// Sync the configured folder into the Markdown vault (deduplicated by Message-ID).
-///
-/// Incremental: when `sync-state.json` matches account + folder + UIDVALIDITY, only
-/// UIDs greater than the saved `last_uid` are fetched (`UID FETCH last+1:*`; the
-/// trailing `*` may return the newest message again when there is nothing new, so
-/// UIDs <= last_uid are filtered out). First sync, a UIDVALIDITY change, or an
-/// account/folder change falls back to fetching the latest `sync_limit` messages
-/// and resets the state. `last_uid` only advances after a successful import, and
-/// only up to the highest UID that parsed cleanly.
+/// Sync every checked folder into the Markdown vault.
 pub fn sync_mailbox(store: &Store, settings: &AccountSettings) -> Result<SyncReport, String> {
-    let folder = if settings.imap_folder.trim().is_empty() { "INBOX" } else { settings.imap_folder.trim() }.to_string();
+    sync_folders(store, settings, None)
+}
+
+/// Sync the given folders (or all checked folders when `only` is None).
+///
+/// Each folder syncs incrementally with its own saved state; `sync_limit`
+/// applies per folder on first sync / UIDVALIDITY change. After importing,
+/// each folder is reconciled against the UIDs still on the server so
+/// server-side moves/deletes by other clients are reflected locally.
+/// One folder failing does not stop the others; errors land in the report.
+pub fn sync_folders(
+    store: &Store,
+    settings: &AccountSettings,
+    only: Option<&[String]>,
+) -> Result<SyncReport, String> {
     let account = settings.email.trim().to_ascii_lowercase();
     let limit = settings.sync_limit.clamp(1, 1000);
+    let targets: Vec<String> = match only {
+        Some(folders) => folders.to_vec(),
+        None => settings.sync_folders(),
+    };
     let mut session = connect_imap(settings)?;
 
-    let mailbox = session
-        .select(&folder)
-        .map_err(|e| format!("無法開啟 IMAP 資料夾「{folder}」：{e}"))?;
-    let exists = mailbox.exists;
-    let uid_validity = mailbox.uid_validity;
-    let saved_state = load_sync_state(store);
-    let incremental_from = incremental_from(saved_state.as_ref(), &account, &folder, uid_validity);
-    let mut report = SyncReport {
-        folder: folder.clone(),
-        total_in_mailbox: exists,
+    // Refresh folder defs (special-use mapping for local views + moves).
+    // Discovery failure is non-fatal: fall back to stored defs / guessing.
+    let defs: Vec<ServerFolderDef> = match list_folders_on_session(&mut session, settings) {
+        Ok(folders) => {
+            let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
+            let _ = store.save_server_folders(defs.clone());
+            defs
+        }
+        Err(_) => store.server_folders(),
+    };
+    // Resolve a checked folder (possibly user-typed UTF-8) to the
+    // server's canonical protocol name (modified UTF-7 from LIST).
+    let resolve = |target: &str| -> (String, String) {
+        match defs.iter().find(|d| folder_names_equal(&d.name, target)) {
+            Some(def) => (def.name.clone(), def.local_id.clone()),
+            None => (
+                target.to_string(),
+                local_folder_id(target, guess_special_use(target, None)),
+            ),
+        }
+    };
+
+    let mut state = load_sync_state(store, &account);
+    let mut reports: Vec<FolderSyncReport> = Vec::new();
+    for target in &targets {
+        let (folder, local_folder) = resolve(target);
+        let report = sync_one_folder(
+            store,
+            &mut session,
+            &folder,
+            &local_folder,
+            limit,
+            &mut state,
+        );
+        reports.push(report);
+        // Persist after each folder so one failure keeps the others' state.
+        state.updated_at = Utc::now().to_rfc3339();
+        save_sync_state(store, &state);
+    }
+    let _ = session.logout();
+    Ok(SyncReport::aggregate(reports))
+}
+
+fn sync_one_folder(
+    store: &Store,
+    session: &mut imap::Session<imap::Connection>,
+    folder: &str,
+    local_folder: &str,
+    limit: u32,
+    state: &mut SyncState,
+) -> FolderSyncReport {
+    let mut report = FolderSyncReport {
+        folder: folder.to_string(),
+        local_folder: local_folder.to_string(),
+        total_in_mailbox: 0,
         fetched: 0,
         added: 0,
         updated: 0,
         skipped: 0,
+        reconciled: 0,
         errors: Vec::new(),
-        incremental: incremental_from.is_some(),
-        last_uid: incremental_from.unwrap_or(0),
+        incremental: false,
+        last_uid: 0,
     };
-    if exists == 0 {
-        let _ = session.logout();
-        save_sync_state(store, &SyncState {
-            account,
-            folder,
-            uid_validity,
-            last_uid: incremental_from.unwrap_or(0),
-            updated_at: Utc::now().to_rfc3339(),
-        });
-        return Ok(report);
-    }
-
-    let query = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
-    let fetches = match incremental_from {
-        Some(last_uid) => session
-            .uid_fetch(format!("{}:*", last_uid.saturating_add(1)), query)
-            .map_err(|e| format!("增量下載郵件失敗：{e}"))?,
-        None => {
-            let start = exists.saturating_sub(limit.saturating_sub(1)).max(1);
-            session
-                .fetch(format!("{start}:*"), query)
-                .map_err(|e| format!("下載郵件失敗：{e}"))?
+    let mailbox = match session.select(folder) {
+        Ok(mailbox) => mailbox,
+        Err(e) => {
+            report.errors.push(format!("無法開啟 IMAP 資料夾「{folder}」：{e}"));
+            return report;
         }
     };
+    let exists = mailbox.exists;
+    let uid_validity = mailbox.uid_validity;
+    report.total_in_mailbox = exists;
+    let incremental_from = incremental_from(state, folder, uid_validity);
+    report.incremental = incremental_from.is_some();
+    report.last_uid = incremental_from.unwrap_or(0);
 
-    let mut incoming: Vec<IncomingMessage> = Vec::new();
+    // Current UID set for reconciliation (server-side moves/deletes).
+    let present_uids: std::collections::HashSet<u32> = if exists > 0 {
+        session
+            .uid_search("ALL")
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut max_parsed_uid = incremental_from.unwrap_or(0);
-    for fetch in fetches.iter() {
-        let uid = fetch.uid;
-        if let (Some(last_uid), Some(uid)) = (incremental_from, uid) {
-            if uid <= last_uid {
-                // `UID FETCH n:*` returns the newest message even when n is past
-                // the end; that one is already synced.
-                continue;
-            }
-        }
-        let raw = match fetch.body() {
-            Some(body) => body,
+    if exists > 0 {
+        let query = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
+        let fetches = match incremental_from {
+            Some(last_uid) => session.uid_fetch(format!("{}:*", last_uid.saturating_add(1)), query),
             None => {
-                report.errors.push("伺服器回傳的郵件缺少內容，已略過".to_string());
-                continue;
+                let start = exists.saturating_sub(limit.saturating_sub(1)).max(1);
+                session.fetch(format!("{start}:*"), query)
             }
         };
-        let seen = fetch.flags().iter().any(|f| matches!(f, Flag::Seen));
-        let flagged = fetch.flags().iter().any(|f| matches!(f, Flag::Flagged));
-        let internal_date = fetch.internal_date().map(|d| d.with_timezone(&Utc));
-        match parse_fetched_message(raw, &folder, seen, flagged, internal_date, uid, uid_validity) {
-            Some(msg) => {
-                report.fetched += 1;
-                if let Some(uid) = uid {
-                    max_parsed_uid = max_parsed_uid.max(uid);
+        match fetches {
+            Ok(fetches) => {
+                let mut incoming: Vec<IncomingMessage> = Vec::new();
+                for fetch in fetches.iter() {
+                    let uid = fetch.uid;
+                    if let (Some(last_uid), Some(uid)) = (incremental_from, uid) {
+                        if uid <= last_uid {
+                            continue;
+                        }
+                    }
+                    let raw = match fetch.body() {
+                        Some(body) => body,
+                        None => {
+                            report.errors.push("伺服器回傳的郵件缺少內容，已略過".to_string());
+                            continue;
+                        }
+                    };
+                    let seen = fetch.flags().iter().any(|f| matches!(f, Flag::Seen));
+                    let flagged = fetch.flags().iter().any(|f| matches!(f, Flag::Flagged));
+                    let internal_date = fetch.internal_date().map(|d| d.with_timezone(&Utc));
+                    match parse_fetched_message(
+                        raw,
+                        folder,
+                        local_folder,
+                        seen,
+                        flagged,
+                        internal_date,
+                        uid,
+                        uid_validity,
+                    ) {
+                        Some(msg) => {
+                            report.fetched += 1;
+                            if let Some(uid) = uid {
+                                max_parsed_uid = max_parsed_uid.max(uid);
+                            }
+                            incoming.push(msg);
+                        }
+                        None => report.errors.push("無法解析一封郵件內容，已略過".to_string()),
+                    }
                 }
-                incoming.push(msg);
+                match store.import_incoming(incoming) {
+                    Ok(result) => {
+                        report.added = result.added;
+                        report.updated = result.updated;
+                        report.skipped = result.skipped;
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("寫入 Markdown 郵件庫失敗：{e}"));
+                        return report;
+                    }
+                }
             }
-            None => report.errors.push("無法解析一封郵件內容，已略過".to_string()),
+            Err(e) => {
+                report.errors.push(format!("下載郵件失敗（{folder}）：{e}"));
+                return report;
+            }
+        }
+    }
+
+    // Reflect server-side moves/deletes made by other clients.
+    match store.reconcile_folder(folder, &present_uids, uid_validity) {
+        Ok(changed) => report.reconciled = changed,
+        Err(e) => report.errors.push(format!("資料夾狀態校正失敗（{folder}）：{e}")),
+    }
+
+    report.last_uid = max_parsed_uid;
+    state.folders.insert(
+        folder.to_string(),
+        FolderSyncState {
+            uid_validity,
+            last_uid: max_parsed_uid,
+        },
+    );
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Server-side moves / permanent deletes (bulk actions sync back)
+// ---------------------------------------------------------------------------
+
+/// One message to move (or permanently delete) on the server.
+#[derive(Clone, Debug)]
+pub struct ServerMoveItem {
+    pub email: Email,
+    /// Target local view (archive/trash/junk/inbox) or "delete" for
+    /// permanent deletion.
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerMoveOutcome {
+    pub email_id: String,
+    pub target: String,
+    /// Source server folder the message was moved from.
+    pub source_folder: String,
+    /// New location after the move (None for delete, or when the new UID
+    /// could not be determined yet).
+    pub new_location: Option<ImapLocation>,
+    pub error: Option<String>,
+}
+
+fn conventional_folder_name(special_use: &str) -> &'static str {
+    match special_use {
+        "archive" => "Archive",
+        "trash" => "Trash",
+        "junk" => "Junk",
+        "sent" => "Sent",
+        "drafts" => "Drafts",
+        _ => "Archive",
+    }
+}
+
+/// Resolve the server folder for a local target view: special-use match
+/// first (All Mail counts as archive), conventional name second, creating
+/// the folder when the server has neither.
+fn resolve_target_folder(
+    session: &mut imap::Session<imap::Connection>,
+    defs: &[ServerFolderDef],
+    target: &str,
+) -> Result<String, String> {
+    if target == "inbox" {
+        return Ok("INBOX".to_string());
+    }
+    if let Some(def) = defs
+        .iter()
+        .find(|d| d.special_use.as_deref() == Some(target))
+    {
+        return Ok(def.name.clone());
+    }
+    if target == "archive" {
+        if let Some(def) = defs.iter().find(|d| d.special_use.as_deref() == Some("all")) {
+            return Ok(def.name.clone());
+        }
+    }
+    let conventional = conventional_folder_name(target);
+    if let Some(def) = defs
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(conventional))
+    {
+        return Ok(def.name.clone());
+    }
+    session
+        .create(conventional)
+        .map_err(|e| format!("伺服器沒有對應的「{target}」資料夾，建立「{conventional}」也失敗：{e}"))?;
+    Ok(conventional.to_string())
+}
+
+fn capabilities_include(session: &mut imap::Session<imap::Connection>, wanted: &str) -> bool {
+    session
+        .capabilities()
+        .map(|caps| {
+            caps.iter()
+                .any(|cap| format!("{cap:?}").to_ascii_uppercase().contains(wanted))
+        })
+        .unwrap_or(false)
+}
+
+/// Move one message between server folders; returns the new UID when it can
+/// be determined (searched by Message-ID in the target afterwards).
+fn move_one_on_server(
+    session: &mut imap::Session<imap::Connection>,
+    email: &Email,
+    source: &ImapLocation,
+    target_folder: &str,
+    has_move: bool,
+    has_uidplus: bool,
+) -> Result<Option<ImapLocation>, String> {
+    let uid = source
+        .uid
+        .ok_or_else(|| "本地沒有記錄這封郵件的 IMAP UID，無法在伺服器上移動".to_string())?;
+    let mailbox = session
+        .select(&source.folder)
+        .map_err(|e| format!("無法開啟來源資料夾「{}」：{e}", source.folder))?;
+    if let (Some(saved), Some(current)) = (source.uid_validity, mailbox.uid_validity) {
+        if saved != current {
+            return Err(format!(
+                "來源資料夾「{}」的 UIDVALIDITY 已變更，請先同步再移動",
+                source.folder
+            ));
+        }
+    }
+    if has_move {
+        session
+            .uid_mv(uid.to_string(), target_folder)
+            .map_err(|e| format!("伺服器移動郵件失敗（UID MOVE）：{e}"))?;
+    } else {
+        session
+            .uid_copy(uid.to_string(), target_folder)
+            .map_err(|e| format!("伺服器複製郵件失敗（UID COPY）：{e}"))?;
+        session
+            .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+            .map_err(|e| format!("標記刪除失敗：{e}"))?;
+        if has_uidplus {
+            session
+                .uid_expunge(uid.to_string())
+                .map_err(|e| format!("清除已刪除郵件失敗（UID EXPUNGE）：{e}"))?;
+        } else {
+            session
+                .expunge()
+                .map_err(|e| format!("清除已刪除郵件失敗（EXPUNGE）：{e}"))?;
+        }
+    }
+    // Find the new UID in the target folder (best effort; sync reconciles).
+    let target_mailbox = session.examine(target_folder).ok();
+    let target_validity = target_mailbox.and_then(|m| m.uid_validity);
+    let new_uid = email.message_id.as_deref().and_then(|mid| {
+        let query = message_id_search_query(mid);
+        let mut uids: Vec<u32> = session
+            .uid_search(&query)
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default();
+        if uids.is_empty() {
+            if let Some(found) = scan_folder_for_message_id(session, mid) {
+                uids.push(found);
+            }
+        }
+        uids.into_iter().max()
+    });
+    Ok(Some(ImapLocation {
+        folder: target_folder.to_string(),
+        uid: new_uid,
+        uid_validity: target_validity,
+    }))
+}
+
+fn delete_one_on_server(
+    session: &mut imap::Session<imap::Connection>,
+    source: &ImapLocation,
+    has_uidplus: bool,
+) -> Result<(), String> {
+    let uid = source
+        .uid
+        .ok_or_else(|| "本地沒有記錄這封郵件的 IMAP UID，無法在伺服器上刪除".to_string())?;
+    session
+        .select(&source.folder)
+        .map_err(|e| format!("無法開啟來源資料夾「{}」：{e}", source.folder))?;
+    session
+        .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+        .map_err(|e| format!("標記刪除失敗：{e}"))?;
+    if has_uidplus {
+        session
+            .uid_expunge(uid.to_string())
+            .map_err(|e| format!("永久刪除失敗（UID EXPUNGE）：{e}"))?;
+    } else {
+        session
+            .expunge()
+            .map_err(|e| format!("永久刪除失敗（EXPUNGE）：{e}"))?;
+    }
+    Ok(())
+}
+
+/// Apply bulk move/delete actions on the IMAP server. Each item succeeds or
+/// fails independently; the caller only mirrors successes locally.
+pub fn apply_server_moves(
+    settings: &AccountSettings,
+    defs: &[ServerFolderDef],
+    items: &[ServerMoveItem],
+) -> Result<Vec<ServerMoveOutcome>, String> {
+    let mut session = connect_imap(settings)?;
+    // Refresh defs so special-use targets are current.
+    let defs: Vec<ServerFolderDef> = match list_folders_on_session(&mut session, settings) {
+        Ok(folders) => folders.iter().map(|f| f.def()).collect(),
+        Err(_) => defs.to_vec(),
+    };
+    let has_move = capabilities_include(&mut session, "MOVE");
+    let has_uidplus = capabilities_include(&mut session, "UIDPLUS");
+    let mut outcomes = Vec::new();
+    for item in items {
+        let email = &item.email;
+        // Source: prefer the location matching the current local view.
+        let source = email
+            .imap_locations
+            .iter()
+            .find(|loc| {
+                defs.iter()
+                    .find(|d| folder_names_equal(&d.name, &loc.folder))
+                    .map(|d| d.local_id == email.folder)
+                    .unwrap_or(false)
+            })
+            .or_else(|| email.imap_locations.first())
+            .cloned();
+        let Some(source) = source else {
+            outcomes.push(ServerMoveOutcome {
+                email_id: email.id.clone(),
+                target: item.target.clone(),
+                source_folder: String::new(),
+                new_location: None,
+                error: Some("這封郵件沒有伺服器位置記錄".to_string()),
+            });
+            continue;
+        };
+        let result = if item.target == "delete" {
+            // Permanent delete removes every server copy.
+            let mut first_error: Option<String> = None;
+            for loc in &email.imap_locations {
+                if let Err(e) = delete_one_on_server(&mut session, loc, has_uidplus) {
+                    first_error = Some(e);
+                    break;
+                }
+            }
+            first_error.map_or(Ok(None), Err)
+        } else {
+            match resolve_target_folder(&mut session, &defs, &item.target) {
+                Ok(target_folder) => {
+                    if folder_names_equal(&target_folder, &source.folder) {
+                        Ok(Some(source.clone()))
+                    } else {
+                        move_one_on_server(
+                            &mut session,
+                            email,
+                            &source,
+                            &target_folder,
+                            has_move,
+                            has_uidplus,
+                        )
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match result {
+            Ok(new_location) => outcomes.push(ServerMoveOutcome {
+                email_id: email.id.clone(),
+                target: item.target.clone(),
+                source_folder: source.folder.clone(),
+                new_location,
+                error: None,
+            }),
+            Err(message) => outcomes.push(ServerMoveOutcome {
+                email_id: email.id.clone(),
+                target: item.target.clone(),
+                source_folder: source.folder.clone(),
+                new_location: None,
+                error: Some(message),
+            }),
         }
     }
     let _ = session.logout();
-
-    let result = store
-        .import_incoming(incoming)
-        .map_err(|e| format!("寫入 Markdown 郵件庫失敗：{e}"))?;
-    report.added = result.added;
-    report.updated = result.updated;
-    report.skipped = result.skipped;
-    report.last_uid = max_parsed_uid;
-    // Only advance the saved state after the import succeeded.
-    save_sync_state(store, &SyncState {
-        account,
-        folder,
-        uid_validity,
-        last_uid: max_parsed_uid,
-        updated_at: Utc::now().to_rfc3339(),
-    });
-    Ok(report)
+    Ok(outcomes)
 }
 
 /// Parse one raw RFC 822 message fetched from IMAP. Returns `None` when the parser cannot
@@ -287,6 +912,7 @@ pub fn sync_mailbox(store: &Store, settings: &AccountSettings) -> Result<SyncRep
 pub fn parse_fetched_message(
     raw: &[u8],
     folder: &str,
+    local_folder: &str,
     seen: bool,
     flagged: bool,
     internal_date: Option<DateTime<Utc>>,
@@ -426,6 +1052,7 @@ pub fn parse_fetched_message(
         references,
         in_reply_to,
         folder: folder.to_string(),
+        local_folder: local_folder.to_string(),
         from,
         to,
         cc,
@@ -876,6 +1503,7 @@ pub fn fetch_raw_eml(settings: &AccountSettings, email: &Email) -> Result<RawEml
     } else {
         settings.imap_folder.trim().to_string()
     };
+    let checked_folders = settings.sync_folders();
     let source_folder = email
         .imap_folder
         .as_deref()
@@ -891,6 +1519,7 @@ pub fn fetch_raw_eml(settings: &AccountSettings, email: &Email) -> Result<RawEml
         message_id.as_deref(),
         &source_folder,
         &configured_folder,
+        &checked_folders,
     );
     let _ = session.logout();
     result
@@ -902,10 +1531,25 @@ fn fetch_raw_eml_inner(
     message_id: Option<&str>,
     source_folder: &str,
     configured_folder: &str,
+    checked_folders: &[String],
 ) -> Result<RawEml, RawEmlError> {
-    // Fast path: exact UID in the source folder, UIDVALIDITY must still match.
+    // Fast path: exact UID in any recorded location, UIDVALIDITY must match.
+    let mut locations: Vec<(String, u32, u32)> = email
+        .imap_locations
+        .iter()
+        .filter_map(|loc| Some((loc.folder.clone(), loc.uid?, loc.uid_validity?)))
+        .collect();
     if let (Some(uid), Some(validity)) = (email.imap_uid, email.uid_validity) {
-        if let Ok(mailbox) = session.examine(source_folder) {
+        if !locations
+            .iter()
+            .any(|(f, u, _)| f.eq_ignore_ascii_case(source_folder) && *u == uid)
+        {
+            locations.push((source_folder.to_string(), uid, validity));
+        }
+    }
+    for (loc_folder, uid, validity) in &locations {
+        let (uid, validity) = (*uid, *validity);
+        if let Ok(mailbox) = session.examine(loc_folder) {
             if mailbox.uid_validity == Some(validity) {
                 if let Some(bytes) = fetch_uid_raw(session, uid) {
                     // Guard against a UID that now points at a different message.
@@ -920,7 +1564,7 @@ fn fetch_raw_eml_inner(
                             sha256,
                             imap_uid: Some(uid),
                             uid_validity: Some(validity),
-                            folder: source_folder.to_string(),
+                            folder: loc_folder.clone(),
                             backfill: email.raw_sha256.is_none(),
                             calendar,
                             auth,
@@ -938,7 +1582,10 @@ fn fetch_raw_eml_inner(
         ));
     };
     let mut folders: Vec<String> = Vec::new();
-    for folder in [source_folder, configured_folder, "INBOX"] {
+    let mut candidates: Vec<&str> = vec![source_folder, configured_folder, "INBOX"];
+    candidates.extend(email.imap_locations.iter().map(|loc| loc.folder.as_str()));
+    candidates.extend(checked_folders.iter().map(|f| f.as_str()));
+    for folder in candidates {
         if !folders.iter().any(|f| f.eq_ignore_ascii_case(folder)) {
             folders.push(folder.to_string());
         }
@@ -1261,7 +1908,7 @@ JVBERi0xLjQ=\r\n\
 
     #[test]
     fn parses_headers_body_and_attachments() {
-        let msg = parse_fetched_message(SAMPLE, "INBOX", false, true, None, Some(42), Some(7)).unwrap();
+        let msg = parse_fetched_message(SAMPLE, "INBOX", "inbox", false, true, None, Some(42), Some(7)).unwrap();
         assert_eq!(msg.message_id.as_deref(), Some("msg-123@example.com"));
         assert_eq!(msg.dedupe_key, "msg-123@example.com");
         assert_eq!(msg.subject, "測試郵件");
@@ -1290,14 +1937,14 @@ JVBERi0xLjQ=\r\n\
     #[test]
     fn plain_text_fallback_and_content_hash_dedupe() {
         let raw = b"From: bob@example.com\r\nTo: alex.lin@webmaila.app\r\nSubject: Plain\r\nDate: Tue, 15 Dec 2026 10:00:00 +0000\r\n\r\nJust text body\r\n";
-        let msg = parse_fetched_message(raw, "INBOX", true, false, None, None, None).unwrap();
+        let msg = parse_fetched_message(raw, "INBOX", "inbox", true, false, None, None, None).unwrap();
         assert_eq!(msg.message_id, None);
         assert!(msg.dedupe_key.starts_with("raw-"));
         assert_eq!(msg.body_md, "Just text body");
         assert!(msg.read);
         assert_eq!(msg.from.email, "bob@example.com");
         // Same content gives the same dedupe key.
-        let again = parse_fetched_message(raw, "INBOX", true, false, None, None, None).unwrap();
+        let again = parse_fetched_message(raw, "INBOX", "inbox", true, false, None, None, None).unwrap();
         assert_eq!(again.dedupe_key, msg.dedupe_key);
     }
 
@@ -1346,33 +1993,6 @@ JVBERi0xLjQ=\r\n\
     }
 
     #[test]
-    fn incremental_sync_decision() {
-        let state = SyncState {
-            account: "ming@example.com".to_string(),
-            folder: "INBOX".to_string(),
-            uid_validity: Some(99),
-            last_uid: 123,
-            updated_at: String::new(),
-        };
-        // Same account/folder/UIDVALIDITY -> incremental from last_uid.
-        assert_eq!(
-            incremental_from(Some(&state), "ming@example.com", "INBOX", Some(99)),
-            Some(123)
-        );
-        // UIDVALIDITY changed -> full fetch.
-        assert_eq!(incremental_from(Some(&state), "ming@example.com", "INBOX", Some(100)), None);
-        // Account or folder changed -> full fetch.
-        assert_eq!(incremental_from(Some(&state), "hua@example.com", "INBOX", Some(99)), None);
-        assert_eq!(incremental_from(Some(&state), "ming@example.com", "Archive", Some(99)), None);
-        // No saved state / server without UIDVALIDITY -> full fetch.
-        assert_eq!(incremental_from(None, "ming@example.com", "INBOX", Some(99)), None);
-        assert_eq!(incremental_from(Some(&state), "ming@example.com", "INBOX", None), None);
-        // last_uid 0 means nothing synced yet -> full fetch.
-        let fresh = SyncState { last_uid: 0, ..state.clone() };
-        assert_eq!(incremental_from(Some(&fresh), "ming@example.com", "INBOX", Some(99)), None);
-    }
-
-    #[test]
     fn parses_authentication_results_pass_and_fail() {
         let raw = b"From: a@example.com\r\nAuthentication-Results: mx.webmaila.test; dkim=pass header.d=example.com header.s=sel1; spf=pass smtp.mailfrom=example.com; dmarc=pass header.from=example.com\r\nDKIM-Signature: v=1; a=rsa-sha256; d=example.com; s=sel1; h=from; bh=abc=; b=def=\r\nSubject: x\r\n\r\nbody\r\n";
         let auth = parse_auth_results(raw).unwrap();
@@ -1418,7 +2038,7 @@ JVBERi0xLjQ=\r\n\
         let raw = format!(
             "From: hua.li@webmaila.test\r\nTo: ming.wang@webmaila.test\r\nSubject: 邀請\r\nMessage-ID: <inv-1@webmaila.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n請參加會議\r\n--b1\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n{ics}--b1--\r\n"
         );
-        let msg = parse_fetched_message(raw.as_bytes(), "INBOX", false, false, None, Some(5), Some(9)).unwrap();
+        let msg = parse_fetched_message(raw.as_bytes(), "INBOX", "inbox", false, false, None, Some(5), Some(9)).unwrap();
         let cal = msg.calendar.expect("calendar parsed");
         assert_eq!(cal.uid, "evt-1@webmaila.test");
         assert_eq!(cal.method, "REQUEST");
@@ -1430,5 +2050,37 @@ JVBERi0xLjQ=\r\n\
             "ics kept as attachment: {:?}",
             msg.attachments.iter().map(|a| &a.name).collect::<Vec<_>>()
         );
+    }
+    #[test]
+    fn decodes_modified_utf7_folder_names() {
+        // &XAhoSA- = 專案 (UTF-16BE base64, ',' for '/'), &- = literal &
+        assert_eq!(decode_modified_utf7("INBOX"), "INBOX");
+        assert_eq!(decode_modified_utf7("&XAhoSA-"), "專案");
+        assert_eq!(decode_modified_utf7("A &- B"), "A & B");
+        assert_eq!(decode_modified_utf7("專案/曜星"), "專案/曜星");
+    }
+
+    #[test]
+    fn guesses_special_use_from_conventional_names() {
+        assert_eq!(guess_special_use("Sent Items", Some("/")), Some("sent"));
+        assert_eq!(guess_special_use("[Gmail]/Sent Mail", Some("/")), Some("sent"));
+        assert_eq!(guess_special_use("Deleted Items", Some("/")), Some("trash"));
+        assert_eq!(guess_special_use("Junk Mail", Some("/")), Some("junk"));
+        assert_eq!(guess_special_use("專案/曜星", Some("/")), None);
+        assert_eq!(guess_special_use("INBOX.Archive", Some(".")), Some("archive"));
+    }
+
+    #[test]
+    fn sync_state_v1_migrates_to_per_folder() {
+        let v1 = br#"{"account":"ming@example.com","folder":"INBOX","uidValidity":42,"lastUid":11,"updatedAt":"2026-12-24T00:00:00Z"}"#;
+        let state = parse_sync_state(v1).unwrap();
+        assert_eq!(state.account, "ming@example.com");
+        assert_eq!(incremental_from(&state, "INBOX", Some(42)), Some(11));
+        assert_eq!(incremental_from(&state, "inbox", Some(42)), Some(11));
+        assert_eq!(incremental_from(&state, "INBOX", Some(43)), None);
+        assert_eq!(incremental_from(&state, "Sent Items", Some(42)), None);
+        let v2 = serde_json::to_vec(&state).unwrap();
+        let round = parse_sync_state(&v2).unwrap();
+        assert_eq!(incremental_from(&round, "INBOX", Some(42)), Some(11));
     }
 }

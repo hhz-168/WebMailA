@@ -208,6 +208,163 @@ fn default_auth_source() -> String {
     "server".to_string()
 }
 
+/// One server-side location of a synced message. The same message can live
+/// in several IMAP folders at once (Gmail-style labels / All Mail); the
+/// vault keeps ONE local copy and records every known location so folder
+/// views, moves and .eml re-fetch stay correct.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapLocation {
+    /// Server folder name exactly as returned by LIST (wire form).
+    pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid_validity: Option<u32>,
+}
+
+/// A server folder discovered via IMAP LIST, persisted in the index so the
+/// sidebar can show custom folders without a live connection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFolderDef {
+    /// Server folder name (wire form, used for SELECT/MOVE).
+    pub name: String,
+    /// Human-readable name (modified UTF-7 decoded).
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    /// sent | drafts | trash | junk | archive | all | flagged (SPECIAL-USE
+    /// attribute, or guessed from a conventional name when unsupported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_use: Option<String>,
+    /// Local view id this folder maps to: inbox/sent/drafts/archive/junk/
+    /// trash, or `imap:<server name>` for custom folders.
+    pub local_id: String,
+    /// False for \Noselect hierarchy nodes (expandable, not a mailbox).
+    /// Defaults true so indexes written before this field still load.
+    #[serde(default = "default_true")]
+    pub selectable: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Map a server folder to its local view id.
+pub fn local_folder_id(server_name: &str, special_use: Option<&str>) -> String {
+    if server_name.eq_ignore_ascii_case("INBOX") {
+        return "inbox".to_string();
+    }
+    match special_use {
+        Some("sent") => "sent".to_string(),
+        Some("drafts") => "drafts".to_string(),
+        Some("trash") => "trash".to_string(),
+        Some("junk") => "junk".to_string(),
+        Some("archive") => "archive".to_string(),
+        // Custom id uses the decoded (display) name so the UI and stored
+        // mail agree whether the server speaks modified UTF-7 or UTF-8.
+        _ => format!("imap:{}", decode_modified_utf7(server_name)),
+    }
+}
+
+
+/// Decode IMAP modified UTF-7 (RFC 3501 §5.1.3) for display. Servers with
+/// UTF8=ACCEPT may return raw UTF-8 instead; that passes through unchanged.
+pub fn decode_modified_utf7(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '&' {
+            out.push(ch);
+            continue;
+        }
+        let mut encoded = String::new();
+        let mut terminated = false;
+        for next in chars.by_ref() {
+            if next == '-' {
+                terminated = true;
+                break;
+            }
+            encoded.push(next);
+        }
+        if !terminated {
+            out.push('&');
+            out.push_str(&encoded);
+            break;
+        }
+        if encoded.is_empty() {
+            out.push('&');
+            continue;
+        }
+        let b64 = encoded.replace(',', "/");
+        match base64_decode(&b64) {
+            Some(bytes) if bytes.len() % 2 == 0 => {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                match String::from_utf16(&units) {
+                    Ok(decoded) => out.push_str(&decoded),
+                    Err(_) => {
+                        out.push('&');
+                        out.push_str(&encoded);
+                        out.push('-');
+                    }
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(&encoded);
+                out.push('-');
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut values = Vec::with_capacity(input.len());
+    for ch in input.bytes() {
+        if ch == b'=' {
+            break;
+        }
+        values.push(TABLE.iter().position(|&c| c == ch)? as u32);
+    }
+    let mut out = Vec::new();
+    for chunk in values.chunks(4) {
+        let mut acc: u32 = 0;
+        for (i, v) in chunk.iter().enumerate() {
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Folder-name equality across encodings: the same folder may be recorded
+/// as modified UTF-7 (LIST without UTF8=ACCEPT) or raw UTF-8 (user-typed
+/// settings, UTF8=ACCEPT servers).
+pub fn folder_names_equal(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || decode_modified_utf7(a).eq_ignore_ascii_case(&decode_modified_utf7(b))
+}
+
+/// True for local view ids that represent a custom server folder.
+pub fn is_custom_folder_id(id: &str) -> bool {
+    id.starts_with("imap:")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Email {
@@ -251,8 +408,17 @@ pub struct Email {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid_validity: Option<u32>,
     /// Source IMAP folder the message was synced from (e.g. "INBOX").
+    /// Mirrors the primary entry of `imap_locations` for older readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imap_folder: Option<String>,
+    /// Every known server location of this message (multi-folder sync).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imap_locations: Vec<ImapLocation>,
+    /// The message disappeared from every synced server folder (moved to an
+    /// unsynced folder or permanently deleted elsewhere). The local copy is
+    /// kept — it may be the only one left — and flagged instead of deleted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_deleted: bool,
     /// SHA-256 (hex) of the raw RFC 822 bytes as fetched, for re-fetch verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_sha256: Option<String>,
@@ -267,6 +433,10 @@ pub struct Email {
     pub auth: Option<AuthResults>,
     #[serde(default)]
     pub body_md: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_category() -> String {
@@ -369,6 +539,29 @@ pub struct FolderInfo {
     pub id: String,
     pub unread: u64,
     pub total: u64,
+    /// Display name for custom server folders (leaf name for the sidebar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Full server folder name for custom folders (tooltip / path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_use: Option<String>,
+    /// True when this is a custom IMAP server folder (`imap:<name>` id).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom: bool,
+    /// Hierarchy delimiter for custom folders ("/" or "."), so the
+    /// sidebar can render the server folder tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    /// False for \Noselect / unsynced intermediate nodes: shown in the
+    /// tree for hierarchy, but clicking only expands/collapses.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub selectable: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -411,6 +604,13 @@ pub struct Bootstrap {
 pub struct BulkResult {
     pub updated: usize,
     pub deleted: Vec<String>,
+    /// Messages whose move/delete was also applied on the IMAP server.
+    #[serde(default)]
+    pub server_moved: usize,
+    /// Per-message server failures; those messages were left unchanged
+    /// locally as well (no pretending the move succeeded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -89,6 +89,9 @@ export interface Email {
   imapUid?: number | null
   uidValidity?: number | null
   imapFolder?: string | null
+  imapLocations?: ImapLocation[]
+  /** Gone from every synced server folder; local copy kept and flagged. */
+  remoteDeleted?: boolean
   rawSha256?: string | null
   rawSize?: number | null
   calendar?: CalendarInvite | null
@@ -100,6 +103,12 @@ export interface ForwardOriginalRequest {
   to: string[]
   cc?: string[]
   note?: string
+}
+
+export interface ImapLocation {
+  folder: string
+  uid?: number | null
+  uidValidity?: number | null
 }
 
 export interface ThreadSummary {
@@ -144,6 +153,28 @@ export interface FolderInfo {
   id: string
   unread: number
   total: number
+  /** Leaf display name for custom server folders. */
+  name?: string | null
+  /** Full server folder path for custom folders. */
+  imapName?: string | null
+  specialUse?: string | null
+  custom?: boolean
+  /** Hierarchy delimiter ("/" or ".") for custom folders. */
+  delimiter?: string | null
+  /** False for \Noselect / unsynced intermediate tree nodes. */
+  selectable?: boolean
+}
+
+export interface ImapFolderInfo {
+  name: string
+  displayName: string
+  delimiter: string | null
+  specialUse: string | null
+  localId: string
+  selectable: boolean
+  messages: number | null
+  unseen: number | null
+  selected: boolean
 }
 
 export interface LabelInfo {
@@ -181,6 +212,7 @@ export interface SettingsPublic {
   imapPort: number
   imapSecurity: MailSecurity | string
   imapFolder: string
+  imapFolders: string[]
   syncLimit: number
   autoSync: boolean
   smtpHost: string
@@ -199,6 +231,7 @@ export interface SettingsUpdate {
   imapPort: number
   imapSecurity: string
   imapFolder: string
+  imapFolders: string[]
   syncLimit: number
   autoSync: boolean
   smtpHost: string
@@ -217,6 +250,15 @@ export interface SettingsTestResult {
   smtp: ProtocolCheck
 }
 
+export interface FolderSyncStatus {
+  folder: string
+  state: string
+  mode: 'idle' | 'poll' | string
+  lastSyncAt: string | null
+  lastAdded: number
+  lastError: string | null
+}
+
 export interface SyncStatus {
   enabled: boolean
   state: 'disabled' | 'connecting' | 'idle' | 'syncing' | 'backoff' | 'error' | string
@@ -224,6 +266,21 @@ export interface SyncStatus {
   lastSyncAt: string | null
   lastAdded: number
   lastError: string | null
+  folders: FolderSyncStatus[]
+}
+
+export interface FolderSyncReport {
+  folder: string
+  localFolder: string
+  totalInMailbox: number
+  fetched: number
+  added: number
+  updated: number
+  skipped: number
+  reconciled: number
+  errors: string[]
+  incremental: boolean
+  lastUid: number
 }
 
 export interface SyncReport {
@@ -236,6 +293,7 @@ export interface SyncReport {
   errors: string[]
   incremental?: boolean
   lastUid?: number
+  folders: FolderSyncReport[]
 }
 
 export interface Bootstrap {
@@ -249,6 +307,8 @@ export interface Bootstrap {
 export interface BulkResult {
   updated: number
   deleted: string[]
+  serverMoved?: number
+  errors?: string[]
 }
 
 export interface DraftRequest {
