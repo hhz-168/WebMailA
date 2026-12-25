@@ -160,24 +160,129 @@ export function threadQuickActions(latestFolder: string): ThreadQuickActions {
   }
 }
 
-const MOVE_ACTIONS = new Set<BulkAction>(['archive', 'trash', 'junk', 'inbox', 'delete'])
+const MOVE_DESTINATIONS: Partial<Record<BulkAction, string>> = {
+  archive: 'archive',
+  trash: 'trash',
+  junk: 'junk',
+  inbox: 'inbox'
+}
+
+export interface ViewContext {
+  folder: string
+  viewFilter: string
+  activeLabel: string | null
+  label?: string
+  /** A search is active: it spans every folder except scoped trash/junk. */
+  searchActive?: boolean
+}
+
+/**
+ * The folder filter the list is actually querying. Label views query
+ * `all`, and a search spans all folders (only explicit trash/junk views
+ * stay scoped) — mirroring `currentParams` in App.svelte and the
+ * backend's `folder_matches` (`all`/`starred` exclude only trash/junk).
+ */
+export function effectiveViewFolder(context: ViewContext): string {
+  if (context.activeLabel) return 'all'
+  if (context.searchActive && context.folder !== 'trash' && context.folder !== 'junk')
+    return 'all'
+  return context.folder
+}
+
+/** Would mail moved to `destination` (a local folder id) leave this view? */
+export function destinationLeavesView(
+  destination: string | null,
+  context: ViewContext
+): boolean {
+  const view = effectiveViewFolder(context)
+  if (view === 'all' || view === 'starred') {
+    // Cross-folder views only exclude trash/junk: archiving or restoring
+    // to the inbox keeps the thread listed, so the reader must not jump.
+    return destination === 'trash' || destination === 'junk'
+  }
+  return destination !== view
+}
 
 /**
  * After an action removes the opened thread from the current view, the
  * reader should advance to a neighbour instead of showing stale content
- * or collapsing without explanation.
+ * or collapsing without explanation. Move actions only count when the
+ * destination actually leaves the current view (archive / move-to-inbox
+ * inside a label, starred or search view keeps the thread listed).
  */
-export function actionRemovesOpened(
-  action: BulkAction,
-  context: { folder: string; viewFilter: string; activeLabel: string | null; label?: string }
-): boolean {
-  if (MOVE_ACTIONS.has(action)) return true
-  if (action === 'unstar' && (context.folder === 'starred' || context.viewFilter === 'starred'))
+export function actionRemovesOpened(action: BulkAction, context: ViewContext): boolean {
+  if (action === 'delete') return true
+  const destination = MOVE_DESTINATIONS[action]
+  if (destination) return destinationLeavesView(destination, context)
+  if (
+    action === 'unstar' &&
+    (effectiveViewFolder(context) === 'starred' || context.viewFilter === 'starred')
+  )
     return true
   if (action === 'markRead' && context.viewFilter === 'unread') return true
   if (action === 'removeLabel' && context.activeLabel && context.label === context.activeLabel)
     return true
   return false
+}
+
+/** Move-to-folder variant of {@link actionRemovesOpened}. */
+export function moveRemovesOpened(
+  targetLocalId: string | null,
+  context: ViewContext
+): boolean {
+  return destinationLeavesView(targetLocalId, context)
+}
+
+/**
+ * Expand thread ids to the email ids a bulk call must send, using the
+ * summaries the caller already holds. A thread id is never sent as an
+ * email id: threads with no known summary (or no email ids) come back
+ * as unresolved so the caller can stop instead of faking success.
+ */
+export function expandThreadEmailIds(
+  threadIds: string[],
+  summaries: ThreadSummary[]
+): { emailIds: string[]; unresolvedIds: string[] } {
+  const byId = new Map<string, ThreadSummary>()
+  for (const summary of summaries) {
+    if (!byId.has(summary.id)) byId.set(summary.id, summary)
+  }
+  const emailIds = new Set<string>()
+  const unresolvedIds: string[] = []
+  for (const id of threadIds) {
+    const summary = byId.get(id)
+    if (!summary || summary.emailIds.length === 0) {
+      unresolvedIds.push(id)
+      continue
+    }
+    summary.emailIds.forEach((emailId) => emailIds.add(emailId))
+  }
+  return { emailIds: [...emailIds], unresolvedIds }
+}
+
+export type BulkOutcome = 'success' | 'partial' | 'failed'
+
+/**
+ * Classify a bulk/move result against what was sent. Most actions count
+ * every email they touch, so `updated + deleted` must reach the number
+ * of email ids sent; anything less (or any server error) is not a full
+ * success. Trash and label toggles legitimately skip emails already in
+ * the target state, so for those only a zero count is a failure.
+ */
+export function bulkOutcome(
+  action: BulkAction | 'move',
+  expected: number,
+  updated: number,
+  deletedCount: number,
+  errorCount: number
+): BulkOutcome {
+  const done = updated // backend counts deleted within updated; deletedCount kept for call-site clarity
+  void deletedCount
+  if (done <= 0) return 'failed'
+  if (errorCount > 0) return 'partial'
+  const lenient = action === 'trash' || action === 'addLabel' || action === 'removeLabel'
+  if (!lenient && done < expected) return 'partial'
+  return 'success'
 }
 
 /** Next loaded thread after the opened one (then previous), skipping targets. */

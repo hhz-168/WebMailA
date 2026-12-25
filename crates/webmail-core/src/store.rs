@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
@@ -17,6 +18,94 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const INDEX_VERSION: u32 = 1;
+
+/// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
+/// then rename over the target (atomic on POSIX and Windows via
+/// MoveFileEx-replace semantics in std). A crash mid-write therefore leaves
+/// either the old file or the new file, never a torn one. The temp name is
+/// unique per process/call so concurrent writers cannot interleave.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    );
+    let tmp_path = match parent {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        // Best-effort directory fsync so the rename itself is durable.
+        #[cfg(unix)]
+        if let Some(parent) = parent {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+/// `index.json` -> `index.json.bak` (append, not replace extension).
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Ids that end up as path components (email / attachment / upload ids)
+/// must be a single safe component: ASCII alphanumerics, `-`, `_`, and
+/// interior `.` (never leading, never `..`). Anything else — path
+/// separators, drive/UNC syntax, control chars, non-ASCII — is rejected
+/// before the id can influence a filesystem path. Ids this app mints
+/// (`m-…`, `att-…`, `up-…`, seed ids) all satisfy this.
+pub(crate) fn is_safe_path_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Strip CR/LF and other control characters from a value destined for a
+/// mail header (subject, display name), collapsing them to single spaces.
+pub(crate) fn strip_header_controls(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_space = false;
+    for ch in value.chars() {
+        if ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out.trim().to_string()
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -266,6 +355,20 @@ fn validate_label(
     if name.chars().count() > 40 {
         return Err(StoreError::Invalid("標籤名稱太長（最多 40 個字）".into()));
     }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(StoreError::Invalid("標籤名稱不能包含控制字元".into()));
+    }
+    // The name travels as an IMAP keyword ($wma1-<base32>-<rrggbb>); some
+    // servers cap keyword/atom length, so reject names whose encoded form
+    // would exceed a conservative 255-byte ceiling up front instead of
+    // failing (or silently not syncing) at STORE time. 40 CJK chars encode
+    // to ~205 bytes and stay allowed; 40 emoji (~160 UTF-8 bytes) do not.
+    let keyword_len = encode_label_keyword(&name, color).len();
+    if keyword_len > 255 {
+        return Err(StoreError::Invalid(format!(
+            "標籤名稱編碼後太長（IMAP keyword {keyword_len} bytes，上限 255），請縮短名稱"
+        )));
+    }
     if existing
         .iter()
         .any(|l| Some(l.id.as_str()) != exclude_id && l.name.eq_ignore_ascii_case(&name))
@@ -314,6 +417,70 @@ pub struct Store {
     demo: bool,
 }
 
+/// Load `settings.json`. A missing file means first run (defaults). A file
+/// that exists but does not parse is NEVER silently replaced by defaults
+/// (that would wipe the stored password/hosts on the next save): it is
+/// renamed aside to `settings.json.corrupt` (timestamped if that exists)
+/// and opening fails with a clear error so the user can repair/restore it.
+fn load_settings_file(path: &Path) -> Result<AccountSettings, StoreError> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AccountSettings::default());
+        }
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+    match serde_json::from_slice::<AccountSettings>(&raw) {
+        Ok(settings) => Ok(settings.normalized()),
+        Err(parse_err) => {
+            let mut aside = sibling_with_suffix(path, ".corrupt");
+            if aside.exists() {
+                aside = sibling_with_suffix(
+                    path,
+                    &format!(".corrupt-{}", Utc::now().timestamp()),
+                );
+            }
+            match fs::rename(path, &aside) {
+                Ok(()) => Err(StoreError::Invalid(format!(
+                    "settings.json 無法解析（{parse_err}），已保留損壞檔為 {}，未覆寫任何設定；請修復或刪除該檔後重新啟動",
+                    aside.display()
+                ))),
+                Err(rename_err) => Err(StoreError::Invalid(format!(
+                    "settings.json 無法解析（{parse_err}），且無法改名保留（{rename_err}）；未覆寫原檔，請手動處理後重新啟動"
+                ))),
+            }
+        }
+    }
+}
+
+/// Load `index.json`, falling back to `index.json.bak` (the previous good
+/// persist) when the primary is missing or unparseable. Failing both is a
+/// loud error — never a silent empty mailbox.
+fn load_index_file(path: &Path) -> Result<PersistedState, StoreError> {
+    let bak = sibling_with_suffix(path, ".bak");
+    let primary_err = match fs::read(path) {
+        Ok(raw) => match serde_json::from_slice::<PersistedState>(&raw) {
+            Ok(state) => return Ok(state),
+            Err(err) => format!("index.json 無法解析：{err}"),
+        },
+        Err(err) => format!("index.json 無法讀取：{err}"),
+    };
+    match fs::read(&bak) {
+        Ok(raw) => match serde_json::from_slice::<PersistedState>(&raw) {
+            Ok(state) => {
+                eprintln!("[webmaila] {primary_err}；已改用備份 {} 載入", bak.display());
+                Ok(state)
+            }
+            Err(bak_err) => Err(StoreError::Invalid(format!(
+                "{primary_err}；備份 index.json.bak 也無法解析：{bak_err}。郵件庫未被清空，請修復或還原 index.json 後重新啟動"
+            ))),
+        },
+        Err(_) => Err(StoreError::Invalid(format!(
+            "{primary_err}，且沒有可用的 index.json.bak 備份。郵件庫未被清空，請修復或還原 index.json 後重新啟動"
+        ))),
+    }
+}
+
 impl Store {
     /// Open (or create + seed) the Markdown mail vault inside `data_dir`.
     pub fn open(data_dir: impl AsRef<Path>, onlyoffice: Option<OnlyOfficeConfig>, demo: bool) -> Result<Self, StoreError> {
@@ -325,11 +492,7 @@ impl Store {
         fs::create_dir_all(vault_dir.join("attachments"))?;
         let index_path = data_dir.join("index.json");
         let settings_path = data_dir.join("settings.json");
-        let loaded_settings = fs::read(&settings_path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<AccountSettings>(&raw).ok())
-            .map(|s| s.normalized())
-            .unwrap_or_default();
+        let loaded_settings = load_settings_file(&settings_path)?;
 
         let store = Self {
             data_dir,
@@ -344,9 +507,8 @@ impl Store {
             demo,
         };
 
-        if store.index_path.exists() {
-            let raw = fs::read(&store.index_path)?;
-            let persisted: PersistedState = serde_json::from_slice(&raw)?;
+        if store.index_path.exists() || sibling_with_suffix(&store.index_path, ".bak").exists() {
+            let persisted = load_index_file(&store.index_path)?;
             *store.state.write().unwrap() = persisted;
             store.migrate_labels()?;
             store.migrate_locations()?;
@@ -365,7 +527,7 @@ impl Store {
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&abs, &file.bytes)?;
+            write_atomic(&abs, &file.bytes)?;
         }
         for email in &output.emails {
             self.write_md(email)?;
@@ -593,7 +755,7 @@ impl Store {
 
     pub fn account_contact(&self) -> Contact {
         let s = self.settings.read().unwrap();
-        Contact::new(s.display_name(), s.email.clone())
+        Contact::new(strip_header_controls(&s.display_name()), s.email.clone())
     }
 
     fn is_own_email(&self, email: &str) -> bool {
@@ -604,7 +766,7 @@ impl Store {
     /// Merge a settings form submission with the stored secret and validate the result.
     pub fn merge_settings_update(&self, update: &SettingsUpdate) -> Result<AccountSettings, StoreError> {
         let current = self.settings.read().unwrap();
-        let next = current.apply_update(update);
+        let next = current.apply_update(update).map_err(StoreError::Invalid)?;
         next.validate().map_err(StoreError::Invalid)?;
         Ok(next)
     }
@@ -633,7 +795,7 @@ impl Store {
 
     fn persist_settings(&self, next: &AccountSettings) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(next)?;
-        fs::write(&self.settings_path, bytes)?;
+        write_atomic(&self.settings_path, &bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -719,12 +881,25 @@ impl Store {
         // Custom server folder ids (`imap:<name>`) may contain characters
         // that are illegal or hierarchical in paths; store those under a
         // hashed directory. The front matter keeps the real folder id.
-        let dir = if is_custom_folder_id(&email.folder) {
+        // Only the six standard views map to a literal directory; custom
+        // (`imap:…`) and any unexpected folder value from a damaged index
+        // are hashed, so a folder string can never traverse out of the vault.
+        let dir = if matches!(
+            email.folder.as_str(),
+            "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash"
+        ) {
+            email.folder.clone()
+        } else if is_custom_folder_id(&email.folder) {
             format!("imap-{}", short_hash(&email.folder))
         } else {
-            email.folder.clone()
+            format!("folder-{}", short_hash(&email.folder))
         };
-        format!("mail/{}/{}.md", dir, email.id)
+        let file_id = if is_safe_path_id(&email.id) {
+            email.id.clone()
+        } else {
+            format!("id-{}", short_hash(&email.id))
+        };
+        format!("mail/{}/{}.md", dir, file_id)
     }
 
     fn md_path(&self, email: &Email) -> PathBuf {
@@ -736,7 +911,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, render_email_markdown(email))?;
+        write_atomic(&path, render_email_markdown(email).as_bytes())?;
         Ok(())
     }
 
@@ -746,15 +921,34 @@ impl Store {
 
     fn attachment_path_by_name(&self, email_id: &str, attachment_id: &str, name: &str) -> PathBuf {
         let ext = attachment_file_ext(name);
+        // Ids become path components; anything outside the safe-id charset
+        // (e.g. `../../settings`) is hashed so it can never escape the
+        // attachments directory. Legit ids are unaffected.
+        let safe = |id: &str| {
+            if is_safe_path_id(id) {
+                id.to_string()
+            } else {
+                format!("id-{}", short_hash(id))
+            }
+        };
         self.vault_dir
             .join("attachments")
-            .join(email_id)
-            .join(format!("{}.{}", attachment_id, ext))
+            .join(safe(email_id))
+            .join(format!("{}.{}", safe(attachment_id), ext))
     }
 
     fn persist(&self, state: &PersistedState) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(state)?;
-        fs::write(&self.index_path, bytes)?;
+        // Keep the previous index as index.json.bak before replacing it, so
+        // a torn/corrupt primary can fall back one generation (see
+        // load_index_file). Only copy a primary that still parses, so a
+        // corrupt file never overwrites a good backup.
+        if let Ok(existing) = fs::read(&self.index_path) {
+            if serde_json::from_slice::<PersistedState>(&existing).is_ok() {
+                let _ = write_atomic(&sibling_with_suffix(&self.index_path, ".bak"), &existing);
+            }
+        }
+        write_atomic(&self.index_path, &bytes)?;
         self.version.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(())
     }
@@ -766,7 +960,10 @@ impl Store {
     fn remove_email_files(&self, email: &Email) {
         let md = self.md_path(email);
         let _ = fs::remove_file(md);
-        let dir = self.vault_dir.join("attachments").join(&email.id);
+        let dir = self
+            .vault_dir
+            .join("attachments")
+            .join(if is_safe_path_id(&email.id) { email.id.clone() } else { format!("id-{}", short_hash(&email.id)) });
         if dir.exists() {
             let _ = fs::remove_dir_all(dir);
         }
@@ -774,12 +971,15 @@ impl Store {
 
     fn move_email(&self, email: &mut Email, new_folder: &str) -> Result<(), StoreError> {
         let old_path = self.md_path(email);
-        let changed = email.folder != new_folder;
         email.folder = new_folder.to_string();
-        if changed && old_path.exists() {
+        // Write the new .md first; only then remove the old one, so a
+        // failed write cannot leave the message with no .md at all.
+        self.write_md(email)?;
+        let new_path = self.md_path(email);
+        if old_path != new_path && old_path.exists() {
             let _ = fs::remove_file(old_path);
         }
-        self.write_md(email)
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1347,6 +1547,12 @@ impl Store {
             .organizer
             .clone()
             .unwrap_or_else(|| source.from.clone());
+        if !crate::settings::is_valid_email_address(organizer.email.trim()) {
+            return Err(StoreError::Invalid(format!(
+                "邀請組織者的電子郵件地址無效：{}",
+                strip_header_controls(&organizer.email)
+            )));
+        }
         let own = self.settings.read().unwrap().email.clone();
         if organizer.email.eq_ignore_ascii_case(&own) {
             return Err(StoreError::Invalid(
@@ -1358,7 +1564,7 @@ impl Store {
         } else {
             invite.summary.clone()
         };
-        let subject = format!("{verb}：{title}");
+        let subject = strip_header_controls(&format!("{verb}：{title}"));
         let mut body = format!("我{verb}了行事曆邀請「{title}」。");
         if !invite.dtstart.is_empty() {
             body.push_str(&format!("\n時間：{}", invite.dtstart.replace('T', " ")));
@@ -1387,7 +1593,7 @@ impl Store {
             thread_id: source.thread_id.clone(),
             folder: "sent".to_string(),
             from: self.account_contact(),
-            to: vec![organizer],
+            to: vec![Contact::new(strip_header_controls(&organizer.name), organizer.email.trim().to_string())],
             cc: vec![],
             bcc: vec![],
             subject,
@@ -1423,6 +1629,19 @@ impl Store {
     // Mutations
     // ------------------------------------------------------------------
     pub fn bulk(&self, req: BulkRequest) -> Result<BulkResult, StoreError> {
+        // Validate the action (and label, for label actions) BEFORE touching
+        // any message: previously an unknown action errored only when the
+        // loop reached a matching id (after earlier ids were already
+        // mutated in memory / on disk), and an unknown label silently
+        // updated nothing.
+        const BULK_ACTIONS: &[&str] = &[
+            "markRead", "markUnread", "star", "unstar", "important", "unimportant",
+            "addLabel", "removeLabel", "archive", "trash", "junk", "inbox", "restore",
+            "delete",
+        ];
+        if !BULK_ACTIONS.contains(&req.action.as_str()) {
+            return Err(StoreError::Invalid(format!("不支援的操作：{}", req.action)));
+        }
         let ids: HashSet<&str> = req.ids.iter().map(|s| s.as_str()).collect();
         let mut state = self.state.write().unwrap();
         let mut updated = 0usize;
@@ -1432,7 +1651,28 @@ impl Store {
             .label
             .as_deref()
             .and_then(|label| label_defs(&state).iter().find(|d| d.id == label).cloned());
+        if matches!(req.action.as_str(), "addLabel" | "removeLabel") {
+            match req.label.as_deref() {
+                None | Some("") => {
+                    return Err(StoreError::Invalid("缺少標籤 id".into()));
+                }
+                Some(label) if label_def.is_none() => {
+                    return Err(StoreError::Invalid(format!("找不到標籤：{label}")));
+                }
+                _ => {}
+            }
+        }
         let label_known = label_def.is_some();
+        // Ids that do not exist are reported (errors, `not_found:` prefix)
+        // instead of silently vanishing from the result.
+        let known_ids: HashSet<&str> = state.emails.iter().map(|e| e.id.as_str()).collect();
+        let mut errors: Vec<String> = Vec::new();
+        let mut seen_missing: HashSet<&str> = HashSet::new();
+        for id in &req.ids {
+            if !known_ids.contains(id.as_str()) && seen_missing.insert(id.as_str()) {
+                errors.push(format!("not_found: {id}"));
+            }
+        }
         // Flag write-backs queued after the loop (state is borrowed here).
         let mut flag_ops: Vec<(String, bool, bool, Vec<String>, Vec<String>)> = Vec::new();
         let mut queue = |email: &Email, add: Vec<String>, remove: Vec<String>| {
@@ -1546,9 +1786,12 @@ impl Store {
                 }
                 "delete" => {
                     if matches!(email.folder.as_str(), "drafts" | "trash" | "junk") {
-                        self.remove_email_files(email);
+                        // Files are removed only after the index persist
+                        // below succeeds; deleting files first would lose
+                        // mail if the persist then failed.
                         to_delete.insert(email.id.clone());
                         deleted.push(email.id.clone());
+                        updated += 1;
                     } else {
                         self.move_email(email, "trash")?;
                         updated += 1;
@@ -1557,6 +1800,16 @@ impl Store {
                 _ => return Err(StoreError::Invalid(format!("不支援的操作：{}", req.action))),
             }
         }
+        let deleted_snapshots: Vec<Email> = if to_delete.is_empty() {
+            Vec::new()
+        } else {
+            state
+                .emails
+                .iter()
+                .filter(|e| to_delete.contains(&e.id))
+                .cloned()
+                .collect()
+        };
         if !to_delete.is_empty() {
             state.emails.retain(|e| !to_delete.contains(&e.id));
             state
@@ -1569,7 +1822,15 @@ impl Store {
         if updated > 0 || !deleted.is_empty() || !flag_ops.is_empty() {
             self.persist_locked(&state)?;
         }
-        Ok(BulkResult { updated, deleted, ..Default::default() })
+        // Index is durable; now the files may go. (A crash between persist
+        // and here leaves orphan files, which heal/cleanup tolerates —
+        // the reverse order could lose mail outright.)
+        for email in &deleted_snapshots {
+            self.remove_email_files(email);
+        }
+        // `updated` counts every message the action changed, permanently
+        // deleted ones included (`deleted` lists their ids separately).
+        Ok(BulkResult { updated, deleted, errors, ..Default::default() })
     }
 
     // ------------------------------------------------------------------
@@ -1617,7 +1878,7 @@ impl Store {
         fs::create_dir_all(&dir)?;
         fs::create_dir_all(self.upload_meta_dir())?;
         let path = dir.join(format!("{}.{}", id, attachment_file_ext(&safe_name)));
-        fs::write(&path, &bytes)?;
+        write_atomic(&path, &bytes)?;
         let info = UploadInfo {
             id,
             name: safe_name,
@@ -1626,7 +1887,7 @@ impl Store {
             kind,
             office,
         };
-        fs::write(self.upload_record_path(&info.id), serde_json::to_vec_pretty(&info)?)?;
+        write_atomic(&self.upload_record_path(&info.id), &serde_json::to_vec_pretty(&info)?)?;
         Ok(info)
     }
 
@@ -1640,6 +1901,10 @@ impl Store {
         let record = if primary.exists() { primary } else { self.uploads_dir().join(format!("{id}.json")) };
         let raw = fs::read(record).map_err(|_| StoreError::AttachmentNotFound)?;
         let info: UploadInfo = serde_json::from_slice(&raw)?;
+        // The record is on-disk data; never let its id traverse paths.
+        if !Self::valid_upload_id(&info.id) || info.id != id {
+            return Err(StoreError::AttachmentNotFound);
+        }
         let path = self.uploads_dir().join(format!("{}.{}", info.id, attachment_file_ext(&info.name)));
         if !path.exists() {
             return Err(StoreError::AttachmentNotFound);
@@ -1736,9 +2001,13 @@ impl Store {
             let path = self.attachment_path(email, att);
             match fs::read(&path) {
                 Ok(bytes) => out.push((att.clone(), bytes)),
-                Err(_) => {
-                    // Missing file on disk: still deliver the message without this part.
-                    eprintln!("[webmaila] outgoing attachment missing: {}", path.display());
+                Err(err) => {
+                    // Never silently send fewer attachments than the user
+                    // attached; fail the send so they can re-attach.
+                    return Err(StoreError::Invalid(format!(
+                        "附件「{}」的檔案遺失或無法讀取（{err}），已取消寄送，請重新附加後再試",
+                        att.name
+                    )));
                 }
             }
         }
@@ -1784,7 +2053,7 @@ impl Store {
             to,
             cc,
             bcc,
-            subject: req.subject.trim().to_string(),
+            subject: strip_header_controls(&req.subject),
             snippet,
             date: Utc::now(),
             read: true,
@@ -1859,7 +2128,7 @@ impl Store {
                 to_raw = vec![t.from.formatted()];
             }
         }
-        let to = parse_recipients_strict(&to_raw, &state.emails);
+        let to = parse_recipients_strict(&to_raw, &state.emails, "收件人")?;
         if to.is_empty() {
             return Err(StoreError::Invalid("請至少填寫一位有效的收件人".to_string()));
         }
@@ -1875,8 +2144,8 @@ impl Store {
                 bcc_raw = d.bcc.iter().map(|c| c.formatted()).collect();
             }
         }
-        let cc = parse_recipients_strict(&cc_raw, &state.emails);
-        let bcc = parse_recipients_strict(&bcc_raw, &state.emails);
+        let cc = parse_recipients_strict(&cc_raw, &state.emails, "副本收件人")?;
+        let bcc = parse_recipients_strict(&bcc_raw, &state.emails, "密件副本收件人")?;
 
         let is_reply = req.reply_to_thread_id.is_some() || req.reply_to_email_id.is_some();
         let thread_id = req
@@ -1899,6 +2168,7 @@ impl Store {
                 subject = t.subject.clone();
             }
         }
+        subject = strip_header_controls(&subject);
         if subject.is_empty() {
             subject = "（無主旨）".to_string();
         }
@@ -1977,17 +2247,17 @@ impl Store {
         note: &str,
     ) -> Result<PreparedSend, StoreError> {
         let state = self.state.read().unwrap();
-        let to = parse_recipients_strict(to_raw, &state.emails);
+        let to = parse_recipients_strict(to_raw, &state.emails, "收件人")?;
         if to.is_empty() {
             return Err(StoreError::Invalid("請至少填寫一位有效的收件人".to_string()));
         }
-        let cc = parse_recipients_strict(cc_raw, &state.emails);
+        let cc = parse_recipients_strict(cc_raw, &state.emails, "副本收件人")?;
         let base = normalize_subject(&source.subject);
-        let subject = if source.subject.trim().to_lowercase().starts_with("fwd:") {
+        let subject = strip_header_controls(&if source.subject.trim().to_lowercase().starts_with("fwd:") {
             source.subject.trim().to_string()
         } else {
             format!("Fwd: {base}")
-        };
+        });
         let mut body = String::new();
         let note = note.trim();
         if !note.is_empty() {
@@ -2040,23 +2310,31 @@ impl Store {
     /// Persist a prepared outgoing message into the Sent folder and remove its draft.
     pub fn finalize_send(&self, prepared: PreparedSend) -> Result<Email, StoreError> {
         let mut state = self.state.write().unwrap();
+        let mut removed_draft: Option<Email> = None;
         if let Some(draft_id) = &prepared.draft_id {
             if let Some(idx) = state.emails.iter().position(|e| e.id == *draft_id && e.folder == "drafts") {
-                let old = state.emails.remove(idx);
-                self.remove_email_files(&old);
+                removed_draft = Some(state.emails.remove(idx));
             }
         }
         let email = prepared.email;
         state.emails.push(email.clone());
         self.write_md(&email)?;
         self.persist_locked(&state)?;
+        // Draft files go only after the sent copy is durable in the index.
+        if let Some(old) = &removed_draft {
+            self.remove_email_files(old);
+        }
         Ok(email)
     }
 
     /// Roll back staged attachment copies when an outbound SMTP delivery fails before
     /// the sent message is committed to the catalog.
     pub fn discard_prepared_send(&self, prepared: &PreparedSend) {
-        let dir = self.vault_dir.join("attachments").join(&prepared.email.id);
+        let dir = self.vault_dir.join("attachments").join(if is_safe_path_id(&prepared.email.id) {
+            prepared.email.id.clone()
+        } else {
+            format!("id-{}", short_hash(&prepared.email.id))
+        });
         if dir.exists() {
             let _ = fs::remove_dir_all(dir);
         }
@@ -2110,6 +2388,9 @@ impl Store {
                 rewrite_path_prefix(&display, old_display, new_display, delimiter)
             {
                 *folder = encode_modified_utf7(&rewritten);
+                // Count it: if this was the only rewrite, the change must
+                // still be persisted below.
+                changed += 1;
             }
         }
         let old_local_prefix = format!("imap:{old_display}");
@@ -2201,6 +2482,24 @@ impl Store {
             email.imap_locations.retain(|loc| {
                 !path_is_in_subtree(&decode_modified_utf7(&loc.folder), display_path, delimiter)
             });
+            // Keep the legacy single-location fields pointing at a surviving
+            // location (or cleared), never at the deleted folder.
+            if let Some(legacy) = email.imap_folder.clone() {
+                if path_is_in_subtree(&decode_modified_utf7(&legacy), display_path, delimiter) {
+                    match email.imap_locations.first() {
+                        Some(loc) => {
+                            email.imap_folder = Some(loc.folder.clone());
+                            email.imap_uid = loc.uid;
+                            email.uid_validity = loc.uid_validity;
+                        }
+                        None => {
+                            email.imap_folder = None;
+                            email.imap_uid = None;
+                            email.uid_validity = None;
+                        }
+                    }
+                }
+            }
             if email.imap_locations.is_empty() {
                 removed_ids.push(email.id.clone());
             } else if in_view {
@@ -2213,16 +2512,23 @@ impl Store {
             }
         }
         let removed = removed_ids.len();
+        let removed_snapshots: Vec<Email> = state
+            .emails
+            .iter()
+            .filter(|e| removed_ids.contains(&e.id))
+            .cloned()
+            .collect();
         if removed > 0 {
-            for email in state.emails.iter().filter(|e| removed_ids.contains(&e.id)) {
-                self.remove_email_files(email);
-            }
             state.emails.retain(|e| !removed_ids.contains(&e.id));
             state
                 .pending_flag_ops
                 .retain(|op| !removed_ids.contains(&op.email_id));
         }
+        // Persist first, delete files after (see bulk delete).
         self.persist_locked(&state)?;
+        for email in &removed_snapshots {
+            self.remove_email_files(email);
+        }
         Ok(removed)
     }
 
@@ -2268,16 +2574,24 @@ impl Store {
     /// Remove local copies after a successful server permanent delete.
     pub fn remove_emails(&self, ids: &[String]) -> Result<Vec<String>, StoreError> {
         let mut state = self.state.write().unwrap();
-        let mut removed = Vec::new();
-        for id in ids {
-            if let Some(email) = state.emails.iter().find(|e| &e.id == id) {
-                self.remove_email_files(email);
-                removed.push(id.clone());
-            }
-        }
+        let snapshots: Vec<Email> = state
+            .emails
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .cloned()
+            .collect();
+        let removed: Vec<String> = snapshots.iter().map(|e| e.id.clone()).collect();
         if !removed.is_empty() {
             state.emails.retain(|e| !removed.contains(&e.id));
+            // Queued flag write-backs for gone mail must not replay.
+            state
+                .pending_flag_ops
+                .retain(|op| !removed.contains(&op.email_id));
+            // Persist first, delete files after (see bulk delete).
             self.persist_locked(&state)?;
+            for email in &snapshots {
+                self.remove_email_files(email);
+            }
         }
         Ok(removed)
     }
@@ -2503,7 +2817,7 @@ impl Store {
                         let already = entry.keywords.iter().any(|k| {
                             k == &kw
                                 || decode_label_keyword(k)
-                                    .map(|(name, _)| name.eq_ignore_ascii_case(&def.name))
+                                    .map(|(name, _)| crate::model::folder_names_equal(&name, &def.name))
                                     .unwrap_or(false)
                                 || thunderbird_label(k)
                                     .map(|(name, _)| name.eq_ignore_ascii_case(&def.name))
@@ -2609,7 +2923,7 @@ impl Store {
                     continue;
                 }
                 let defs = state.labels.get_or_insert_with(Vec::new);
-                if let Some(def) = defs.iter_mut().find(|d| d.name.eq_ignore_ascii_case(&name)) {
+                if let Some(def) = defs.iter_mut().find(|d| crate::model::folder_names_equal(&d.name, &name)) {
                     // Server keyword color wins over the local definition.
                     if let Some(color) = canonical_color(&name) {
                         if def.color != color {
@@ -2786,7 +3100,7 @@ impl Store {
                     .or_else(|| thunderbird_label(kw).map(|(name, color)| (name.to_string(), color.to_string())));
                 if let Some((name, color)) = decoded {
                     let defs = state.labels.get_or_insert_with(Vec::new);
-                    let id = match defs.iter().find(|d| d.name.eq_ignore_ascii_case(&name)) {
+                    let id = match defs.iter().find(|d| crate::model::folder_names_equal(&d.name, &name)) {
                         Some(def) => def.id.clone(),
                         None => {
                             let def = LabelDef { id: new_id("lbl"), name, color };
@@ -2890,7 +3204,7 @@ impl Store {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&path, &incoming_att.bytes)?;
+                write_atomic(&path, &incoming_att.bytes)?;
                 email.attachments.push(attachment);
             }
 
@@ -2910,6 +3224,9 @@ impl Store {
     // Attachments & OnlyOffice
     // ------------------------------------------------------------------
     pub fn attachment(&self, email_id: &str, attachment_id: &str) -> Result<(Email, Attachment, PathBuf), StoreError> {
+        if !is_safe_path_id(email_id) || !is_safe_path_id(attachment_id) {
+            return Err(StoreError::AttachmentNotFound);
+        }
         let state = self.state.read().unwrap();
         let email = state.emails.iter().find(|e| e.id == email_id).ok_or(StoreError::EmailNotFound)?;
         let attachment = email
@@ -3005,10 +3322,10 @@ impl Store {
     pub fn store_office_result(&self, claims: &RefClaims, bytes: &[u8]) -> Result<(), StoreError> {
         if let Some(upload_id) = claims.email_id.strip_prefix(UPLOAD_EMAIL_PREFIX) {
             let (mut info, path) = self.upload(upload_id)?;
-            fs::write(&path, bytes)?;
+            write_atomic(&path, bytes)?;
             info.size = bytes.len() as u64;
             fs::create_dir_all(self.upload_meta_dir())?;
-            fs::write(self.upload_record_path(&info.id), serde_json::to_vec_pretty(&info)?)?;
+            write_atomic(&self.upload_record_path(&info.id), &serde_json::to_vec_pretty(&info)?)?;
             return Ok(());
         }
         let mut state = self.state.write().unwrap();
@@ -3027,7 +3344,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, bytes)?;
+        write_atomic(&path, bytes)?;
         if let Some(a) = email.attachments.iter_mut().find(|a| a.id == claims.attachment_id) {
             a.size = bytes.len() as u64;
         }
@@ -3102,9 +3419,26 @@ fn resolve_import_thread_id(existing: &[Email], msg: &IncomingMessage) -> String
 
 fn attachment_file_ext(name: &str) -> String {
     name.rsplit_once('.')
-        .map(|(_, e)| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase())
+        .map(|(_, e)| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| "bin".to_string())
+}
+
+/// Windows reserved device names (with or without extension) cannot be
+/// created as files on Windows; prefix them so uploads/downloads work there.
+fn windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.trim().to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
 }
 
 fn upload_file_name(name: Option<&str>, fallback_ext: &str) -> String {
@@ -3115,6 +3449,27 @@ fn upload_file_name(name: Option<&str>, fallback_ext: &str) -> String {
         .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\'))
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').to_string();
+    // Cap total length (keeping the extension) so very long names cannot
+    // exceed filesystem component limits.
+    let cleaned = if cleaned.chars().count() > 180 {
+        match cleaned.rsplit_once('.') {
+            Some((stem, ext)) if ext.chars().count() <= 16 => {
+                let keep = 180usize.saturating_sub(ext.chars().count() + 1);
+                format!("{}.{}", stem.chars().take(keep).collect::<String>(), ext)
+            }
+            _ => cleaned.chars().take(180).collect::<String>(),
+        }
+    } else {
+        cleaned
+    };
+    let cleaned = {
+        let stem = cleaned.split('.').next().unwrap_or("");
+        if windows_reserved_stem(stem) {
+            format!("_{cleaned}")
+        } else {
+            cleaned
+        }
+    };
     if cleaned.is_empty() {
         format!("attachment.{}", if fallback_ext.is_empty() { "bin" } else { fallback_ext })
     } else if cleaned.contains('.') {
@@ -3610,35 +3965,67 @@ fn lookup_name(email: &str, emails: &[Email]) -> Option<String> {
 }
 
 fn contact_from_raw(raw: &str, emails: &[Email], strict: bool) -> Option<Contact> {
+    // Reject trailing junk after `Name <a@b>` (e.g. an injected second
+    // header/address) instead of silently ignoring it.
+    if strict {
+        if let Some(gt) = raw.rfind('>') {
+            if !raw[gt + 1..].trim().is_empty() {
+                return None;
+            }
+        }
+    }
     let (name, email) = split_recipient(raw);
+    let name = strip_header_controls(&name);
     if email.is_empty() {
         return if strict { None } else { Some(Contact::new(name, "")) };
     }
-    let valid = email.contains('@') && !email.contains(char::is_whitespace);
-    if !valid {
-        return if strict { None } else { Some(Contact::new(format!("{} {}", name, email).trim(), "")) };
+    if !crate::settings::is_valid_email_address(&email) {
+        return if strict {
+            None
+        } else {
+            Some(Contact::new(
+                strip_header_controls(&format!("{name} {email}")),
+                "",
+            ))
+        };
     }
     let final_name = if name.is_empty() {
-        lookup_name(&email, emails).unwrap_or_default()
+        strip_header_controls(&lookup_name(&email, emails).unwrap_or_default())
     } else {
         name
     };
     Some(Contact::new(final_name, email))
 }
 
-fn parse_recipients_strict(list: &[String], emails: &[Email]) -> Vec<Contact> {
+/// Strict recipient parsing for sending: EVERY non-empty entry must be a
+/// valid single address (`Name <a@b>` or `a@b`); one bad entry fails the
+/// whole send and names the offending value, instead of silently dropping
+/// that recipient. Blank entries are ignored (empty form rows).
+fn parse_recipients_strict(
+    list: &[String],
+    emails: &[Email],
+    field_label: &str,
+) -> Result<Vec<Contact>, StoreError> {
     let mut out: Vec<Contact> = Vec::new();
     for raw in list {
         if raw.trim().is_empty() {
             continue;
         }
-        if let Some(c) = contact_from_raw(raw, emails, true) {
-            if !out.iter().any(|x| x.email.eq_ignore_ascii_case(&c.email)) {
-                out.push(c);
+        match contact_from_raw(raw, emails, true) {
+            Some(c) => {
+                if !out.iter().any(|x| x.email.eq_ignore_ascii_case(&c.email)) {
+                    out.push(c);
+                }
+            }
+            None => {
+                let shown: String = strip_header_controls(raw).chars().take(80).collect();
+                return Err(StoreError::Invalid(format!(
+                    "{field_label}地址無效：「{shown}」，請修正後再寄送（未寄出）"
+                )));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_recipients_lenient(list: &[String], emails: &[Email]) -> Vec<Contact> {
@@ -4674,6 +5061,260 @@ mod tests {
             .server_folders()
             .iter()
             .any(|d| d.display_name.starts_with("客戶")));
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/index.json");
+        write_atomic(&path, b"{\"v\":1}").unwrap();
+        write_atomic(&path, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":2}");
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["index.json".to_string()]);
+    }
+
+    #[test]
+    fn corrupt_settings_is_preserved_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), b"{not json").unwrap();
+        let err = match Store::open(dir.path(), None, true) {
+            Ok(_) => panic!("corrupt settings must fail to open"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains(".corrupt"), "{err}");
+        assert!(!dir.path().join("settings.json").exists());
+        assert_eq!(
+            fs::read(dir.path().join("settings.json.corrupt")).unwrap(),
+            b"{not json"
+        );
+    }
+
+    #[test]
+    fn corrupt_index_falls_back_to_bak_and_both_corrupt_is_loud() {
+        let (dir, store) = test_store();
+        let total = store.state.read().unwrap().emails.len();
+        drop(store);
+        // A persist after seeding creates index.json.bak (previous good).
+        let store = Store::open(dir.path(), None, true).unwrap();
+        store
+            .bulk(BulkRequest { ids: vec![], action: "markRead".into(), label: None })
+            .unwrap();
+        // Force a persist so .bak exists regardless of the no-op bulk above.
+        {
+            let state = store.state.read().unwrap();
+            store.persist(&state).unwrap();
+        }
+        drop(store);
+        assert!(dir.path().join("index.json.bak").exists());
+        fs::write(dir.path().join("index.json"), b"torn{").unwrap();
+        let store = Store::open(dir.path(), None, true).unwrap();
+        assert_eq!(store.state.read().unwrap().emails.len(), total);
+        drop(store);
+        fs::write(dir.path().join("index.json.bak"), b"torn{").unwrap();
+        match Store::open(dir.path(), None, true) {
+            Ok(_) => panic!("both index files corrupt must fail loudly"),
+            Err(err) => assert!(err.to_string().contains("index.json"), "{err}"),
+        }
+    }
+
+    #[test]
+    fn bulk_validates_action_and_label_before_mutating() {
+        let (_dir, store) = test_store();
+        let id = store.state.read().unwrap().emails[0].id.clone();
+        let before_read = store.email_by_id(&id).unwrap().read;
+        // Unknown action errors even when no id matches.
+        assert!(store
+            .bulk(BulkRequest { ids: vec!["nope".into()], action: "explode".into(), label: None })
+            .is_err());
+        // Unknown label errors instead of silently updating nothing.
+        assert!(store
+            .bulk(BulkRequest {
+                ids: vec![id.clone()],
+                action: "addLabel".into(),
+                label: Some("lbl-missing".into()),
+            })
+            .is_err());
+        assert!(store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: None })
+            .is_err());
+        assert_eq!(store.email_by_id(&id).unwrap().read, before_read);
+    }
+
+    #[test]
+    fn bulk_reports_not_found_and_counts_deleted_in_updated() {
+        let (_dir, store) = test_store();
+        // Put one message in trash, then permanently delete it.
+        let id = store
+            .state
+            .read()
+            .unwrap()
+            .emails
+            .iter()
+            .find(|e| e.folder == "inbox")
+            .unwrap()
+            .id
+            .clone();
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "trash".into(), label: None })
+            .unwrap();
+        let result = store
+            .bulk(BulkRequest {
+                ids: vec![id.clone(), "m-missing".into()],
+                action: "delete".into(),
+                label: None,
+            })
+            .unwrap();
+        assert_eq!(result.deleted, vec![id.clone()]);
+        assert_eq!(result.updated, 1, "deleted counts toward updated");
+        assert_eq!(result.errors, vec!["not_found: m-missing".to_string()]);
+        assert!(store.email_by_id(&id).is_err());
+    }
+
+    #[test]
+    fn label_rejects_control_chars_and_oversized_keyword() {
+        let (_dir, store) = test_store();
+        assert!(store
+            .create_label(LabelRequest { name: "壞\n標籤".into(), color: "#112233".into() })
+            .is_err());
+        // 40 emoji = 160 UTF-8 bytes -> keyword > 255 bytes.
+        assert!(store
+            .create_label(LabelRequest { name: "🚀".repeat(40), color: "#112233".into() })
+            .is_err());
+        // 40 CJK chars stay within the ceiling.
+        assert!(store
+            .create_label(LabelRequest { name: "專案".repeat(20), color: "#112233".into() })
+            .is_ok());
+    }
+
+    #[test]
+    fn strict_recipients_reject_any_invalid_and_name_it() {
+        let emails: Vec<Email> = Vec::new();
+        let ok = parse_recipients_strict(
+            &["Ming <ming@example.com>".into(), "hua@example.com".into(), "".into()],
+            &emails,
+            "收件人",
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        for bad in [
+            "not-an-address",
+            "a@@example.com",
+            "@example.com",
+            "ming@",
+            "ming wang@example.com",
+            "Ming <ming@example.com>\r\nBcc: evil@example.com",
+        ] {
+            let err = parse_recipients_strict(
+                &["ming@example.com".into(), bad.into()],
+                &emails,
+                "收件人",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("收件人地址無效"), "{bad} -> {err}");
+        }
+        // Display-name controls are stripped, not carried into headers.
+        let cleaned = parse_recipients_strict(
+            &["Ming\r\nX-Injected: 1 <ming@example.com>".into()],
+            &emails,
+            "收件人",
+        )
+        .unwrap();
+        assert!(!cleaned[0].name.contains('\r') && !cleaned[0].name.contains('\n'));
+        assert_eq!(strip_header_controls("主旨\r\nBcc: x"), "主旨 Bcc: x");
+    }
+
+    #[test]
+    fn outgoing_missing_attachment_fails_instead_of_silent_drop() {
+        let (_dir, store) = test_store();
+        let mut email = store.state.read().unwrap().emails[0].clone();
+        email.attachments = vec![Attachment {
+            id: "att-missing".into(),
+            name: "gone.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 3,
+            kind: "pdf".into(),
+            office: false,
+        }];
+        let err = store.outgoing_attachments(&email).unwrap_err().to_string();
+        assert!(err.contains("gone.pdf"), "{err}");
+    }
+
+    #[test]
+    fn upload_name_reserved_and_ext_truncation() {
+        assert_eq!(upload_file_name(Some("CON.txt"), "txt"), "_CON.txt");
+        assert_eq!(upload_file_name(Some("aux"), ""), "_aux");
+        assert_eq!(upload_file_name(Some("COM1.pdf"), "pdf"), "_COM1.pdf");
+        assert_eq!(upload_file_name(Some("normal.txt"), "txt"), "normal.txt");
+        assert_eq!(attachment_file_ext("x.abcdefghijklmnopqrstuv"), "abcdefghijklmnop");
+        assert_eq!(attachment_file_ext("../../etc/passwd"), "etcpasswd"); // inert: alnum-only, capped
+        assert!(is_safe_path_id("m-abc_123"));
+        assert!(!is_safe_path_id("../../settings"));
+        assert!(!is_safe_path_id("a/b"));
+        assert!(!is_safe_path_id(".."));
+        assert!(!is_safe_path_id(""));
+    }
+
+    #[test]
+    fn remove_emails_clears_pending_flag_ops() {
+        let (_dir, store) = test_store();
+        store
+            .import_incoming(vec![incoming("INBOX", "inbox", 42)])
+            .unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        store
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "markRead".into(), label: None })
+            .unwrap();
+        assert_eq!(store.pending_flag_op_count(), 1);
+        let removed = store.remove_emails(&[id]).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(store.pending_flag_op_count(), 0);
+    }
+
+    #[test]
+    fn rename_counts_flags_migrated_rewrite_and_delete_fixes_legacy_fields() {
+        let (dir, store) = test_store();
+        // Seed flags_migrated_folders directly, then rename with no defs/mail
+        // referencing the folder: the rewrite alone must persist.
+        {
+            let mut state = store.state.write().unwrap();
+            state.flags_migrated_folders = vec![encode_modified_utf7("專案/曜星")];
+            store.persist_locked(&state).unwrap();
+        }
+        let changed = store.rename_folder_paths("專案/曜星", "客戶/曜星", "/").unwrap();
+        assert_eq!(changed, 1);
+        drop(store);
+        let store = Store::open(dir.path(), None, true).unwrap();
+        assert_eq!(
+            store.state.read().unwrap().flags_migrated_folders,
+            vec![encode_modified_utf7("客戶/曜星")]
+        );
+
+        // Legacy imap_folder pointing into a deleted subtree follows the
+        // surviving location.
+        store
+            .import_incoming(vec![incoming("INBOX", "inbox", 10)])
+            .unwrap();
+        let mut custom = incoming(&encode_modified_utf7("專案/曜星"), "imap:專案/曜星", 4);
+        custom.dedupe_key = "multi-1@example.com".into();
+        store.import_incoming(vec![custom]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        {
+            let mut state = store.state.write().unwrap();
+            let email = state.emails.iter_mut().find(|e| e.id == id).unwrap();
+            email.imap_folder = Some(encode_modified_utf7("專案/曜星"));
+            email.imap_uid = Some(4);
+            store.persist_locked(&state).unwrap();
+        }
+        store.delete_folder_local("專案/曜星", "/").unwrap();
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(email.imap_locations.len(), 1);
+        assert_eq!(email.imap_folder.as_deref(), Some("INBOX"));
+        assert_eq!(email.imap_uid, Some(10));
     }
 
 }

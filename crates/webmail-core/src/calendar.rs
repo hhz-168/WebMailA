@@ -31,6 +31,7 @@ fn parse_properties(text: &str) -> Vec<IcsProperty> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
         if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
+            // First char is an ASCII space/tab, so byte 1 is a boundary.
             let cont = raw[1..].to_string();
             lines.last_mut().unwrap().push_str(&cont);
         } else if !raw.trim().is_empty() {
@@ -146,7 +147,16 @@ fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
         .map(|v| v.eq_ignore_ascii_case("DATE"))
         .unwrap_or(false)
         || (value.len() == 8 && value.chars().all(|c| c.is_ascii_digit()));
-    if is_date && value.len() == 8 {
+    // Malicious ICS may put multi-byte characters where digits belong;
+    // slicing by byte offset would panic on a non-char-boundary, so the
+    // digit positions must be verified ASCII before any slicing.
+    let all_digits = |v: &str, ranges: &[(usize, usize)]| {
+        v.is_ascii()
+            && ranges
+                .iter()
+                .all(|&(a, b)| v.get(a..b).map(|s| s.bytes().all(|c| c.is_ascii_digit())).unwrap_or(false))
+    };
+    if is_date && value.len() == 8 && all_digits(value, &[(0, 8)]) {
         return (
             format!("{}-{}-{}", &value[0..4], &value[4..6], &value[6..8]),
             None,
@@ -158,7 +168,10 @@ fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
         Some(rest) => (rest, true),
         None => (value, false),
     };
-    if core.len() == 15 && core.as_bytes().get(8) == Some(&b'T') {
+    if core.len() == 15
+        && core.as_bytes().get(8) == Some(&b'T')
+        && all_digits(core, &[(0, 8), (9, 15)])
+    {
         let iso = format!(
             "{}-{}-{}T{}:{}:{}",
             &core[0..4],
@@ -407,6 +420,30 @@ END:VCALENDAR\r\n";
         let inv2 = parse_calendar_invite(ics2, None).unwrap();
         assert_eq!(inv2.dtstart, "2026-12-25T02:00:00Z");
         assert_eq!(inv2.timezone.as_deref(), Some("UTC"));
+    }
+
+    #[test]
+    fn multibyte_datetime_values_do_not_panic() {
+        // VALUE=DATE with multi-byte chars filling exactly 8 bytes, and a
+        // DATE-TIME whose digit slots hold multi-byte chars: both used to
+        // panic slicing at non-char-boundaries. They must fall through to
+        // the verbatim branch instead.
+        for dtstart in [
+            "DTSTART;VALUE=DATE:2026年12",   // 4 + 3 + 2 = 9 bytes, not 8
+            "DTSTART;VALUE=DATE:年12月25",   // 3+2+3+2 = 10 bytes
+            "DTSTART;VALUE=DATE:20261é2",    // exactly 8 bytes, é spans 5..7
+            "DTSTART:20261225T100é0",        // exactly 15 bytes, é spans 12..14
+            "DTSTART:2026年225T100000",      // multi-byte inside the date part
+            "DTSTART:ééééééééT100000",
+        ] {
+            let ics = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:evt-x\n{dtstart}\nSUMMARY:惡意邀請\nEND:VEVENT\nEND:VCALENDAR\n"
+            );
+            let inv = parse_calendar_invite(&ics, None).expect(dtstart);
+            assert_eq!(inv.uid, "evt-x");
+            // Verbatim fallback: no fabricated ISO date.
+            assert!(!inv.dtstart.contains("2026-"), "{} -> {}", dtstart, inv.dtstart);
+        }
     }
 
     #[test]

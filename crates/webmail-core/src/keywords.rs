@@ -47,14 +47,19 @@ pub fn encode_label_keyword(name: &str, color: &str) -> String {
 /// Decode a WebMailA label keyword back to (name, `#RRGGBB`).
 /// Returns `None` for foreign or malformed keywords.
 pub fn decode_label_keyword(keyword: &str) -> Option<(String, String)> {
-    // Servers may fold keyword case; prefix and payload are matched
-    // case-insensitively (base32 payload is case-fold safe by design).
-    if keyword.len() < KEYWORD_PREFIX.len()
-        || !keyword[..KEYWORD_PREFIX.len()].eq_ignore_ascii_case(KEYWORD_PREFIX)
-    {
+    // Keywords are ASCII atoms; anything else is foreign/malformed.
+    // (Slicing a non-ASCII string at byte offsets below could otherwise
+    // panic on a char boundary — server-supplied keywords are untrusted.)
+    if !keyword.is_ascii() {
         return None;
     }
-    let rest = &keyword[KEYWORD_PREFIX.len()..];
+    // Servers may fold keyword case; prefix and payload are matched
+    // case-insensitively (base32 payload is case-fold safe by design).
+    let prefix = keyword.get(..KEYWORD_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(KEYWORD_PREFIX) {
+        return None;
+    }
+    let rest = keyword.get(KEYWORD_PREFIX.len()..)?;
     // Suffix is `-RRGGBB` (7 chars); the base64url payload itself may
     // contain '-', so split from the end.
     if rest.len() < 8 {
@@ -227,6 +232,16 @@ mod tests {
         assert_eq!(thunderbird_label("$label6"), None);
         assert_eq!(thunderbird_keyword_for_name("待辦"), Some("$label4"));
         assert_eq!(thunderbird_keyword_for_name("財務"), None);
+    }
+
+    #[test]
+    fn non_ascii_keyword_is_rejected_without_panic() {
+        // Byte-offset slicing used to panic on multi-byte boundaries.
+        assert_eq!(decode_label_keyword("財務財務財務"), None);
+        assert_eq!(decode_label_keyword("$wma1-財務財務-ff0000"), None);
+        assert_eq!(decode_label_keyword("$wma1-abcdef-財務財務"), None);
+        assert_eq!(decode_label_keyword("🚀🚀🚀🚀🚀🚀"), None);
+        assert!(!is_label_keyword("$wma1-標籤-ff0000"));
     }
 
     #[test]

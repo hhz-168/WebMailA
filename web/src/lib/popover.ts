@@ -155,3 +155,27 @@ export function popover(node: HTMLElement, params: PopoverActionParams) {
     }
   }
 }
+
+/**
+ * Swallow the click that follows an outside mousedown which closed a
+ * menu, so dismissing the menu does not also activate whatever was
+ * underneath (selecting a thread, pressing a toolbar button…). The
+ * listener intentionally outlives the menu component — closing unmounts
+ * it before the click arrives — and removes itself on the click or
+ * after a short timeout when no click follows (drag-off, right-click).
+ */
+export function swallowNextClick(timeoutMs = 400): void {
+  if (typeof window === 'undefined') return
+  const cleanup = () => {
+    window.removeEventListener('click', handler, true)
+    clearTimeout(timer)
+  }
+  const handler = (event: MouseEvent) => {
+    cleanup()
+    event.preventDefault()
+    event.stopPropagation()
+    event.stopImmediatePropagation()
+  }
+  const timer = setTimeout(cleanup, timeoutMs)
+  window.addEventListener('click', handler, true)
+}

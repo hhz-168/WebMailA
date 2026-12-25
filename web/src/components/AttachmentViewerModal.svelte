@@ -23,7 +23,7 @@
   import MarkdownView from './MarkdownView.svelte'
   import type { AppInfo, Attachment, UploadInfo } from '@/lib/types'
   import { attachmentExt, formatFileSize } from '@/lib/format'
-  import { copyText, isTauriRuntime, openExternal } from '@/lib/api'
+  import { copyText, downloadAttachment, downloadUpload, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
   import {
     CSV_EXTS,
@@ -55,7 +55,6 @@
   let {
     attachment,
     url,
-    downloadUrl,
     emailId = null,
     uploadId = null,
     appInfo = null,
@@ -167,17 +166,18 @@
   }
 
   async function handleDownload() {
-    if (isTauriRuntime()) {
-      await openExternal(downloadUrl)
-      return
+    try {
+      if (uploadId) {
+        await downloadUpload(uploadId, attachment.name)
+      } else if (emailId) {
+        await downloadAttachment(emailId, attachment.id, attachment.name)
+      } else {
+        return
+      }
+      pushToast('已下載附件', 'success', attachment.name)
+    } catch (err) {
+      pushToast('下載附件失敗', 'error', (err as Error).message)
     }
-    const a = document.createElement('a')
-    a.href = downloadUrl
-    a.download = attachment.name || 'attachment'
-    a.rel = 'noopener'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
   }
 
   async function copyContent() {

@@ -378,13 +378,21 @@ pub fn encode_modified_utf7(input: &str) -> String {
 }
 
 /// True when `path` equals `ancestor` or lives under it (display names,
-/// case-insensitive, delimiter-aware so 專案2 is not under 專案).
+/// delimiter-aware so 專案2 is not under 專案). Segment comparison is
+/// exact except for `INBOX` (see [`folder_names_equal`]): servers may
+/// hold distinct folders differing only by case (`Foo` vs `foo`), and a
+/// case-insensitive subtree match could rename/delete the wrong one.
 pub fn path_is_in_subtree(path: &str, ancestor: &str, delimiter: &str) -> bool {
-    let path_l = path.to_lowercase();
-    let ancestor_l = ancestor.to_lowercase();
-    path_l == ancestor_l
-        || (!delimiter.is_empty()
-            && path_l.starts_with(&format!("{ancestor_l}{delimiter}")))
+    if delimiter.is_empty() {
+        return folder_names_equal(path, ancestor);
+    }
+    let path_segments: Vec<&str> = path.split(delimiter).collect();
+    let ancestor_segments: Vec<&str> = ancestor.split(delimiter).collect();
+    ancestor_segments.len() <= path_segments.len()
+        && ancestor_segments
+            .iter()
+            .zip(path_segments.iter())
+            .all(|(a, p)| folder_names_equal(a, p))
 }
 
 /// Rewrite a display path prefix (folder rename/move): `專案/曜星/2027`
@@ -458,9 +466,38 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// Folder-name equality across encodings: the same folder may be recorded
 /// as modified UTF-7 (LIST without UTF8=ACCEPT) or raw UTF-8 (user-typed
 /// settings, UTF8=ACCEPT servers).
+///
+/// Case: only `INBOX` is case-insensitive (RFC 3501 §5.1); every other
+/// folder name compares exactly, because a server may hold distinct
+/// folders differing only by case (`Foo` vs `foo`) and treating them as
+/// one folder can sync/move/delete the wrong one. An `INBOX` first
+/// segment (`INBOX/Archive` vs `inbox/Archive`) is likewise insensitive,
+/// with the remaining segments exact.
 pub fn folder_names_equal(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
-        || decode_modified_utf7(a).eq_ignore_ascii_case(&decode_modified_utf7(b))
+    if a == b {
+        return true;
+    }
+    let decoded_a = decode_modified_utf7(a);
+    let decoded_b = decode_modified_utf7(b);
+    if decoded_a == decoded_b {
+        return true;
+    }
+    if decoded_a.eq_ignore_ascii_case("INBOX") && decoded_b.eq_ignore_ascii_case("INBOX") {
+        return true;
+    }
+    for delimiter in ['/', '.'] {
+        if let (Some((head_a, rest_a)), Some((head_b, rest_b))) =
+            (decoded_a.split_once(delimiter), decoded_b.split_once(delimiter))
+        {
+            if head_a.eq_ignore_ascii_case("INBOX")
+                && head_b.eq_ignore_ascii_case("INBOX")
+                && rest_a == rest_b
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True for local view ids that represent a custom server folder.
@@ -833,4 +870,38 @@ pub struct FolderOpResult {
     #[serde(default)]
     pub removed_emails: usize,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_equal_only_inbox_is_case_insensitive() {
+        assert!(folder_names_equal("INBOX", "inbox"));
+        assert!(folder_names_equal("Inbox", "INBOX"));
+        assert!(folder_names_equal("INBOX/Archive", "inbox/Archive"));
+        assert!(folder_names_equal("INBOX.Archive", "inbox.Archive"));
+        // Distinct folders differing only by case must not merge.
+        assert!(!folder_names_equal("Foo", "foo"));
+        assert!(!folder_names_equal("Sent Items", "sent items"));
+        assert!(!folder_names_equal("INBOX/Archive", "inbox/archive"));
+        assert!(!folder_names_equal("專案/Foo", "專案/foo"));
+        assert!(folder_names_equal("Foo", "Foo"));
+        // Encoding variants of the same folder still match.
+        assert!(folder_names_equal("&XAhoSA-", "專案"));
+        assert!(!folder_names_equal("&XAhoSA-", "專案2"));
+    }
+
+    #[test]
+    fn path_is_in_subtree_is_case_exact_except_inbox() {
+        assert!(path_is_in_subtree("專案/曜星/2027", "專案/曜星", "/"));
+        assert!(!path_is_in_subtree("專案2/曜星", "專案", "/"));
+        assert!(!path_is_in_subtree("foo/bar", "Foo", "/"));
+        assert!(!path_is_in_subtree("Foo/bar", "foo", "/"));
+        assert!(path_is_in_subtree("inbox/Archive/2027", "INBOX/Archive", "/"));
+        assert!(!path_is_in_subtree("inbox/archive/2027", "INBOX/Archive", "/"));
+        assert!(path_is_in_subtree("Foo", "Foo", ""));
+        assert!(!path_is_in_subtree("Foo", "foo", ""));
+    }
 }

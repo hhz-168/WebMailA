@@ -4,6 +4,7 @@ import {
   buildFolderMenuTree,
   flattenFolderMenu,
   folderPathExists,
+  folderPathsEqual,
   isInSubtree,
   joinPath,
   leafName,
@@ -96,5 +97,40 @@ describe('folder menu tree', () => {
       '/'
     )
     expect(stats).toEqual({ folders: 2, children: 1, messages: 5 })
+  })
+})
+
+describe('folder case sensitivity (only INBOX folds case)', () => {
+  it('paths are exact except the top-level INBOX segment', () => {
+    expect(folderPathsEqual('Work', 'work', '/')).toBe(false)
+    expect(folderPathsEqual('INBOX', 'inbox', '/')).toBe(true)
+    expect(folderPathsEqual('INBOX/Work', 'inbox/Work', '/')).toBe(true)
+    expect(folderPathsEqual('INBOX/Work', 'inbox/work', '/')).toBe(false)
+    expect(folderPathsEqual('Work/inbox', 'Work/INBOX', '/')).toBe(false)
+  })
+
+  it('subtree / rewrite / duplicate checks follow the same rule', () => {
+    expect(isInSubtree('Work/2027', 'work', '/')).toBe(false)
+    expect(isInSubtree('inbox/2027', 'INBOX', '/')).toBe(true)
+    expect(rewritePathPrefix('Work/2027', 'work', 'Job', '/')).toBeNull()
+    expect(rewritePathPrefix('inbox/2027', 'INBOX', '封存', '/')).toBe('封存/2027')
+    const folders = [folder('Work'), folder('INBOX')]
+    expect(folderPathExists(folders, 'work', undefined, '/')).toBe(false)
+    expect(folderPathExists(folders, 'inbox', undefined, '/')).toBe(true)
+    expect(folderPathExists(folders, 'Work', 'Work', '/')).toBe(false)
+  })
+
+  it('menu tree keeps Work and work apart but merges INBOX variants', () => {
+    const roots = buildFolderMenuTree([
+      folder('Work'),
+      folder('work'),
+      folder('INBOX'),
+      folder('inbox/Archive')
+    ])
+    expect(roots.map((n) => n.path)).toContain('Work')
+    expect(roots.map((n) => n.path)).toContain('work')
+    const inboxRoots = roots.filter((n) => n.path.toUpperCase() === 'INBOX')
+    expect(inboxRoots).toHaveLength(1)
+    expect(inboxRoots[0].children.map((n) => n.name)).toEqual(['Archive'])
   })
 })

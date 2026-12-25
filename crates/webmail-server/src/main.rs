@@ -8,7 +8,17 @@ use webmail_server::{serve, AppState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let host = std::env::var("WEBMAIL_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    // Loopback by default: this API has no authentication. Binding a
+    // non-loopback address is an explicit opt-in via WEBMAIL_HOST (e.g.
+    // 0.0.0.0 inside Docker, where the port mapping decides exposure).
+    let host = std::env::var("WEBMAIL_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+    if !is_loopback {
+        eprintln!(
+            "[webmaila] 警告：WEBMAIL_HOST={host} 不是 loopback。此 API 沒有身分驗證，任何能連到此埠的人都能讀寫郵件；請只在有防火牆/反向代理保護時這樣綁定，並視需要設定 WEBMAIL_ALLOWED_HOSTS。"
+        );
+    }
     let port: u16 = std::env::var("WEBMAIL_PORT")
         .ok()
         .and_then(|v| v.parse().ok())

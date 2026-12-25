@@ -2,8 +2,8 @@
   import { onMount, untrack } from 'svelte'
   import { Folder, FolderOpen, Inbox, Search } from '@lucide/svelte'
   import type { ImapFolderInfo } from '@/lib/types'
-  import { popover, computePopoverPosition } from '@/lib/popover'
-  import { buildFolderMenuTree, flattenFolderMenu, isInSubtree } from '@/lib/folderOps'
+  import { popover, computePopoverPosition, swallowNextClick } from '@/lib/popover'
+  import { buildFolderMenuTree, flattenFolderMenu, folderPathsEqual, isInSubtree } from '@/lib/folderOps'
 
   interface Props {
     folders: ImapFolderInfo[]
@@ -74,7 +74,7 @@
     if (excludeSubtreePath && isInSubtree(path, excludeSubtreePath, delimiter))
       return { disabled: true, note: '不能搬到自己底下' }
     if (!info) return { disabled: true, note: '伺服器上不存在' }
-    if (currentParentPath !== null && path.toLowerCase() === currentParentPath.toLowerCase())
+    if (currentParentPath !== null && folderPathsEqual(path, currentParentPath, delimiter))
       return { disabled: true, note: '目前位置' }
     return { disabled: false, note: '' }
   }
@@ -98,7 +98,11 @@
   $effect(() => {
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node
-      if (!menuEl?.contains(target) && !anchor?.contains(target)) onClose()
+      if (!menuEl?.contains(target) && !anchor?.contains(target)) {
+        // Dismissing must not also click through to what's underneath.
+        if (event.button === 0) swallowNextClick()
+        onClose()
+      }
     }
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -116,6 +120,15 @@
   })
 
   function pickFirst() {
+    // Never pick from a stale list while loading / after an error.
+    if (loading || error) return
+    if (mode === 'parent' && !query.trim()) {
+      // Blank query: the first visible row is the root entry, not the
+      // first folder — Enter picks root, or does nothing when already
+      // at root, instead of silently moving into some folder.
+      if (allowRoot && currentParentPath !== null) onPick(null, null)
+      return
+    }
     for (const row of rows) {
       const state = rowState(row.node.path, row.node.info)
       if (!state.disabled) {

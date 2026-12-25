@@ -104,7 +104,7 @@
   let markdownText = $state('')
   let markdownLoading = $state(false)
   let markdownError = $state('')
-  let markdownEmailId = $state<string | null>(null)
+  let markdownAttemptedId = $state<string | null>(null)
   let copiedRaw = $state(false)
   let copyTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -132,7 +132,7 @@
       tab = 'message'
       markdownText = ''
       markdownError = ''
-      markdownEmailId = null
+      markdownAttemptedId = null
       markdownLoading = false
       markdownSeq += 1
     } else if (latestId && latestId !== lastLatestId) {
@@ -151,17 +151,19 @@
   })
 
   // Load raw Markdown lazily, only when the user actually opens the Markdown tab.
+  // One attempt per email: a failed (or empty) load must not retrigger
+  // itself forever — the error pane's retry button is the way back in.
   $effect(() => {
     if (tab !== 'markdown') return
     const target = latest
     if (!target) return
-    if (markdownEmailId === target.id && (markdownText || markdownLoading)) return
+    if (markdownAttemptedId === target.id) return
     void loadMarkdown(target.id)
   })
 
   async function loadMarkdown(emailId: string) {
     const seq = ++markdownSeq
-    markdownEmailId = emailId
+    markdownAttemptedId = emailId
     markdownLoading = true
     markdownError = ''
     try {
@@ -288,11 +290,17 @@
     }
     forwardBusy = true
     try {
-      await api.forwardOriginal(forwardTarget.id, {
+      const result = await api.forwardOriginal(forwardTarget.id, {
         to,
         cc: splitRecipients(forwardCc),
         note: forwardNote.trim()
       })
+      if (result.delivered === false) {
+        // Saved locally but not actually sent (e.g. SMTP unconfigured):
+        // say so and keep the dialog open for a retry.
+        pushToast('轉寄未寄出', 'error', '郵件未實際寄出，請檢查 SMTP 設定後再試一次')
+        return
+      }
       pushToast('已轉寄原始郵件', 'success')
       forwardTarget = null
     } catch (err) {
@@ -322,7 +330,12 @@
     if (rsvpBusyId) return
     rsvpBusyId = email.id
     try {
-      await api.rsvp(email.id, response)
+      const result = await api.rsvp(email.id, response)
+      if (result.delivered === false) {
+        // Not actually sent: do not mark the invite as answered.
+        pushToast('回覆未寄出', 'error', '邀請回覆未實際寄出，請檢查 SMTP 設定後再試一次')
+        return
+      }
       rsvpLocal = { ...rsvpLocal, [email.id]: response }
       const label = response === 'accepted' ? '接受' : response === 'tentative' ? '暫定' : '拒絕'
       pushToast(`已回覆${label}邀請`, 'success')

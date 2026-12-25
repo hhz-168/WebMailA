@@ -17,19 +17,21 @@
 //! - The IDLE wait uses a short read timeout (keepalive disabled) so
 //!   threads wake periodically to notice epoch changes; re-issuing IDLE
 //!   also satisfies the RFC 2177 refresh advice.
-//! - Connection failures retry with exponential backoff (5s → 5min cap).
-//!   Servers without IDLE degrade to reconnect-polling via the initial
-//!   sync on each reconnect.
+//! - Connection failures retry with exponential backoff (5s → 5min cap);
+//!   backoff resets only after an IDLE wait actually succeeds.
+//!   Servers without IDLE degrade to polling on the poll cadence.
 
 use crate::mailio::{connect_imap, sync_folders, sync_mailbox, SyncReport};
+use crate::model::{folder_names_equal, ServerFolderDef};
 use crate::settings::AccountSettings;
 use crate::store::Store;
 use chrono::Utc;
-use imap::extensions::idle::{stop_on_any, WaitOutcome};
+use imap::extensions::idle::WaitOutcome;
+use imap::types::UnsolicitedResponse;
 use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 /// How long one IDLE wait blocks before waking to re-check epoch / pending.
@@ -40,6 +42,61 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 pub const MAX_IDLE_FOLDERS: usize = 5;
 /// Poll cadence for checked folders beyond the IDLE cap.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(120);
+/// Short retry when a poll could not get the sync lock (another sync
+/// was running): retry soon instead of waiting a whole poll interval,
+/// so the first poll after startup is not delayed by minutes.
+const POLL_LOCK_RETRY: Duration = Duration::from_secs(5);
+
+/// Lock, recovering from poisoning: a panic in one watcher/sync thread
+/// must not wedge every later status read and sync forever. The
+/// guarded state (status snapshot / unit lock) stays usable.
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `try_lock` variant of [`lock_unpoison`]: `None` only when the lock
+/// is genuinely held, not when it is poisoned.
+fn try_lock_unpoison<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Only mailbox-content changes trigger a sync. Keepalive `OK`s,
+/// `RECENT`, `FLAGS` notices etc. keep waiting instead of causing a
+/// sync storm. (`Vanished` is the QRESYNC form of `EXPUNGE`.)
+fn idle_response_triggers_sync(response: &UnsolicitedResponse) -> bool {
+    matches!(
+        response,
+        UnsolicitedResponse::Exists(_)
+            | UnsolicitedResponse::Expunge(_)
+            | UnsolicitedResponse::Fetch { .. }
+            | UnsolicitedResponse::Vanished { .. }
+    )
+}
+
+/// Backoff resets only after an IDLE wait actually succeeded. Resetting
+/// on connect/SELECT would make a server without IDLE (wait fails
+/// immediately) reconnect every `BACKOFF_START` forever.
+fn backoff_after_idle_wait(wait_succeeded: bool, current: Duration) -> Duration {
+    if wait_succeeded {
+        BACKOFF_START
+    } else {
+        current
+    }
+}
+
+/// Resolve a checked folder to the server's canonical protocol name
+/// (modified UTF-7 from LIST) for SELECT; the settings entry may be
+/// user-typed UTF-8.
+fn canonical_folder_name(defs: &[ServerFolderDef], folder: &str) -> String {
+    defs.iter()
+        .find(|def| folder_names_equal(&def.name, folder))
+        .map(|def| def.name.clone())
+        .unwrap_or_else(|| folder.to_string())
+}
 
 /// Per-folder watcher state inside [`SyncStatus`].
 #[derive(Clone, Debug, Serialize)]
@@ -122,7 +179,7 @@ impl SyncCoordinator {
     }
 
     pub fn status(&self) -> SyncStatus {
-        self.status.lock().unwrap().clone()
+        lock_unpoison(&self.status).clone()
     }
 
     /// Bump the generation so watchers reconnect with fresh settings.
@@ -139,7 +196,7 @@ impl SyncCoordinator {
     }
 
     fn set_overall(&self, enabled: bool, state: &str, folders: &[String]) {
-        let mut status = self.status.lock().unwrap();
+        let mut status = lock_unpoison(&self.status);
         status.enabled = enabled;
         status.state = state.to_string();
         if let Some(first) = folders.first() {
@@ -148,12 +205,12 @@ impl SyncCoordinator {
         // Prune per-folder entries that are no longer checked.
         status
             .folders
-            .retain(|f| folders.iter().any(|name| name.eq_ignore_ascii_case(&f.folder)));
+            .retain(|f| folders.iter().any(|name| folder_names_equal(name, &f.folder)));
         for (idx, folder) in folders.iter().enumerate() {
             if !status
                 .folders
                 .iter()
-                .any(|f| f.folder.eq_ignore_ascii_case(folder))
+                .any(|f| folder_names_equal(&f.folder, folder))
             {
                 status.folders.push(FolderSyncStatus {
                     folder: folder.clone(),
@@ -169,7 +226,7 @@ impl SyncCoordinator {
         status.folders.sort_by_key(|f| {
             folders
                 .iter()
-                .position(|name| name.eq_ignore_ascii_case(&f.folder))
+                .position(|name| folder_names_equal(name, &f.folder))
                 .unwrap_or(usize::MAX)
         });
         for (idx, entry) in status.folders.iter_mut().enumerate() {
@@ -181,11 +238,11 @@ impl SyncCoordinator {
     }
 
     fn set_folder_state(&self, folder: &str, state: &str) {
-        let mut status = self.status.lock().unwrap();
+        let mut status = lock_unpoison(&self.status);
         if let Some(entry) = status
             .folders
             .iter_mut()
-            .find(|f| f.folder.eq_ignore_ascii_case(folder))
+            .find(|f| folder_names_equal(&f.folder, folder))
         {
             entry.state = state.to_string();
         }
@@ -210,7 +267,7 @@ impl SyncCoordinator {
     }
 
     fn record_report(&self, report: &SyncReport) {
-        let mut status = self.status.lock().unwrap();
+        let mut status = lock_unpoison(&self.status);
         status.last_sync_at = Some(Utc::now().to_rfc3339());
         status.last_added = report.added;
         status.last_changed = report.added
@@ -229,7 +286,7 @@ impl SyncCoordinator {
             if let Some(entry) = status
                 .folders
                 .iter_mut()
-                .find(|f| f.folder.eq_ignore_ascii_case(&folder_report.folder))
+                .find(|f| folder_names_equal(&f.folder, &folder_report.folder))
             {
                 entry.last_sync_at = Some(Utc::now().to_rfc3339());
                 entry.last_added = folder_report.added;
@@ -243,13 +300,13 @@ impl SyncCoordinator {
     }
 
     fn record_error(&self, folder: Option<&str>, message: &str) {
-        let mut status = self.status.lock().unwrap();
+        let mut status = lock_unpoison(&self.status);
         status.last_error = Some(message.to_string());
         if let Some(folder) = folder {
             if let Some(entry) = status
                 .folders
                 .iter_mut()
-                .find(|f| f.folder.eq_ignore_ascii_case(folder))
+                .find(|f| folder_names_equal(&f.folder, folder))
             {
                 entry.last_error = Some(message.to_string());
             }
@@ -262,7 +319,7 @@ impl SyncCoordinator {
         store: &Store,
         settings: &AccountSettings,
     ) -> Result<SyncReport, String> {
-        let _guard = self.sync_lock.lock().unwrap();
+        let _guard = lock_unpoison(&self.sync_lock);
         self.run_sync_locked(store, settings, None)
     }
 
@@ -274,7 +331,7 @@ impl SyncCoordinator {
         settings: &AccountSettings,
         folders: &[String],
     ) -> Result<SyncReport, String> {
-        let _guard = self.sync_lock.lock().unwrap();
+        let _guard = lock_unpoison(&self.sync_lock);
         self.run_sync_locked(store, settings, Some(folders))
     }
 
@@ -282,7 +339,7 @@ impl SyncCoordinator {
     /// sync lock so a watcher sync cannot reconcile against a half-moved
     /// folder tree.
     pub fn run_exclusive_blocking<T, F: FnOnce() -> T>(&self, f: F) -> T {
-        let _guard = self.sync_lock.lock().unwrap();
+        let _guard = lock_unpoison(&self.sync_lock);
         f()
     }
 
@@ -294,7 +351,7 @@ impl SyncCoordinator {
         settings: &AccountSettings,
         folders: &[String],
     ) -> Option<Result<SyncReport, String>> {
-        let _guard = self.sync_lock.try_lock().ok()?;
+        let _guard = try_lock_unpoison(&self.sync_lock)?;
         Some(self.run_sync_locked(store, settings, Some(folders)))
     }
 
@@ -425,23 +482,17 @@ fn split_watch_folders(folders: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], epoch: u64) {
-    // Catch up once, then on the poll cadence.
-    let mut first = true;
+    // Catch up once, then on the poll cadence. When another sync holds
+    // the lock, retry after a short delay instead of a full interval.
+    let mut delay = Duration::ZERO;
     loop {
-        if coordinator.epoch() != epoch {
-            return;
-        }
-        if first {
-            first = false;
-        } else {
-            let mut slept = Duration::ZERO;
-            while slept < POLL_INTERVAL {
-                if coordinator.epoch() != epoch {
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-                slept += Duration::from_secs(1);
+        let mut slept = Duration::ZERO;
+        while slept < delay {
+            if coordinator.epoch() != epoch {
+                return;
             }
+            std::thread::sleep(Duration::from_secs(1));
+            slept += Duration::from_secs(1);
         }
         if coordinator.epoch() != epoch {
             return;
@@ -450,20 +501,22 @@ fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], e
         for folder in folders {
             coordinator.set_folder_state(folder, "polling");
         }
-        match coordinator.try_run_sync_folders(store, &settings, folders) {
+        delay = match coordinator.try_run_sync_folders(store, &settings, folders) {
             Some(Ok(_)) => {
                 for folder in folders {
                     coordinator.set_folder_state(folder, "polling");
                 }
+                POLL_INTERVAL
             }
             Some(Err(message)) => {
                 coordinator.record_error(folders.first().map(|s| s.as_str()), &message);
                 for folder in folders {
                     coordinator.set_folder_state(folder, "backoff");
                 }
+                POLL_INTERVAL
             }
-            None => {}
-        }
+            None => POLL_LOCK_RETRY,
+        };
     }
 }
 
@@ -522,12 +575,55 @@ fn run_idle_session(
     }
 
     let mut session = connect_imap(settings)?;
+    // SELECT with the server's canonical (wire) name when known; the
+    // checked entry may be user-typed UTF-8.
+    let select_folder = canonical_folder_name(&store.server_folders(), folder);
     session
-        .select(folder)
+        .select(&select_folder)
         .map_err(|e| format!("無法開啟 IMAP 資料夾「{folder}」：{e}"))?;
-    *backoff = BACKOFF_START;
-    coordinator.set_folder_state(folder, "idle");
 
+    // Server without IDLE: degrade to polling on the poll cadence
+    // instead of reconnecting on the (much shorter) error backoff.
+    let idle_supported = session
+        .capabilities()
+        .map(|caps| {
+            caps.iter()
+                .any(|cap| format!("{cap:?}").to_ascii_uppercase().contains("IDLE"))
+        })
+        .unwrap_or(true);
+    if !idle_supported {
+        let _ = session.logout();
+        coordinator.set_folder_state(folder, "polling");
+        let mut delay = if pending_sync {
+            POLL_LOCK_RETRY
+        } else {
+            POLL_INTERVAL
+        };
+        loop {
+            let mut slept = Duration::ZERO;
+            while slept < delay {
+                if coordinator.epoch() != epoch {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                slept += Duration::from_secs(1);
+            }
+            if coordinator.epoch() != epoch {
+                return Ok(());
+            }
+            let settings = store.settings();
+            delay = match coordinator.try_run_sync_folders(store, &settings, &folders) {
+                Some(Ok(_)) => {
+                    coordinator.set_folder_state(folder, "polling");
+                    POLL_INTERVAL
+                }
+                Some(Err(message)) => return Err(message),
+                None => POLL_LOCK_RETRY,
+            };
+        }
+    }
+
+    coordinator.set_folder_state(folder, "idle");
     loop {
         if coordinator.epoch() != epoch {
             let _ = session.logout();
@@ -555,7 +651,13 @@ fn run_idle_session(
             let mut handle = session.idle();
             handle.timeout(IDLE_WAKE_INTERVAL);
             handle.keepalive(false);
-            match catch_unwind(AssertUnwindSafe(|| handle.wait_while(stop_on_any))) {
+            // Continue waiting (true) for anything that is not a
+            // mailbox-content change; stop (false) to sync on
+            // EXISTS/EXPUNGE/FETCH.
+            let wait = catch_unwind(AssertUnwindSafe(|| {
+                handle.wait_while(|response| !idle_response_triggers_sync(&response))
+            }));
+            match wait {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(e)) => {
                     drop(handle);
@@ -567,6 +669,10 @@ fn run_idle_session(
                 }
             }
         };
+        // The wait itself succeeded: only now may backoff reset, so a
+        // server where IDLE fails immediately backs off instead of
+        // reconnecting every few seconds.
+        *backoff = backoff_after_idle_wait(true, *backoff);
 
         match outcome {
             WaitOutcome::MailboxChanged => {
@@ -611,6 +717,58 @@ mod tests {
     }
 
     #[test]
+    fn backoff_resets_only_after_successful_idle_wait() {
+        let grown = Duration::from_secs(80);
+        assert_eq!(backoff_after_idle_wait(true, grown), BACKOFF_START);
+        assert_eq!(backoff_after_idle_wait(false, grown), grown);
+    }
+
+    #[test]
+    fn idle_callback_only_triggers_on_mailbox_changes() {
+        assert!(idle_response_triggers_sync(&UnsolicitedResponse::Exists(3)));
+        assert!(idle_response_triggers_sync(&UnsolicitedResponse::Expunge(2)));
+        assert!(idle_response_triggers_sync(&UnsolicitedResponse::Fetch {
+            id: 1,
+            attributes: Vec::new(),
+        }));
+        assert!(!idle_response_triggers_sync(&UnsolicitedResponse::Recent(1)));
+        assert!(!idle_response_triggers_sync(&UnsolicitedResponse::Flags(
+            Vec::new()
+        )));
+    }
+
+    #[test]
+    fn poisoned_lock_recovers() {
+        let mutex = Mutex::new(41u32);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        assert_eq!(*lock_unpoison(&mutex), 41);
+        *lock_unpoison(&mutex) = 42;
+        assert_eq!(*try_lock_unpoison(&mutex).unwrap(), 42);
+        // Genuinely held lock still reports WouldBlock as None.
+        let _held = lock_unpoison(&mutex);
+        assert!(try_lock_unpoison(&mutex).is_none());
+    }
+
+    #[test]
+    fn canonical_folder_name_resolves_wire_name() {
+        let defs = vec![ServerFolderDef {
+            name: "&XAhoSA-".to_string(),
+            display_name: "專案".to_string(),
+            delimiter: Some("/".to_string()),
+            special_use: None,
+            local_id: "imap:專案".to_string(),
+            selectable: true,
+        }];
+        assert_eq!(canonical_folder_name(&defs, "專案"), "&XAhoSA-");
+        assert_eq!(canonical_folder_name(&defs, "INBOX"), "INBOX");
+        // Case-variant custom folder is a different folder.
+        assert_eq!(canonical_folder_name(&defs, "foo"), "foo");
+    }
+
+    #[test]
     fn watch_key_changes_with_connection_settings() {
         let base = settings();
         let base_key = WatchKey::from(&base);
@@ -644,7 +802,7 @@ mod tests {
 
         let update: crate::settings::SettingsUpdate =
             serde_json::from_str(r#"{"email":"ming@example.com"}"#).unwrap();
-        assert!(update.auto_sync);
+        assert_eq!(update.auto_sync, None);
     }
 
     #[test]

@@ -20,6 +20,31 @@ function absolutizeMedia(raw: string): string {
 }
 
 /**
+ * Explicit allowlists for rendered mail Markdown. Anything not listed is
+ * dropped, so raw HTML in a message cannot smuggle in media that loads
+ * eagerly (`srcset`, `source`, `video`, `audio`, `track`), vector/math
+ * payloads (`svg`, `math`), or hooks into app CSS/JS (`class`, `id`,
+ * `style`, `data-*`). The only URL-bearing attributes left are `a[href]`
+ * and `img[src]`; images are then rewritten to `data-src` below so the
+ * viewport IntersectionObserver decides when they are fetched.
+ * (`input` stays for GFM task-list checkboxes and is forced to a
+ * disabled checkbox in post-processing.)
+ */
+export const MARKDOWN_ALLOWED_TAGS = [
+  'a', 'abbr', 'article', 'aside', 'b', 'blockquote', 'br', 'caption', 'cite',
+  'code', 'dd', 'del', 'details', 'dfn', 'div', 'dl', 'dt', 'em', 'figcaption',
+  'figure', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'i',
+  'img', 'input', 'kbd', 'li', 'main', 'mark', 'nav', 'ol', 'p', 'pre', 'q',
+  's', 'section', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table',
+  'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'u', 'ul'
+]
+
+export const MARKDOWN_ALLOWED_ATTR = [
+  'href', 'src', 'alt', 'title', 'type', 'checked', 'disabled',
+  'align', 'colspan', 'rowspan', 'scope', 'start'
+]
+
+/**
  * Sanitize Markdown → HTML for the reading pane / composer preview. Images are rewritten to
  * `data-src` so the viewport IntersectionObserver decides when to fetch them; nothing is
  * requested for illustrations that are still outside the visible reading area.
@@ -27,15 +52,33 @@ function absolutizeMedia(raw: string): string {
 export function renderMarkdown(md: string, options?: { lazyImages?: boolean }): string {
   const lazy = options?.lazyImages !== false
   const raw = markdownToHtml(md)
+
+  // `class` is not allowed through the sanitizer, but fenced code blocks
+  // carry their language in `class="language-…"`. Read the languages off
+  // the inert raw template (template content never loads or executes)
+  // and re-apply them as `data-lang` after sanitizing, in document order.
+  const rawTpl = document.createElement('template')
+  rawTpl.innerHTML = raw
+  const codeLanguages = [...rawTpl.content.querySelectorAll('pre > code')].map(
+    (code) => /language-([\w+#-]+)/.exec(code.getAttribute('class') ?? '')?.[1] ?? null
+  )
+
   const clean = DOMPurify.sanitize(raw, {
-    ADD_ATTR: ['target', 'rel', 'loading', 'decoding', 'draggable', 'data-src'],
-    FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
-    FORBID_ATTR: ['style', 'onerror', 'onload']
+    ALLOWED_TAGS: MARKDOWN_ALLOWED_TAGS,
+    ALLOWED_ATTR: MARKDOWN_ALLOWED_ATTR,
+    FORBID_TAGS: [
+      'style', 'form', 'button', 'iframe', 'object', 'embed', 'source',
+      'video', 'audio', 'track', 'svg', 'math', 'link', 'meta', 'base'
+    ],
+    FORBID_ATTR: ['style', 'class', 'id', 'srcset', 'sizes', 'poster', 'background']
   })
   const tpl = document.createElement('template')
   tpl.innerHTML = clean
 
   tpl.content.querySelectorAll('img').forEach((img) => {
+    // Belt and braces: only `src` (rewritten below) may load anything.
+    img.removeAttribute('srcset')
+    img.removeAttribute('sizes')
     const src = absolutizeMedia(img.getAttribute('src') ?? '')
     if (!src) {
       img.remove()
@@ -54,6 +97,7 @@ export function renderMarkdown(md: string, options?: { lazyImages?: boolean }): 
   })
 
   tpl.content.querySelectorAll('a').forEach((a) => {
+    a.removeAttribute('target')
     a.setAttribute('rel', 'noopener noreferrer')
     const href = a.getAttribute('href') ?? ''
     if (!/^(https?:|mailto:)/i.test(href)) {
@@ -70,11 +114,10 @@ export function renderMarkdown(md: string, options?: { lazyImages?: boolean }): 
     wrap.appendChild(table)
   })
 
-  tpl.content.querySelectorAll('pre > code').forEach((code) => {
+  tpl.content.querySelectorAll('pre > code').forEach((code, index) => {
     const pre = code.parentElement
     if (!pre) return
-    const match = /language-([\w+#-]+)/.exec(code.getAttribute('class') ?? '')
-    pre.setAttribute('data-lang', (match?.[1] ?? 'code').toUpperCase())
+    pre.setAttribute('data-lang', (codeLanguages[index] ?? 'code').toUpperCase())
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'md-code-copy'
@@ -84,7 +127,13 @@ export function renderMarkdown(md: string, options?: { lazyImages?: boolean }): 
     pre.appendChild(btn)
   })
 
-  tpl.content.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+  tpl.content.querySelectorAll('input').forEach((input) => {
+    // Only GFM task-list checkboxes survive; anything else raw HTML
+    // tried to inject (text fields, buttons…) is removed outright.
+    if (input.getAttribute('type') !== 'checkbox') {
+      input.remove()
+      return
+    }
     input.setAttribute('disabled', '')
   })
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { CircleAlert, Command, RotateCw, X } from '@lucide/svelte'
   import Sidebar from './components/Sidebar.svelte'
   import TopBar from './components/TopBar.svelte'
@@ -40,7 +40,10 @@
   import { pushToast } from './lib/toast.svelte'
   import {
     actionRemovesOpened,
+    bulkOutcome,
+    expandThreadEmailIds,
     labelState,
+    moveRemovesOpened,
     unionRangeSelection,
     nextThreadCandidate,
     nextSelectionForRowClick,
@@ -54,6 +57,7 @@
   } from './lib/actions'
   import {
     folderPathExists,
+    folderPathsEqual,
     isInSubtree,
     joinPath,
     leafName,
@@ -182,6 +186,17 @@
   const sidebarWidth = $derived(panePrefs.collapsed ? 64 : panePrefs.sidebarW)
   /** Anchor row index for Shift+click range selection; reset on view change. */
   let selectionAnchor = $state<number | null>(null)
+  // Low-risk anchor hardening: remember which thread the anchor index
+  // pointed at, so a list refresh that shifts rows (new mail) can
+  // re-resolve the index instead of ranging from the wrong row. The
+  // index remains the model; this only corrects drift when the anchor
+  // thread is on a loaded page.
+  let selectionAnchorId: string | null = null
+
+  function setSelectionAnchor(index: number | null, threadId: string | null = null) {
+    selectionAnchor = index
+    selectionAnchorId = threadId
+  }
   let paletteOpen = $state(false)
   let settingsOpen = $state(false)
   let shortcutsOpen = $state(false)
@@ -228,7 +243,7 @@
     checkedSummaries = []
     selectedIds = []
     baseSummaries = []
-    selectionAnchor = null
+    setSelectionAnchor(null)
   }
 
   const allHints = $derived([
@@ -269,10 +284,13 @@
   $effect(() => {
     const next = searchQuery.trim()
     if (next === debouncedQuery) return
+    // A reader opened while the debounce is pending is the user's latest
+    // intent; the timer must not close it when the query lands.
+    const readerAtSchedule = untrack(() => selectedThreadId)
     const timer = setTimeout(() => {
       debouncedQuery = next
       clearChecked()
-      closeReader()
+      if (selectedThreadId === readerAtSchedule) closeReader()
     }, 230)
     return () => clearTimeout(timer)
   })
@@ -310,11 +328,16 @@
       if (status.lastSyncAt && status.lastSyncAt !== lastSeenSyncAt) {
         lastSeenSyncAt = status.lastSyncAt
         if (status.lastAdded > 0 || (status.lastChanged ?? 0) > 0) {
-          // Refresh list + folder unread counts only; do not disturb the reader
-          // or an in-progress compose. Flag-only changes (read/star/label
-          // from another client) refresh silently.
-          await refreshAll({ closeIfMissing: false })
-          if (status.lastAdded > 0) {
+          // Refresh list + folder unread counts; reload the opened thread
+          // too, since the change may be a new message inside it. Do not
+          // disturb an in-progress compose. Flag-only changes (read/star/
+          // label from another client) refresh silently, and the new-mail
+          // toast only fires once the refresh actually succeeded.
+          const refreshed = await refreshAll({
+            closeIfMissing: false,
+            reloadDetail: Boolean(selectedThreadId)
+          })
+          if (refreshed && status.lastAdded > 0) {
             pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
           }
         }
@@ -363,6 +386,7 @@
   }
 
   const loadingOffsets = new Set<number>()
+  const rangeRetryAttempts = new Map<number, number>()
 
   /** Load the page(s) covering [start, end) of the sparse list. */
   async function loadRange(start: number, end: number) {
@@ -400,8 +424,21 @@
           next[offset + i] = t
         })
         threads = next
+        rangeRetryAttempts.delete(offset)
       } catch {
-        // Placeholder stays; scrolling again retries.
+        // Placeholder stays, but a stationary viewport never re-asks for
+        // the range — retry a few times with backoff instead of leaving
+        // skeleton rows until the next scroll. Bounded so a down backend
+        // does not spin.
+        if (seq === listSeq) {
+          const attempts = (rangeRetryAttempts.get(offset) ?? 0) + 1
+          rangeRetryAttempts.set(offset, attempts)
+          if (attempts <= 3) {
+            setTimeout(() => {
+              if (seq === listSeq) void loadRange(offset, offset + 1)
+            }, 800 * attempts)
+          }
+        }
       } finally {
         loadingOffsets.delete(offset)
       }
@@ -412,6 +449,7 @@
     if (!boot) return
     const seq = ++listSeq
     loadingOffsets.clear()
+    rangeRetryAttempts.clear()
     if (!silent) threadsLoading = true
     try {
       const page = await api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 })
@@ -433,17 +471,20 @@
     }
   }
 
-  async function refreshAll(opts?: { closeIfMissing?: boolean; reloadDetail?: boolean }) {
-    if (!boot) return
+  async function refreshAll(
+    opts?: { closeIfMissing?: boolean; reloadDetail?: boolean }
+  ): Promise<boolean> {
+    if (!boot) return false
     const seq = ++listSeq
     loadingOffsets.clear()
+    rangeRetryAttempts.clear()
     refreshing = true
     try {
       const [page, data] = await Promise.all([
         api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 }),
         api.bootstrap()
       ])
-      if (seq !== listSeq) return
+      if (seq !== listSeq) return false
       // New mail at the top (IDLE) shifts everything down; tell the list to
       // shift scroll by the same rows so the reading position does not jump.
       const delta = page.total - totalThreads
@@ -463,10 +504,12 @@
       if (opts?.reloadDetail && selectedThreadId) {
         void reloadThreadDetail(selectedThreadId)
       }
+      return true
     } catch (err) {
-      if (seq !== listSeq) return
+      if (seq !== listSeq) return false
       connection = 'offline'
       listError = (err as Error).message || '無法連線到 WebMailA 後端服務'
+      return false
     } finally {
       if (seq === listSeq) {
         refreshing = false
@@ -631,16 +674,39 @@
    * requests); anything still missing is reported instead of silently
    * skipped.
    */
+  let rangeSeq = 0
+
   async function applyRangeSelection(index: number) {
+    const seq = ++rangeSeq
+    // No anchor yet (e.g. right after Esc cleared the selection): this
+    // Shift+click becomes the anchor, so the next Shift+click can form
+    // a range instead of re-anchoring on every click.
+    if (selectionAnchor === null) {
+      setSelectionAnchor(index, threads[index]?.id ?? null)
+    } else if (selectionAnchorId && threads[selectionAnchor]?.id !== selectionAnchorId) {
+      const resolved = threads.findIndex((t) => t?.id === selectionAnchorId)
+      if (resolved !== -1) selectionAnchor = resolved
+    }
     const anchor = selectionAnchor ?? index
+    const base = baseSummaries
+    const key = resetKey
     const { start, end } = selectionRange(anchor, index)
     const size = end - start + 1
     let range = threads.slice(start, end + 1).filter((t): t is ThreadSummary => t !== null)
     if (range.length < size && size <= 2000) {
       await loadRange(start, end + 1)
+      // Abandon if a newer Shift+click, a view change, or a plain/Ctrl
+      // click (new anchor/base) superseded this range while pages loaded.
+      if (
+        seq !== rangeSeq ||
+        key !== resetKey ||
+        selectionAnchor !== anchor ||
+        baseSummaries !== base
+      )
+        return
       range = threads.slice(start, end + 1).filter((t): t is ThreadSummary => t !== null)
     }
-    setChecked(unionRangeSelection(baseSummaries, range), false)
+    setChecked(unionRangeSelection(base, range), false)
     const missing = size - range.length
     if (missing > 0) {
       pushToast(
@@ -670,7 +736,7 @@
     if (bulkBusy && intent === 'toggle') return
     const next = nextSelectionForRowClick(checkedSummaries, thread, intent)
     if (next) setChecked(next)
-    selectionAnchor = index
+    setSelectionAnchor(index, thread.id)
     if (intent === 'single') selectThread(thread)
   }
 
@@ -681,7 +747,7 @@
       return
     }
     setChecked(toggleChecked(checkedSummaries, thread))
-    selectionAnchor = index
+    setSelectionAnchor(index, thread.id)
   }
 
   // Select-all covers loaded pages only (labelled as such in the UI);
@@ -689,19 +755,44 @@
   function selectAll() {
     const loadedIds = new Set(loadedThreads.map((t) => t.id))
     const checkedLoaded = selectedIds.filter((id) => loadedIds.has(id)).length
-    if (loadedThreads.length > 0 && checkedLoaded >= loadedThreads.length) clearChecked()
-    else setChecked(loadedThreads)
+    if (loadedThreads.length > 0 && checkedLoaded >= loadedThreads.length) {
+      // Toggle off only the loaded rows; checked threads on unloaded
+      // pages are not silently dropped.
+      setChecked(checkedSummaries.filter((t) => !loadedIds.has(t.id)))
+    } else {
+      setChecked(unionRangeSelection(checkedSummaries, loadedThreads))
+    }
   }
 
   // ---------- Bulk operations ----------
-  function resolveEmailIds(ids: string[], hint: ThreadSummary | null): string[] {
-    const out = new Set<string>()
-    for (const id of ids) {
-      const found = threads.find((t) => t?.id === id) ?? (hint && hint.id === id ? hint : null)
-      if (found) found.emailIds.forEach((e) => out.add(e))
-      else if (id) out.add(id)
-    }
-    return [...out]
+  /**
+   * Expand thread ids to email ids from every summary we hold — checked
+   * first, since checked threads may no longer be on a loaded page.
+   * Unresolved threads are reported, never sent as if the thread id
+   * were an email id (that used to fake a successful bulk update).
+   */
+  function resolveEmailIds(
+    ids: string[],
+    summaries: ThreadSummary[]
+  ): { emailIds: string[]; unresolvedIds: string[] } {
+    const pool: ThreadSummary[] = [
+      ...checkedSummaries,
+      ...summaries,
+      ...(readerSummary ? [readerSummary] : []),
+      ...baseSummaries,
+      ...threads.filter((t): t is ThreadSummary => t !== null)
+    ]
+    return expandThreadEmailIds(ids, pool)
+  }
+
+  /** Re-sync checked/base summaries with freshly loaded rows after a refresh. */
+  function reconcileSelectionSummaries() {
+    const fresh = new Map(
+      threads.filter((t): t is ThreadSummary => t !== null).map((t) => [t.id, t])
+    )
+    if (fresh.size === 0) return
+    checkedSummaries = checkedSummaries.map((t) => fresh.get(t.id) ?? t)
+    baseSummaries = baseSummaries.map((t) => fresh.get(t.id) ?? t)
   }
 
   function patchReaderState(action: BulkAction, label?: string) {
@@ -840,8 +931,20 @@
       pushToast('上一項操作處理中，請稍候', 'info')
       return
     }
-    const emailIds = resolveEmailIds(ids, summaryHint)
-    if (emailIds.length === 0) return
+    const { emailIds, unresolvedIds } = resolveEmailIds(
+      ids,
+      summaryHint ? [summaryHint] : []
+    )
+    if (unresolvedIds.length > 0 || emailIds.length === 0) {
+      // Stale selection: some threads have no known email ids. Sending
+      // the thread ids instead would update nothing yet look successful.
+      pushToast(
+        '選取的對話資料已過期，無法確認要處理的郵件',
+        'error',
+        '請重新整理清單後再選取一次'
+      )
+      return
+    }
     const count = ids.length
     if (action === 'delete') {
       const ok = window.confirm(
@@ -854,12 +957,42 @@
     const openedAffected = selectedThreadId !== null && ids.includes(selectedThreadId)
     const removesOpened =
       openedAffected &&
-      actionRemovesOpened(action, { folder: activeFolder, viewFilter, activeLabel, label })
+      actionRemovesOpened(action, {
+        folder: activeFolder,
+        viewFilter,
+        activeLabel,
+        label,
+        searchActive: Boolean(debouncedQuery)
+      })
     const neighbour = removesOpened ? nextThreadCandidate(threads, selectedThreadId, ids) : null
     bulkBusy = true
     try {
       const bulkResult = await api.bulk(emailIds, action, label)
       const serverErrors = bulkResult.errors ?? []
+      const outcome = bulkOutcome(
+        action,
+        emailIds.length,
+        bulkResult.updated,
+        bulkResult.deleted?.length ?? 0,
+        serverErrors.length
+      )
+      if (outcome !== 'success') {
+        // Partial / no-op / server failure: keep the selection and the
+        // reader exactly where they are so the user can see what stayed
+        // and retry, instead of consuming the selection and advancing
+        // the reader as if everything had moved.
+        await refreshAll({ closeIfMissing: false })
+        reconcileSelectionSummaries()
+        const done = bulkResult.updated + (bulkResult.deleted?.length ?? 0)
+        pushToast(
+          outcome === 'failed'
+            ? '操作未完成，郵件保留原位置'
+            : `只有 ${done}／${emailIds.length} 封完成，其餘保留原位置`,
+          'error',
+          serverErrors[0] ?? '請重新整理後再試一次'
+        )
+        return
+      }
       if (openedAffected) patchReaderState(action, label)
       checkedSummaries = patchSummaryList(checkedSummaries, ids, action, label)
       baseSummaries = patchSummaryList(baseSummaries, ids, action, label)
@@ -876,18 +1009,11 @@
           // Selection follows the reader to the next thread.
           setChecked(singleSelection(neighbour))
           const neighbourIndex = threads.findIndex((t) => t?.id === neighbour.id)
-          if (neighbourIndex !== -1) selectionAnchor = neighbourIndex
+          if (neighbourIndex !== -1) setSelectionAnchor(neighbourIndex, neighbour.id)
           selectThread(neighbour)
         } else closeReader()
       }
-      if (serverErrors.length > 0) {
-        // Server move failed for some mail: those stayed put locally too.
-        pushToast(
-          `有 ${serverErrors.length} 封未能同步到伺服器，已保留原位置`,
-          'error',
-          serverErrors[0]
-        )
-      } else if (opts?.toast !== false) {
+      if (opts?.toast !== false) {
         toastBulk(action, label, count)
       }
     } catch (err) {
@@ -1010,7 +1136,8 @@
     | null
   >(null)
 
-  async function loadServerFolders(): Promise<ImapFolderInfo[]> {
+  /** Null on failure, so callers that need trustworthy stats can abort. */
+  async function loadServerFolders(): Promise<ImapFolderInfo[] | null> {
     serverFoldersLoading = true
     serverFoldersError = ''
     try {
@@ -1018,11 +1145,22 @@
       return serverFolders
     } catch (err) {
       serverFoldersError = (err as Error).message
-      return []
+      return null
     } finally {
       serverFoldersLoading = false
     }
   }
+
+  // The move menu's "current folder" comes from the threads being moved
+  // (their latestFolder), not the browsed view — in label/starred/search
+  // views the browsed folder says nothing about where the mail lives.
+  // Mixed folders have no single current folder.
+  const moveMenuCurrentLocalId = $derived.by(() => {
+    const summaries = moveMenu?.summaries ?? []
+    if (summaries.length === 0) return null
+    const first = summaries[0].latestFolder
+    return summaries.every((t) => t.latestFolder === first) ? first : null
+  })
 
   function summariesFor(threadIds: string[]): ThreadSummary[] {
     return threadIds
@@ -1048,49 +1186,73 @@
       pushToast('上一項操作處理中，請稍候', 'info')
       return
     }
-    const emailIds = resolveEmailIds(threadIds, summaries[0] ?? null)
+    const { emailIds, unresolvedIds } = resolveEmailIds(threadIds, summaries)
+    if (unresolvedIds.length > 0 || emailIds.length === 0) {
+      pushToast(
+        '選取的對話資料已過期，無法確認要搬移的郵件',
+        'error',
+        '請重新整理清單後再選取一次'
+      )
+      return
+    }
     const openedAffected = selectedThreadId !== null && threadIds.includes(selectedThreadId)
     const removesOpened =
       openedAffected &&
-      !activeLabel &&
-      activeFolder !== 'starred' &&
-      targetLocalId !== null &&
-      targetLocalId !== activeFolder
+      moveRemovesOpened(targetLocalId, {
+        folder: activeFolder,
+        viewFilter,
+        activeLabel,
+        searchActive: Boolean(debouncedQuery)
+      })
     const neighbour = removesOpened
       ? nextThreadCandidate(threads, selectedThreadId, threadIds)
       : null
     bulkBusy = true
     try {
       const result = await api.moveToFolder(emailIds, targetPath, targetLocalId)
+      const errors = result.errors ?? []
+      // Moving into trash legitimately skips mail already there.
+      const outcome = bulkOutcome(
+        targetLocalId === 'trash' ? 'trash' : 'move',
+        emailIds.length,
+        result.updated,
+        result.deleted?.length ?? 0,
+        errors.length
+      )
+      if (outcome !== 'success') {
+        // Keep selection + reader put (same rule as performBulk): a
+        // zero/partial move must not look like everything moved.
+        await refreshAll({ closeIfMissing: false })
+        reconcileSelectionSummaries()
+        pushToast(
+          outcome === 'failed'
+            ? '搬移未完成，郵件保留原位置'
+            : `只有 ${result.updated}／${emailIds.length} 封已搬移，其餘保留原位置`,
+          'error',
+          errors[0] ?? '請重新整理後再試一次'
+        )
+        void loadServerFolders()
+        return
+      }
       setChecked(checkedSummaries.filter((t) => !threadIds.includes(t.id)))
       await refreshAll({ closeIfMissing: false })
       if (removesOpened) {
         if (neighbour) {
           setChecked(singleSelection(neighbour))
           const neighbourIndex = threads.findIndex((t) => t?.id === neighbour.id)
-          if (neighbourIndex !== -1) selectionAnchor = neighbourIndex
+          if (neighbourIndex !== -1) setSelectionAnchor(neighbourIndex, neighbour.id)
           selectThread(neighbour)
         } else closeReader()
       }
-      const moved = result.updated
-      if (moved > 0) {
-        pushToast(
-          `已將 ${moved} 封郵件移至「${targetLabel}」`,
-          'success',
-          result.addedToSync
-            ? '目標資料夾原本未同步，已自動加入同步清單並完成首次同步'
-            : result.serverMoved
-              ? '已同步搬移伺服器上的郵件，標籤與已讀/星號不受影響'
-              : undefined
-        )
-      }
-      if (result.errors && result.errors.length > 0) {
-        pushToast(
-          moved > 0 ? `有 ${result.errors.length} 封未能搬移` : '搬移失敗，郵件保留原位置',
-          'error',
-          result.errors[0]
-        )
-      }
+      pushToast(
+        `已將 ${result.updated} 封郵件移至「${targetLabel}」`,
+        'success',
+        result.addedToSync
+          ? '目標資料夾原本未同步，已自動加入同步清單並完成首次同步'
+          : result.serverMoved
+            ? '已同步搬移伺服器上的郵件，標籤與已讀/星號不受影響'
+            : undefined
+      )
       void loadServerFolders()
     } catch (err) {
       pushToast('搬移失敗，郵件保留原位置', 'error', (err as Error).message)
@@ -1156,6 +1318,7 @@
   }
 
   function handleDropFolder(sourcePath: string, targetParentPath: string | null) {
+    if (folderBusy) return
     const currentParent = parentPath(sourcePath, folderDelimiter)
     if ((currentParent ?? null) === (targetParentPath ?? null)) {
       pushToast('資料夾已經在這個位置了', 'info')
@@ -1178,17 +1341,37 @@
 
   async function handleDeleteFolder(ref: SidebarFolderRef) {
     if (!ref.path || folderBusy) return
-    const folders = await loadServerFolders()
-    const stats = subtreeStats(folders, ref.path, folderDelimiter)
-    const ok = window.confirm(
-      `確定要刪除伺服器資料夾「${ref.path}」嗎？\n\n` +
-        `・子資料夾：${stats.children} 個（會一併刪除）\n` +
-        `・伺服器上的郵件：共 ${stats.messages} 封，將從伺服器永久刪除，無法復原\n` +
-        `・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響`
-    )
-    if (!ok) return
+    // Claim the busy flag up front: loading stats + the confirm dialog
+    // are part of the operation, and a second delete must not slip in.
     folderBusy = true
     try {
+      const folders = await loadServerFolders()
+      if (!folders) {
+        // Without trustworthy subtree stats the confirm would show
+        // "0 messages" for a folder that may hold mail. Abort instead.
+        pushToast(
+          '無法讀取伺服器資料夾統計，已取消刪除',
+          'error',
+          serverFoldersError || '請確認連線後再試一次'
+        )
+        return
+      }
+      const stats = subtreeStats(folders, ref.path, folderDelimiter)
+      if (stats.folders === 0) {
+        pushToast(
+          '在伺服器上找不到這個資料夾，已取消刪除',
+          'error',
+          '資料夾清單可能已過期，請重新整理後再試一次'
+        )
+        return
+      }
+      const ok = window.confirm(
+        `確定要刪除伺服器資料夾「${ref.path}」嗎？\n\n` +
+          `・子資料夾：${stats.children} 個（會一併刪除）\n` +
+          `・伺服器上的郵件：共 ${stats.messages} 封，將從伺服器永久刪除，無法復原\n` +
+          `・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響`
+      )
+      if (!ok) return
       const result = await api.deleteFolder(ref.path)
       if (
         activeFolder.startsWith('imap:') &&
@@ -1250,7 +1433,7 @@
   function handleFolderContextPick(id: string) {
     const ctx = folderContext
     folderContext = null
-    if (!ctx) return
+    if (!ctx || folderBusy) return
     const ref = ctx.folder
     if (id === 'create-child' && ref.path) {
       nameDialog = { mode: 'create', parentPath: ref.path }
@@ -1333,12 +1516,20 @@
         panePrefs = { ...panePrefs, listW: clampPane(startW + dx, 300, 720) }
       }
     }
-    const up = () => {
+    // pointercancel / window blur end the drag too — otherwise the
+    // move listener and the dragging class leak and the pane keeps
+    // following the mouse after the gesture is gone.
+    const cleanup = () => {
       window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', cleanup)
+      window.removeEventListener('pointercancel', cleanup)
+      window.removeEventListener('blur', cleanup)
       document.documentElement.classList.remove('pane-dragging')
     }
     window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', up, { once: true })
+    window.addEventListener('pointerup', cleanup)
+    window.addEventListener('pointercancel', cleanup)
+    window.addEventListener('blur', cleanup)
   }
 
   function paneHandleKeydown(kind: 'sidebar' | 'list', event: KeyboardEvent) {
@@ -1553,9 +1744,13 @@
     office = { emailId, attachment, mode }
   }
 
-  function handleDownload(emailId: string, attachment: Attachment) {
-    void downloadAttachment(emailId, attachment.id)
-    pushToast('已開始下載附件', 'info', attachment.name)
+  async function handleDownload(emailId: string, attachment: Attachment) {
+    try {
+      await downloadAttachment(emailId, attachment.id, attachment.name)
+      pushToast('已下載附件', 'success', attachment.name)
+    } catch (err) {
+      pushToast('下載附件失敗', 'error', (err as Error).message)
+    }
   }
 
   async function handleOfficeClose() {
@@ -1580,8 +1775,36 @@
     return false
   }
 
+  // J/K moves are serialized through a pending-delta queue: rapid
+  // presses accumulate instead of racing page loads (two concurrent
+  // moves would both compute the same target from the same selection,
+  // and the slower load could land last).
+  let movePendingDelta = 0
+  let moveRunning = false
+
   async function moveSelection(delta: number) {
+    movePendingDelta += delta
+    if (moveRunning) return
+    moveRunning = true
+    const key = resetKey
+    try {
+      while (movePendingDelta !== 0) {
+        if (key !== resetKey) {
+          movePendingDelta = 0
+          break
+        }
+        const step = movePendingDelta > 0 ? 1 : -1
+        movePendingDelta -= step
+        await moveSelectionOnce(step, key)
+      }
+    } finally {
+      moveRunning = false
+    }
+  }
+
+  async function moveSelectionOnce(delta: number, key: string) {
     if (totalThreads === 0) return
+    const startSelectedId = selectedThreadId
     const idx = selectedThreadId ? threads.findIndex((t) => t?.id === selectedThreadId) : -1
     const next =
       idx === -1
@@ -1590,13 +1813,16 @@
           : totalThreads - 1
         : Math.min(totalThreads - 1, Math.max(0, idx + delta))
     if (!threads[next]) await loadRange(next, next + 1)
+    // The view changed or the user clicked elsewhere while loading:
+    // this queued step no longer applies.
+    if (key !== resetKey || selectedThreadId !== startSelectedId) return
     const target = threads[next]
     if (target) {
       // J/K is single-select follow, like arrow keys in a file manager:
       // the selection set becomes the row moved to, so a following
       // Ctrl+click extends from there. (This does drop a Ctrl-built
       // multi-selection; Esc / plain click behave the same way.)
-      selectionAnchor = next
+      setSelectionAnchor(next, target.id)
       setChecked(singleSelection(target))
       selectThread(target)
     }
@@ -1607,7 +1833,7 @@
       const index = threads.findIndex((t) => t !== null)
       const first = index === -1 ? null : threads[index]
       if (first) {
-        selectionAnchor = index
+        setSelectionAnchor(index, first.id)
         setChecked(singleSelection(first))
         selectThread(first)
       }
@@ -1695,6 +1921,12 @@
   }
 
   function handleGlobalKeydown(event: KeyboardEvent) {
+    // A context menu / move menu / folder dialog owns the keyboard
+    // while open: single-key shortcuts (J/K/E/#…) must not fire behind
+    // it. Escape is left to the menu's own capture handler.
+    if (folderContext || threadContext || moveMenu || parentMenu || nameDialog) {
+      return
+    }
     if (shortcutsOpen) {
       if (event.key === 'Escape' || event.key === '?') {
         event.preventDefault()
@@ -1712,7 +1944,10 @@
     if (compose || office || viewer || paletteOpen) return
     if (mod && !event.altKey && event.key.toLowerCase() === 'a' && !isTypingTarget(event.target)) {
       event.preventDefault()
-      if (loadedThreads.length > 0) setChecked(loadedThreads)
+      // Union with the existing selection so checked threads on
+      // unloaded pages survive select-all.
+      if (loadedThreads.length > 0)
+        setChecked(unionRangeSelection(checkedSummaries, loadedThreads))
       return
     }
     if (event.key === 'Escape') {
@@ -1867,6 +2102,7 @@
         onFolderContextMenu={(folder, event) =>
           (folderContext = { x: event.clientX, y: event.clientY, folder })}
         onCreateFolder={(parentPath) => {
+          if (folderBusy) return
           nameDialog = { mode: 'create', parentPath }
           void loadServerFolders()
         }}
@@ -2114,7 +2350,7 @@
         ? `移動 ${moveMenu.threadIds.length} 個對話到…`
         : '移動到資料夾…'}
       mode="move"
-      currentLocalId={!activeLabel && activeFolder !== 'starred' ? activeFolder : null}
+      currentLocalId={moveMenuCurrentLocalId}
       loading={serverFoldersLoading}
       error={serverFoldersError}
       anchor={moveMenu.anchor}
@@ -2167,7 +2403,12 @@
         delimiter={folderDelimiter}
         submitLabel="建立"
         validate={(name) =>
-          folderPathExists(serverFolders, joinPath(parent, name, folderDelimiter))
+          folderPathExists(
+            serverFolders,
+            joinPath(parent, name, folderDelimiter),
+            undefined,
+            folderDelimiter
+          )
             ? '已經有同名資料夾'
             : null}
         onSubmit={(name) => doCreateFolder(parent, name)}
@@ -2183,8 +2424,10 @@
         submitLabel="儲存"
         validate={(name) => {
           const newPath = joinPath(parentPath(path, folderDelimiter), name, folderDelimiter)
-          if (newPath.toLowerCase() === path.toLowerCase()) return '新名稱與目前相同'
-          return folderPathExists(serverFolders, newPath, path) ? '已經有同名資料夾' : null
+          if (folderPathsEqual(newPath, path, folderDelimiter)) return '新名稱與目前相同'
+          return folderPathExists(serverFolders, newPath, path, folderDelimiter)
+            ? '已經有同名資料夾'
+            : null
         }}
         onSubmit={(name) =>
           doRenameFolder(

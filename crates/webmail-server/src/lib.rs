@@ -1,5 +1,6 @@
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::middleware::{self, Next};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -11,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use webmail_core::idle::SyncCoordinator;
 use webmail_core::mailio;
@@ -53,11 +53,11 @@ pub fn build_router(store: Arc<Store>, static_dir: Option<PathBuf>) -> Router {
     // IMAP IDLE push sync (no-op when autoSync is off / IMAP unconfigured).
     state.sync.start(state.store.clone());
     let api = api_router().fallback(api_not_found);
-    let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
+    let app: Router<AppState> = Router::new().nest("/api", api);
 
-    match static_dir {
+    let app = match static_dir {
         Some(dir) if dir.join("index.html").is_file() => app
-            .fallback(move |req: axum::extract::Request| {
+            .fallback(move |req: Request| {
                 let dir = dir.clone();
                 async move { serve_static(dir, req).await }
             })
@@ -74,7 +74,177 @@ pub fn build_router(store: Arc<Store>, static_dir: Option<PathBuf>) -> Router {
             .with_state(state)
         }
         None => app.fallback(root_notice).with_state(state),
+    };
+    // Outermost layer so it also covers the SPA fallback / static files.
+    app.layer(middleware::from_fn(host_origin_guard))
+}
+
+// ---------------------------------------------------------------------------
+// Host / Origin guard (DNS-rebinding + cross-site request protection)
+//
+// This API has no authentication; it is safe only because it binds
+// loopback. A malicious website could still POST to http://127.0.0.1:PORT
+// (simple requests need no preflight) or use DNS rebinding to read
+// responses. So: the Host header must name a loopback host (plus any
+// WEBMAIL_ALLOWED_HOSTS entries, e.g. a reverse-proxy hostname), and a
+// browser Origin, when present, must be same-origin with Host.
+//
+// Exceptions, both deliberate:
+// * Tauri webview origins (tauri://localhost on macOS/Linux,
+//   http(s)://tauri.localhost on Windows) are cross-origin to the embedded
+//   127.0.0.1 backend by construction; they get a narrow CORS allowance
+//   (exact origin echo, never `*`).
+// * /api/office/download and /api/office/callback are called
+//   server-to-server by the OnlyOffice Document Server (Host may be a
+//   Docker service name) and are already gated by signed JWTs.
+// A request with neither Host nor Origin (non-browser local client) is
+// allowed; browsers always send Host, and rebinding sends the attacker's.
+// ---------------------------------------------------------------------------
+
+fn allowed_hosts() -> &'static Vec<String> {
+    static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| {
+        let mut hosts = vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ];
+        if let Ok(extra) = std::env::var("WEBMAIL_ALLOWED_HOSTS") {
+            for entry in extra.split(',') {
+                let entry = entry.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+                if !entry.is_empty() && !hosts.contains(&entry) {
+                    hosts.push(entry);
+                }
+            }
+        }
+        hosts
+    })
+}
+
+/// Hostname part of a Host header / origin authority (no port, no brackets).
+fn authority_hostname(authority: &str) -> String {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_ascii_lowercase();
+        }
     }
+    authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// (hostname, port) with `default_port` filled in when absent.
+fn authority_host_port(authority: &str, default_port: u16) -> (String, u16) {
+    let authority = authority.trim();
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        rest.find(']')
+            .and_then(|end| rest[end + 1..].strip_prefix(':'))
+            .and_then(|p| p.parse::<u16>().ok())
+    } else {
+        authority
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    (authority_hostname(authority), port.unwrap_or(default_port))
+}
+
+fn is_tauri_origin(origin: &str) -> bool {
+    matches!(
+        origin.trim().trim_end_matches('/').to_ascii_lowercase().as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    )
+}
+
+/// True when `origin` (scheme://authority) is same-origin with `host`.
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some((scheme, authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    let authority = authority.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    // Host has no scheme; assume the origin's scheme for its default port.
+    authority_host_port(authority, default_port) == authority_host_port(host, default_port)
+}
+
+async fn host_origin_guard(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if matches!(path.as_str(), "/api/office/download" | "/api/office/callback") {
+        return next.run(req).await;
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if let Some(host) = &host {
+        if !allowed_hosts().contains(&authority_hostname(host)) {
+            return error_json(
+                StatusCode::FORBIDDEN,
+                "Host 不在允許清單（僅限 localhost；反向代理部署請設定 WEBMAIL_ALLOWED_HOSTS）",
+            );
+        }
+    }
+    if let Some(origin) = &origin {
+        if is_tauri_origin(origin) {
+            // CORS preflight from the Tauri webview.
+            if req.method() == axum::http::Method::OPTIONS
+                && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+            {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                let headers = resp.headers_mut();
+                if let Ok(value) = HeaderValue::from_str(origin) {
+                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+                }
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("content-type"),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_MAX_AGE,
+                    HeaderValue::from_static("600"),
+                );
+                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+                return resp;
+            }
+            let mut resp = next.run(req).await;
+            if let Ok(value) = HeaderValue::from_str(origin) {
+                resp.headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            }
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Origin"));
+            return resp;
+        }
+        match &host {
+            Some(host) if origin_matches_host(origin, host) => {}
+            _ => {
+                return error_json(
+                    StatusCode::FORBIDDEN,
+                    "Origin 與 Host 不同源，已拒絕（跨站請求保護）",
+                );
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// Serve built frontend files with SPA fallback. HTML entry points are always revalidated so a
@@ -176,7 +346,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "onlyoffice": state.store.onlyoffice_enabled(),
         "idle": enriched_sync_status(&state),
-        "vault": state.store.vault_dir().to_string_lossy(),
+        // Boolean only: never disclose the vault's absolute path here.
+        "vaultConfigured": true,
     }))
 }
 
@@ -322,7 +493,7 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
         }
         (synced, local)
     };
-    // Ids not found locally still go through the local path (no-op there).
+    // Ids not found locally are reported as not_found by the local path.
     let known: std::collections::HashSet<String> = synced
         .iter()
         .map(|e| e.id.clone())
@@ -379,7 +550,10 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
                     result.server_moved += 1;
                     if outcome.target == "delete" {
                         match state.store.remove_emails(&[outcome.email_id.clone()]) {
-                            Ok(removed) => result.deleted.extend(removed),
+                            Ok(removed) => {
+                                result.updated += removed.len();
+                                result.deleted.extend(removed);
+                            }
                             Err(err) => result.errors.push(err.to_string()),
                         }
                     } else {
@@ -413,6 +587,7 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
             Ok(local) => {
                 result.updated += local.updated;
                 result.deleted.extend(local.deleted);
+                result.errors.extend(local.errors);
             }
             Err(err) => return store_error_response(err),
         }
@@ -518,14 +693,18 @@ async fn upload_preview(
     Query(params): Query<AttachmentParams>,
 ) -> Response {
     match state.store.upload(&id) {
-        Ok((info, path)) => match std::fs::read(&path) {
-            Ok(bytes) => {
-                let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
-                let disposition = if !force_download && info.kind == "image" { "inline" } else { "attachment" };
-                attachment_response(&info.name, &info.mime, bytes, disposition)
+        Ok((info, path)) => {
+            let read = tokio::task::spawn_blocking(move || std::fs::read(&path)).await;
+            match read {
+                Ok(Ok(bytes)) => {
+                    let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
+                    let disposition = if !force_download && info.kind == "image" { "inline" } else { "attachment" };
+                    attachment_response(&info.name, &info.mime, bytes, disposition)
+                }
+                Ok(Err(err)) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取上傳檔案失敗：{err}")),
+                Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取上傳檔案工作失敗：{err}")),
             }
-            Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取上傳檔案失敗：{err}")),
-        },
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -636,10 +815,14 @@ async fn sync_mailbox(State(state): State<AppState>) -> Response {
 /// settings, and persist the defs for the sidebar / move targets.
 async fn imap_folders_saved(State(state): State<AppState>) -> Response {
     let settings = state.store.settings();
-    discover_folders(&state, settings).await
+    discover_folders(&state, settings, true).await
 }
 
 /// Same discovery with unsaved form settings (settings modal picker).
+/// This is a preview: results are persisted only when the submitted
+/// account identity (host + login) matches the saved settings, so probing
+/// a different mailbox cannot overwrite the saved folder definitions.
+/// A persistence failure is reported, not swallowed.
 async fn imap_folders_for_settings(
     State(state): State<AppState>,
     Json(req): Json<SettingsUpdate>,
@@ -648,12 +831,16 @@ async fn imap_folders_for_settings(
         Ok(settings) => settings,
         Err(err) => return store_error_response(err),
     };
-    discover_folders(&state, settings).await
+    let saved = state.store.settings();
+    let same_account = saved.imap_host.eq_ignore_ascii_case(&settings.imap_host)
+        && saved.login_username().eq_ignore_ascii_case(&settings.login_username());
+    discover_folders(&state, settings, same_account).await
 }
 
 async fn discover_folders(
     state: &AppState,
     settings: webmail_core::settings::AccountSettings,
+    persist: bool,
 ) -> Response {
     if !settings.imap_configured() {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定 IMAP 收信伺服器");
@@ -665,9 +852,14 @@ async fn discover_folders(
         tokio::task::spawn_blocking(move || mailio::list_imap_folders(&settings)).await;
     match result {
         Ok(Ok(folders)) => {
-            let defs: Vec<_> = folders.iter().map(|f| f.def()).collect();
-            if let Err(err) = state.store.save_server_folders(defs) {
-                eprintln!("[webmaila] 儲存伺服器資料夾定義失敗：{err}");
+            if persist {
+                let defs: Vec<_> = folders.iter().map(|f| f.def()).collect();
+                if let Err(err) = state.store.save_server_folders(defs) {
+                    return error_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("已探索到伺服器資料夾，但儲存定義失敗：{err}"),
+                    );
+                }
             }
             Json(folders).into_response()
         }
@@ -836,20 +1028,59 @@ async fn move_to_folder(
                 .map(|id| d.local_id == id)
                 .unwrap_or(false)
     }).cloned();
+    // Target whitelist: a discovered server folder (matched by path or
+    // local id above), or a standard local view. Anything else — notably
+    // a caller-invented `imap:<path>` or a path with traversal segments —
+    // is rejected instead of being turned into a server MOVE target / a
+    // local view id that later becomes a filesystem path.
+    const STANDARD_VIEWS: &[&str] = &["inbox", "archive", "trash", "junk", "sent", "drafts"];
+    let requested_local_id = req
+        .target_local_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let requested_path = req
+        .target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if target_def.is_none() {
+        let standard = requested_local_id
+            .map(|id| STANDARD_VIEWS.contains(&id))
+            .unwrap_or(false);
+        if !standard {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "目標資料夾不存在或不允許：請先探索伺服器資料夾，或選擇標準資料夾（收件匣/封存/垃圾桶/垃圾郵件/寄件備份/草稿）",
+            );
+        }
+        // A standard view may still carry a server path from the UI; it is
+        // ignored here (the mail layer resolves/creates the special folder
+        // by local id), never used as a MOVE target. `requested_path` is
+        // only honoured when it matched a discovered def above.
+        let _ = requested_path;
+    }
     let target_local_id = target_def
         .as_ref()
         .map(|d| d.local_id.clone())
-        .or_else(|| req.target_local_id.clone())
+        .or_else(|| requested_local_id.map(|id| id.to_string()))
         .unwrap_or_default();
-    if target_local_id.is_empty() && req.target_path.is_none() {
+    if target_local_id.is_empty() {
         return error_json(StatusCode::BAD_REQUEST, "沒有指定目標資料夾");
     }
     let target_display = target_def
         .as_ref()
         .map(|d| d.display_name.clone())
-        .or_else(|| req.target_path.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| target_local_id.clone());
     let emails = state.store.emails_by_ids(&req.ids);
+    let found_ids: std::collections::HashSet<&str> =
+        emails.iter().map(|e| e.id.as_str()).collect();
+    let missing: Vec<String> = req
+        .ids
+        .iter()
+        .filter(|id| !found_ids.contains(id.as_str()))
+        .map(|id| format!("not_found: {id}"))
+        .collect();
     let (synced, local): (Vec<_>, Vec<_>) = emails
         .into_iter()
         .partition(|e| !e.imap_locations.is_empty() && !e.remote_deleted);
@@ -861,6 +1092,7 @@ async fn move_to_folder(
         added_to_sync: false,
         target_path: Some(target_display.clone()),
     };
+    result.errors.extend(missing);
     // Local-only mail: only local views make sense (no APPEND upload).
     let local_action = match target_local_id.as_str() {
         "inbox" => Some("inbox"),
@@ -885,7 +1117,7 @@ async fn move_to_folder(
             None => {
                 for email in &local {
                     result.errors.push(format!(
-                        "「{}」是本機郵件（未同步自伺服器），不能搬到伺服器資料夾「{target_display}」",
+                        "「{}」是本機郵件（未同步自伺服器），不能搬到「{target_display}」",
                         email.subject
                     ));
                 }
@@ -906,11 +1138,11 @@ async fn move_to_folder(
                 target: target_local_id.clone(),
                 // Exact folder when known; a missing special folder
                 // (Archive) falls back to resolve/create by local id.
-                target_folder: target_def.as_ref().map(|d| d.name.clone()).or_else(|| {
-                    req.target_path
-                        .as_deref()
-                        .map(webmail_core::model::encode_modified_utf7)
-                }),
+                // Exact discovered folder only; a missing special folder
+                // (e.g. Archive not yet discovered) is resolved/created
+                // by local id in the mail layer. Caller-supplied paths
+                // are never encoded into a MOVE target.
+                target_folder: target_def.as_ref().map(|d| d.name.clone()),
             })
             .collect();
         let coordinator = state.sync.clone();
@@ -1247,6 +1479,8 @@ async fn media(Path(key): Path<String>, Query(params): Query<MediaParams>) -> Re
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "sandbox")
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(svg))
         .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法產生圖片"))
@@ -1263,20 +1497,53 @@ async fn attachment(
     Query(params): Query<AttachmentParams>,
 ) -> Response {
     match state.store.attachment(&email_id, &attachment_id) {
-        Ok((_, att, path)) => match std::fs::read(&path) {
-            Ok(bytes) => {
-                let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
-                let disposition = if !force_download && att.kind == "image" { "inline" } else { "attachment" };
-                attachment_response(&att.name, &att.mime, bytes, disposition)
+        Ok((_, att, path)) => {
+            let read = tokio::task::spawn_blocking(move || std::fs::read(&path)).await;
+            match read {
+                Ok(Ok(bytes)) => {
+                    let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
+                    let disposition = if !force_download && att.kind == "image" { "inline" } else { "attachment" };
+                    attachment_response(&att.name, &att.mime, bytes, disposition)
+                }
+                Ok(Err(err)) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取附件失敗：{err}")),
+                Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取附件工作失敗：{err}")),
             }
-            Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取附件失敗：{err}")),
-        },
+        }
         Err(err) => store_error_response(err),
     }
 }
 
 fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: &str) -> Response {
-    let ext = filename.rsplit_once('.').map(|(_, e)| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>()).unwrap_or_default();
+    // Inline rendering is only for raster images. SVG (scriptable), HTML,
+    // PDF-with-JS etc. are forced to download even when the caller asked
+    // for inline, so a crafted attachment cannot run script in this
+    // origin when opened directly. <img> subresource loads are unaffected
+    // by Content-Disposition in practice.
+    let mime_base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let inline_allowed = matches!(
+        mime_base.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    );
+    let disposition = if disposition == "inline" && inline_allowed {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
     let ext = if ext.is_empty() { "bin".to_string() } else { ext.to_ascii_lowercase() };
     let encoded = utf8_percent_encode(filename, NON_ALPHANUMERIC).to_string();
     let cd = format!("{disposition}; filename=\"attachment.{ext}\"; filename*=UTF-8''{encoded}");
@@ -1290,6 +1557,12 @@ fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: 
         .body(Body::from(bytes))
         .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應"));
     resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if disposition == "inline" {
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
     resp
 }
 
@@ -1405,11 +1678,27 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
         .ok_or_else(|| "缺少 OnlyOffice callback token".to_string())?;
     let payload = state.store.verify_callback_token(&callback_token).map_err(|e| format!("callback token 無效：{e}"))?;
 
+    // If the Document Server token carries an expiry, enforce it (the
+    // office module cannot: some DS versions omit exp, and our own signed
+    // ref token in the callback URL already bounds the window).
+    if let Some(exp) = payload.get("exp").and_then(Value::as_i64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if exp < now - 300 {
+            return Err("callback token 已過期".to_string());
+        }
+    }
+
+    // Status and download URL come ONLY from the signed payload. The
+    // unsigned JSON body is never trusted for either (an attacker who can
+    // reach this endpoint must not be able to point the download at an
+    // arbitrary URL by editing the body around a captured token).
     let status = payload
         .get("status")
         .and_then(Value::as_u64)
-        .or_else(|| body.get("status").and_then(Value::as_u64))
-        .ok_or_else(|| "callback 缺少 status".to_string())?;
+        .ok_or_else(|| "callback 簽章 payload 缺少 status".to_string())?;
 
     match status {
         // 2 = ready for saving, 6 = force save while editing.
@@ -1417,14 +1706,9 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
             let url = payload
                 .get("url")
                 .and_then(Value::as_str)
-                .or_else(|| body.get("url").and_then(Value::as_str))
                 .filter(|u| !u.is_empty())
-                .ok_or_else(|| "callback 缺少下載網址".to_string())?;
-            let response = state.http.get(url).send().await.map_err(|e| format!("下載編輯結果失敗：{e}"))?;
-            if !response.status().is_success() {
-                return Err(format!("Document Server 回傳 {}", response.status()));
-            }
-            let bytes = response.bytes().await.map_err(|e| format!("讀取編輯結果失敗：{e}"))?;
+                .ok_or_else(|| "callback 簽章 payload 缺少下載網址".to_string())?;
+            let bytes = download_office_result(url).await?;
             if bytes.is_empty() {
                 return Err("編輯結果是空檔案，拒絕覆寫原附件".to_string());
             }
@@ -1438,6 +1722,84 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
             Ok(())
         }
     }
+}
+
+/// Validate a Document Server result URL. Private/LAN hosts are allowed
+/// (the DS normally lives on the same Docker/LAN network and its cache URL
+/// points there; the URL itself comes from the signed payload), but the
+/// scheme must be http(s), credentials are rejected, and cloud metadata
+/// endpoints are always blocked.
+fn validate_office_download_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("下載網址無效：{e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("下載網址只允許 http/https".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("下載網址不得包含帳號密碼".to_string());
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty()
+        || host == "metadata.google.internal"
+        || host == "169.254.169.254"
+        || host == "fd00:ec2::254"
+        || host == "[fd00:ec2::254]"
+    {
+        return Err("下載網址指向不允許的主機".to_string());
+    }
+    Ok(url)
+}
+
+/// Download edited bytes with a size cap and manually-followed redirects
+/// (each hop re-validated), instead of reqwest's automatic redirect
+/// following into unvalidated targets.
+async fn download_office_result(raw_url: &str) -> Result<Vec<u8>, String> {
+    const MAX_OFFICE_BYTES: usize = 200 * 1024 * 1024;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("無法建立下載用戶端：{e}"))?;
+    let mut url = validate_office_download_url(raw_url)?;
+    for _ in 0..=3 {
+        let mut response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| format!("下載編輯結果失敗：{e}"))?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Document Server 重新導向缺少 Location".to_string())?;
+            let next = url
+                .join(location)
+                .map_err(|e| format!("重新導向網址無效：{e}"))?;
+            url = validate_office_download_url(next.as_str())?;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(format!("Document Server 回傳 {}", response.status()));
+        }
+        if let Some(len) = response.content_length() {
+            if len > MAX_OFFICE_BYTES as u64 {
+                return Err("編輯結果超過 200MB 上限，拒絕覆寫".to_string());
+            }
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("讀取編輯結果失敗：{e}"))?
+        {
+            if bytes.len() + chunk.len() > MAX_OFFICE_BYTES {
+                return Err("編輯結果超過 200MB 上限，拒絕覆寫".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(bytes);
+    }
+    Err("Document Server 重新導向次數過多".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,8 +1833,11 @@ pub async fn start_embedded(data_dir: PathBuf) -> anyhow::Result<EmbeddedServer>
     let store = Arc::new(Store::open(&data_dir, onlyoffice, true)?);
     let state = AppState::new(store);
     let api = api_router().fallback(api_not_found);
-    let app: Router<AppState> = Router::new().nest("/api", api).layer(CorsLayer::permissive());
-    let app = app.fallback(root_notice).with_state(state);
+    let app: Router<AppState> = Router::new().nest("/api", api);
+    let app = app
+        .fallback(root_notice)
+        .with_state(state)
+        .layer(middleware::from_fn(host_origin_guard));
     let handle = tokio::spawn(async move {
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
         axum::serve(listener, app).await?;
@@ -1625,11 +1990,13 @@ mod tests {
         assert!(bytes.starts_with(b"PK"), "pptx should be a zip archive");
         assert!(bytes.len() > 10_000);
 
-        // Image attachment is inline for previews
+        // SVG attachments are forced to download (scriptable); raster
+        // images would be inline with a CSP sandbox.
         let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-kyoto-1/attachments/att-kyoto-1-2").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), 200);
-        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("inline;"));
+        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment;"));
         assert_eq!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/svg+xml");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS].to_str().unwrap(), "nosniff");
 
         // Missing attachment -> JSON 404
         let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-q4-2/attachments/nope").body(Body::empty()).unwrap()).await.unwrap();
@@ -1757,4 +2124,156 @@ mod tests {
         let resp = app.clone().oneshot(Request::builder().method("POST").uri(&cb_path).header("content-type", "application/json").body(Body::from(json!({"status": 2, "token": bad_token}).to_string())).unwrap()).await.unwrap();
         assert_eq!(body_json(resp).await["error"], 1);
     }
+    #[tokio::test]
+    async fn host_origin_guard_blocks_rebinding_and_cross_site() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        let get = |host: Option<&str>, origin: Option<&str>| {
+            let mut builder = Request::builder().uri("/api/health");
+            if let Some(host) = host {
+                builder = builder.header("host", host);
+            }
+            if let Some(origin) = origin {
+                builder = builder.header("origin", origin);
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        // Same-origin SPA and plain loopback clients pass.
+        assert_eq!(app.clone().oneshot(get(Some("localhost:8080"), Some("http://localhost:8080"))).await.unwrap().status(), 200);
+        assert_eq!(app.clone().oneshot(get(Some("127.0.0.1:8091"), None)).await.unwrap().status(), 200);
+        assert_eq!(app.clone().oneshot(get(Some("[::1]:8080"), Some("http://[::1]:8080"))).await.unwrap().status(), 200);
+        // DNS rebinding: attacker hostname resolving to loopback.
+        assert_eq!(app.clone().oneshot(get(Some("evil.example.com"), None)).await.unwrap().status(), 403);
+        // Cross-site POST from a malicious page (simple request, no preflight).
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/emails/bulk")
+            .header("host", "127.0.0.1:8080")
+            .header("origin", "https://evil.example.com")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"ids": [], "action": "delete"}).to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 403);
+        // Different loopback port is a different origin.
+        assert_eq!(app.clone().oneshot(get(Some("localhost:8080"), Some("http://localhost:5173"))).await.unwrap().status(), 403);
+        // Tauri webview origin is allowed with an exact-origin CORS echo.
+        let resp = app.clone().oneshot(get(Some("127.0.0.1:54321"), Some("tauri://localhost"))).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN].to_str().unwrap(), "tauri://localhost");
+        let resp = app.clone().oneshot(get(Some("127.0.0.1:54321"), Some("http://tauri.localhost"))).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        // Tauri preflight.
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/emails/bulk")
+            .header("host", "127.0.0.1:54321")
+            .header("origin", "tauri://localhost")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 204);
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN].to_str().unwrap(), "tauri://localhost");
+        // Health must not disclose the vault path.
+        let resp = app.clone().oneshot(get(Some("localhost"), None)).await.unwrap();
+        let health = body_json(resp).await;
+        assert_eq!(health["vaultConfigured"], true);
+        assert!(health.get("vault").is_none());
+    }
+
+    #[tokio::test]
+    async fn move_to_folder_rejects_unknown_target() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        for body in [
+            json!({"ids": ["m-q4-2"], "targetPath": "../../etc", "targetLocalId": null}),
+            json!({"ids": ["m-q4-2"], "targetPath": null, "targetLocalId": "imap:../../etc"}),
+            json!({"ids": ["m-q4-2"], "targetPath": "不存在的資料夾", "targetLocalId": null}),
+            json!({"ids": ["m-q4-2"], "targetPath": null, "targetLocalId": "starred"}),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/emails/move-to-folder")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 400, "{body}");
+        }
+        // Standard view still works for local mail and reports not_found ids.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/emails/move-to-folder")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"ids": ["m-q4-2", "m-missing"], "targetPath": null, "targetLocalId": "archive"}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let result = body_json(resp).await;
+        assert_eq!(result["updated"], 1);
+        assert!(result["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().starts_with("not_found:")));
+    }
+
+    #[test]
+    fn office_download_url_validation() {
+        assert!(validate_office_download_url("http://onlyoffice/cache/f.docx").is_ok());
+        assert!(validate_office_download_url("http://192.168.1.10:8082/cache/f.docx").is_ok());
+        assert!(validate_office_download_url("file:///etc/passwd").is_err());
+        assert!(validate_office_download_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_office_download_url("http://metadata.google.internal/").is_err());
+        assert!(validate_office_download_url("http://user:pass@onlyoffice/f").is_err());
+        assert!(validate_office_download_url("not a url").is_err());
+    }
+
+    #[tokio::test]
+    async fn office_callback_ignores_unsigned_body_url_and_expired_exp() {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "callback-test-secret-2";
+        let cfg = OnlyOfficeConfig { public_url: "http://localhost:8082".into(), backend_url: "http://webmail:8080".into(), jwt_secret: secret.into() };
+        let store = Arc::new(Store::open(dir.path(), Some(cfg), true).unwrap());
+        let app = build_router(store.clone(), None);
+        let session = store.create_editor_session("m-q4-2", "att-q4-2-1", None).unwrap();
+        let cb_url = session.config["editorConfig"]["callbackUrl"].as_str().unwrap().to_string();
+        let cb_path = cb_url.strip_prefix("http://webmail:8080").unwrap().to_string();
+
+        // Signed payload has status but NO url; body tries to inject one.
+        let token = encode(&Header::new(Algorithm::HS256), &json!({"status": 2}), &EncodingKey::from_secret(secret.as_bytes())).unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri(&cb_path)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"status": 2, "url": "http://169.254.169.254/x", "token": token}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 1);
+
+        // Expired exp in the signed payload is rejected.
+        let token = encode(&Header::new(Algorithm::HS256), &json!({"status": 1, "exp": 1}), &EncodingKey::from_secret(secret.as_bytes())).unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri(&cb_path)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"status": 1, "token": token}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 1);
+    }
+
+    #[tokio::test]
+    async fn raster_upload_is_inline_with_csp_svg_is_attachment() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        let png = state.store.store_upload(Some("a.png"), Some("image/png"), vec![0x89, b'P', b'N', b'G']).unwrap();
+        let resp = app.clone().oneshot(Request::builder().uri(format!("/api/uploads/{}", png.id)).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("inline;"));
+        assert_eq!(resp.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap(), "sandbox");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS].to_str().unwrap(), "nosniff");
+        let svg = state.store.store_upload(Some("a.svg"), Some("image/svg+xml"), b"<svg onload=alert(1)>".to_vec()).unwrap();
+        let resp = app.clone().oneshot(Request::builder().uri(format!("/api/uploads/{}", svg.id)).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment;"));
+    }
+
 }

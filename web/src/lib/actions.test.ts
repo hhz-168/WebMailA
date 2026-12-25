@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   actionRemovesOpened,
+  bulkOutcome,
+  expandThreadEmailIds,
   labelState,
+  moveRemovesOpened,
   unionRangeSelection,
   nextSelectionForRowClick,
   nextThreadCandidate,
@@ -324,5 +327,92 @@ describe('base selection + shift range model', () => {
     // Ctrl+click adding a new row also lands in the base.
     m.ctrl(1)
     expect(m.base).toContain('2')
+  })
+})
+
+describe('actionRemovesOpened view semantics', () => {
+  const inbox = { folder: 'inbox', viewFilter: 'all', activeLabel: null }
+  const label = { folder: 'all', viewFilter: 'all', activeLabel: 'work' }
+  const starred = { folder: 'starred', viewFilter: 'all', activeLabel: null }
+  const search = { folder: 'inbox', viewFilter: 'all', activeLabel: null, searchActive: true }
+  const searchTrash = { folder: 'trash', viewFilter: 'all', activeLabel: null, searchActive: true }
+
+  it('archive / move-to-inbox keep the reader in label, starred and search views', () => {
+    for (const ctx of [label, starred, search]) {
+      expect(actionRemovesOpened('archive', ctx)).toBe(false)
+      expect(actionRemovesOpened('inbox', ctx)).toBe(false)
+      // Trash/junk/delete still leave every cross-folder view.
+      expect(actionRemovesOpened('trash', ctx)).toBe(true)
+      expect(actionRemovesOpened('junk', ctx)).toBe(true)
+      expect(actionRemovesOpened('delete', ctx)).toBe(true)
+    }
+  })
+
+  it('specific-folder views advance when the destination differs', () => {
+    expect(actionRemovesOpened('archive', inbox)).toBe(true)
+    expect(actionRemovesOpened('inbox', { ...inbox, folder: 'archive' })).toBe(true)
+    expect(actionRemovesOpened('inbox', searchTrash)).toBe(true)
+    expect(actionRemovesOpened('archive', { ...inbox, folder: 'archive' })).toBe(false)
+  })
+
+  it('unstar only leaves a starred view that is not a search', () => {
+    expect(actionRemovesOpened('unstar', starred)).toBe(true)
+    expect(actionRemovesOpened('unstar', { ...starred, searchActive: true })).toBe(false)
+    expect(actionRemovesOpened('unstar', { ...inbox, viewFilter: 'starred' })).toBe(true)
+  })
+
+  it('move-to-folder follows the same view rules', () => {
+    expect(moveRemovesOpened('archive', label)).toBe(false)
+    expect(moveRemovesOpened('imap:專案', search)).toBe(false)
+    expect(moveRemovesOpened('trash', label)).toBe(true)
+    expect(moveRemovesOpened('imap:專案', inbox)).toBe(true)
+    expect(moveRemovesOpened('inbox', inbox)).toBe(false)
+  })
+})
+
+describe('expandThreadEmailIds', () => {
+  it('expands email ids from summaries, deduped', () => {
+    const summaries = [
+      thread({ id: 'a', emailIds: ['e1', 'e2'] }),
+      thread({ id: 'b', emailIds: ['e2', 'e3'] })
+    ]
+    expect(expandThreadEmailIds(['a', 'b'], summaries)).toEqual({
+      emailIds: ['e1', 'e2', 'e3'],
+      unresolvedIds: []
+    })
+  })
+
+  it('never sends a thread id as an email id', () => {
+    const summaries = [thread({ id: 'a', emailIds: ['e1'] })]
+    expect(expandThreadEmailIds(['a', 'gone'], summaries)).toEqual({
+      emailIds: ['e1'],
+      unresolvedIds: ['gone']
+    })
+    expect(expandThreadEmailIds(['empty'], [thread({ id: 'empty', emailIds: [] })])).toEqual({
+      emailIds: [],
+      unresolvedIds: ['empty']
+    })
+  })
+})
+
+describe('bulkOutcome', () => {
+  it('strict actions must update every sent email', () => {
+    expect(bulkOutcome('archive', 3, 3, 0, 0)).toBe('success')
+    expect(bulkOutcome('archive', 3, 2, 0, 0)).toBe('partial')
+    expect(bulkOutcome('archive', 3, 0, 0, 0)).toBe('failed')
+    expect(bulkOutcome('move', 2, 0, 0, 0)).toBe('failed')
+    expect(bulkOutcome('move', 2, 1, 0, 1)).toBe('partial')
+  })
+
+  it('delete counts permanently deleted mail as done', () => {
+    expect(bulkOutcome('delete', 2, 2, 2, 0)).toBe('success')
+    expect(bulkOutcome('delete', 2, 1, 0, 0)).toBe('partial')
+  })
+
+  it('trash/label toggles may skip mail already in the target state', () => {
+    expect(bulkOutcome('trash', 3, 1, 0, 0)).toBe('success')
+    expect(bulkOutcome('addLabel', 3, 1, 0, 0)).toBe('success')
+    expect(bulkOutcome('removeLabel', 3, 0, 0, 0)).toBe('failed')
+    expect(bulkOutcome('addLabel', 3, 1, 0, 1)).toBe('partial')
   })
 })

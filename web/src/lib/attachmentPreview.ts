@@ -141,25 +141,51 @@ export const MAX_SHEET_ROWS = 400
 export const MAX_SHEET_COLS = 50
 
 /**
+ * Explicit allowlists for mammoth.js DOCX → HTML, mirroring the mail
+ * Markdown rules: no eager-loading media (`srcset`, `source`, `video`,
+ * `audio`, `track`), no `svg`/`math`, no `class`/`id`/`style` hooks.
+ * The only URL-bearing attributes are `a[href]` and `img[src]`.
+ */
+export const DOCX_ALLOWED_TAGS = [
+  'a', 'b', 'blockquote', 'br', 'caption', 'code', 'del', 'div', 'em',
+  'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i',
+  'img', 'ins', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'sup',
+  'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'u', 'ul'
+]
+
+export const DOCX_ALLOWED_ATTR = [
+  'href', 'src', 'alt', 'title', 'colspan', 'rowspan',
+  'align', 'valign', 'width', 'height', 'start'
+]
+
+/**
  * Sanitize HTML produced by mammoth.js (DOCX → HTML). Keeps tables, lists, basic inline
- * formatting and inline data-URI images; strips everything else that could execute code.
+ * formatting and inline data-URI images; strips everything else that could execute code
+ * or load remote media outside the `img[src]` rule below.
  */
 export function sanitizeDocxHtml(html: string): string {
   if (!html) return ''
   const clean = DOMPurify.sanitize(html, {
-    ADD_TAGS: ['table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'img', 's', 'u', 'sup', 'sub', 'del', 'ins', 'figure', 'figcaption'],
-    ADD_ATTR: ['colspan', 'rowspan', 'align', 'valign', 'width', 'height'],
-    FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'link', 'meta', 'base'],
-    FORBID_ATTR: ['style', 'class', 'id', 'onerror', 'onload', 'onclick']
+    ALLOWED_TAGS: DOCX_ALLOWED_TAGS,
+    ALLOWED_ATTR: DOCX_ALLOWED_ATTR,
+    FORBID_TAGS: [
+      'style', 'script', 'iframe', 'object', 'embed', 'form', 'input',
+      'button', 'textarea', 'select', 'link', 'meta', 'base', 'source',
+      'video', 'audio', 'track', 'svg', 'math'
+    ],
+    FORBID_ATTR: ['style', 'class', 'id', 'srcset', 'sizes', 'poster', 'background']
   })
   const tpl = document.createElement('template')
   tpl.innerHTML = clean
   tpl.content.querySelectorAll('a').forEach((a) => {
     const href = (a.getAttribute('href') ?? '').trim()
     if (!/^(https?:|mailto:)/i.test(href)) a.removeAttribute('href')
+    a.removeAttribute('target')
     a.setAttribute('rel', 'noopener noreferrer')
   })
   tpl.content.querySelectorAll('img').forEach((img) => {
+    img.removeAttribute('srcset')
+    img.removeAttribute('sizes')
     const src = img.getAttribute('src') ?? ''
     if (!/^data:image\//i.test(src) && !/^https?:\/\//i.test(src)) {
       img.remove()

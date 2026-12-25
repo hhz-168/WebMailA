@@ -392,7 +392,10 @@
   function rowKeydown(event: KeyboardEvent, thread: ThreadSummary, index: number) {
     if (event.target !== event.currentTarget) return
     if (event.key === 'Enter' || event.key === ' ') {
+      // Handled here (incl. Shift/Ctrl+Enter range/toggle): do not let
+      // it bubble to the global Enter shortcut and open the thread too.
       event.preventDefault()
+      event.stopPropagation()
       onRowClick(thread, index, event as unknown as MouseEvent)
     }
   }

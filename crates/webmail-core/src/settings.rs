@@ -84,7 +84,7 @@ impl AccountSettings {
         let mut folders: Vec<String> = Vec::new();
         for name in &self.imap_folders {
             let name = name.trim();
-            if !name.is_empty() && !folders.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+            if !name.is_empty() && !folders.iter().any(|f| crate::model::folder_names_equal(f, name)) {
                 folders.push(name.to_string());
             }
         }
@@ -120,7 +120,7 @@ impl AccountSettings {
         let mut seen: Vec<String> = Vec::new();
         self.imap_folders.retain(|name| {
             let name = name.trim().to_string();
-            if name.is_empty() || seen.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
+            if name.is_empty() || seen.iter().any(|f| crate::model::folder_names_equal(f, &name)) {
                 false
             } else {
                 seen.push(name);
@@ -142,7 +142,7 @@ impl AccountSettings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.email.trim().is_empty() || !self.email.contains('@') {
+        if !is_valid_email_address(self.email.trim()) {
             return Err("請填寫有效的電子郵件地址".to_string());
         }
         if !matches!(self.imap_security.as_str(), "tls" | "starttls" | "none") {
@@ -157,34 +157,124 @@ impl AccountSettings {
         Ok(())
     }
 
-    /// Apply a form submission on top of the stored settings. A blank password keeps the
-    /// previously stored secret (the UI never receives it back).
-    pub fn apply_update(&self, update: &SettingsUpdate) -> Self {
-        let mut next = self.clone();
-        next.name = update.name.clone();
-        next.email = update.email.clone();
-        next.username = update.username.clone();
-        if !update.password.is_empty() {
-            next.password = update.password.clone();
+    /// Apply a form submission on top of the stored settings. Fields the
+    /// client did not send (`None`) keep their stored values, so a partial
+    /// update (e.g. only the display name) cannot reset hosts/ports/folders
+    /// to defaults. A blank/absent password keeps the previously stored
+    /// secret (the UI never receives it back).
+    ///
+    /// Raw values are validated BEFORE `normalized()` runs: an unknown
+    /// security mode or a zero port is an error, not silently rewritten to
+    /// tls/default (which would mask a client bug or a downgrade attempt).
+    pub fn apply_update(&self, update: &SettingsUpdate) -> Result<Self, String> {
+        if let Some(security) = &update.imap_security {
+            validate_security_raw(security, "IMAP")?;
         }
-        next.imap_host = update.imap_host.clone();
-        next.imap_port = update.imap_port;
-        next.imap_security = update.imap_security.clone();
-        next.imap_folder = update.imap_folder.clone();
-        // An empty list from an older client means "keep the legacy single
-        // folder" — normalized() + sync_folders() handle the fallback.
-        next.imap_folders = update.imap_folders.clone();
-        next.sync_limit = update.sync_limit;
-        next.auto_sync = update.auto_sync;
-        next.smtp_host = update.smtp_host.clone();
-        next.smtp_port = update.smtp_port;
-        next.smtp_security = update.smtp_security.clone();
-        next.normalized()
+        if let Some(security) = &update.smtp_security {
+            validate_security_raw(security, "SMTP")?;
+        }
+        if update.imap_port == Some(0) {
+            return Err("IMAP 連接埠必須大於 0".to_string());
+        }
+        if update.smtp_port == Some(0) {
+            return Err("SMTP 連接埠必須大於 0".to_string());
+        }
+        if let Some(email) = &update.email {
+            if !is_valid_email_address(email.trim()) {
+                return Err("請填寫有效的電子郵件地址".to_string());
+            }
+        }
+        let mut next = self.clone();
+        if let Some(v) = &update.name {
+            next.name = v.clone();
+        }
+        if let Some(v) = &update.email {
+            next.email = v.clone();
+        }
+        if let Some(v) = &update.username {
+            next.username = v.clone();
+        }
+        if let Some(password) = &update.password {
+            if !password.is_empty() {
+                next.password = password.clone();
+            }
+        }
+        if let Some(v) = &update.imap_host {
+            next.imap_host = v.clone();
+        }
+        if let Some(v) = update.imap_port {
+            next.imap_port = v;
+        }
+        if let Some(v) = &update.imap_security {
+            next.imap_security = v.clone();
+        }
+        if let Some(v) = &update.imap_folder {
+            next.imap_folder = v.clone();
+        }
+        // `Some(vec![])` keeps the legacy meaning "fall back to the single
+        // imap_folder" (normalized() + sync_folders() handle it); only an
+        // absent field preserves the stored checklist.
+        if let Some(v) = &update.imap_folders {
+            next.imap_folders = v.clone();
+        }
+        if let Some(v) = update.sync_limit {
+            next.sync_limit = v;
+        }
+        if let Some(v) = update.auto_sync {
+            next.auto_sync = v;
+        }
+        if let Some(v) = &update.smtp_host {
+            next.smtp_host = v.clone();
+        }
+        if let Some(v) = update.smtp_port {
+            next.smtp_port = v;
+        }
+        if let Some(v) = &update.smtp_security {
+            next.smtp_security = v.clone();
+        }
+        Ok(next.normalized())
     }
 }
 
 fn default_auto_sync() -> bool {
     true
+}
+
+/// Single-@ address with non-empty local/domain parts and no whitespace or
+/// control characters (header-injection safe). Deliberately not a full
+/// RFC 5322 parser: quoted local parts are rejected rather than misparsed.
+pub fn is_valid_email_address(value: &str) -> bool {
+    if value.is_empty()
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        || value.matches('@').count() != 1
+    {
+        return false;
+    }
+    let (local, domain) = value.split_once('@').unwrap();
+    !local.is_empty()
+        && !domain.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.starts_with('-')
+        && !domain.ends_with('-')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && local
+            .chars()
+            .all(|c| !matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | ',' | ';' | ':'))
+}
+
+/// Accept the canonical modes plus the aliases `normalize_security` maps;
+/// anything else is rejected instead of silently becoming "tls".
+fn validate_security_raw(value: &str, label: &str) -> Result<(), String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "tls" | "ssl" | "smtps" | "imaps" | "starttls" | "start_tls" | "start-tls" | "none"
+        | "plain" | "insecure" => Ok(()),
+        _ => Err(format!("{label} 加密方式無效：{value}")),
+    }
 }
 
 fn normalize_security(value: &str, fallback: &str) -> String {
@@ -246,48 +336,114 @@ impl From<&AccountSettings> for PublicSettings {
 }
 
 /// Form payload accepted by PUT /api/settings and POST /api/settings/test.
-#[derive(Clone, Debug, Deserialize)]
+///
+/// Every field is optional: an absent field means "keep the stored value"
+/// (partial update), never "reset to the factory default". The settings UI
+/// still sends the full form; API clients may send a subset.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SettingsUpdate {
-    pub name: String,
-    pub email: String,
-    pub username: String,
-    pub password: String,
-    pub imap_host: String,
-    pub imap_port: u16,
-    pub imap_security: String,
-    pub imap_folder: String,
-    /// Server folders selected for sync (wire names). Empty = legacy
-    /// single-folder settings; `sync_folders()` then falls back to
-    /// `imap_folder` so old settings keep behaving exactly as before.
-    #[serde(default)]
-    pub imap_folders: Vec<String>,
-    pub sync_limit: u32,
-    #[serde(default = "default_auto_sync")]
-    pub auto_sync: bool,
-    pub smtp_host: String,
-    pub smtp_port: u16,
-    pub smtp_security: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub username: Option<String>,
+    /// Absent or blank keeps the stored secret.
+    pub password: Option<String>,
+    pub imap_host: Option<String>,
+    pub imap_port: Option<u16>,
+    pub imap_security: Option<String>,
+    pub imap_folder: Option<String>,
+    /// Server folders selected for sync (wire names). `Some(vec![])` =
+    /// legacy single-folder settings (`sync_folders()` falls back to
+    /// `imap_folder`); absent = keep the stored checklist.
+    pub imap_folders: Option<Vec<String>>,
+    pub sync_limit: Option<u32>,
+    pub auto_sync: Option<bool>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<u16>,
+    pub smtp_security: Option<String>,
 }
 
-impl Default for SettingsUpdate {
-    fn default() -> Self {
-        let base = AccountSettings::default();
-        Self {
-            name: base.name,
-            email: base.email,
-            username: base.username,
-            password: String::new(),
-            imap_host: base.imap_host,
-            imap_port: base.imap_port,
-            imap_security: base.imap_security,
-            imap_folder: base.imap_folder,
-            imap_folders: base.imap_folders,
-            sync_limit: base.sync_limit,
-            auto_sync: base.auto_sync,
-            smtp_host: base.smtp_host,
-            smtp_port: base.smtp_port,
-            smtp_security: base.smtp_security,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored() -> AccountSettings {
+        AccountSettings {
+            name: "Ming".into(),
+            email: "ming@example.com".into(),
+            username: "ming@example.com".into(),
+            password: "secret".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 1993,
+            imap_security: "starttls".into(),
+            imap_folder: "INBOX".into(),
+            imap_folders: vec!["INBOX".into(), "專案".into()],
+            sync_limit: 250,
+            auto_sync: false,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 1587,
+            smtp_security: "starttls".into(),
         }
+    }
+
+    #[test]
+    fn partial_update_keeps_unsent_fields() {
+        let update: SettingsUpdate =
+            serde_json::from_str(r#"{"name":"小明"}"#).unwrap();
+        let next = stored().apply_update(&update).unwrap();
+        assert_eq!(next.name, "小明");
+        assert_eq!(next.email, "ming@example.com");
+        assert_eq!(next.password, "secret");
+        assert_eq!(next.imap_host, "imap.example.com");
+        assert_eq!(next.imap_port, 1993);
+        assert_eq!(next.imap_security, "starttls");
+        assert_eq!(next.imap_folders, vec!["INBOX".to_string(), "專案".to_string()]);
+        assert_eq!(next.sync_limit, 250);
+        assert!(!next.auto_sync);
+        assert_eq!(next.smtp_host, "smtp.example.com");
+        assert_eq!(next.smtp_port, 1587);
+    }
+
+    #[test]
+    fn explicit_values_still_replace_and_blank_password_keeps_secret() {
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"password":"","imapPort":993,"autoSync":true,"imapFolders":[]}"#,
+        )
+        .unwrap();
+        let next = stored().apply_update(&update).unwrap();
+        assert_eq!(next.password, "secret");
+        assert_eq!(next.imap_port, 993);
+        assert!(next.auto_sync);
+        assert!(next.imap_folders.is_empty());
+    }
+
+    #[test]
+    fn invalid_security_and_zero_port_are_errors_not_silent_defaults() {
+        for json in [
+            r#"{"imapSecurity":"bogus"}"#,
+            r#"{"smtpSecurity":""}"#,
+            r#"{"imapPort":0}"#,
+            r#"{"smtpPort":0}"#,
+            r#"{"email":"not-an-address"}"#,
+            r#"{"email":"a@@example.com"}"#,
+            r#"{"email":"a@example.com\r\nBcc: x@y.z"}"#,
+        ] {
+            let update: SettingsUpdate = serde_json::from_str(json).unwrap();
+            assert!(stored().apply_update(&update).is_err(), "{json}");
+        }
+        // Known aliases still normalize instead of erroring.
+        let update: SettingsUpdate =
+            serde_json::from_str(r#"{"imapSecurity":"SSL"}"#).unwrap();
+        assert_eq!(stored().apply_update(&update).unwrap().imap_security, "tls");
+    }
+
+    #[test]
+    fn email_address_validation() {
+        assert!(is_valid_email_address("ming.wang+tag@example.co.jp"));
+        assert!(!is_valid_email_address("@example.com"));
+        assert!(!is_valid_email_address("ming@"));
+        assert!(!is_valid_email_address("ming@@example.com"));
+        assert!(!is_valid_email_address("ming wang@example.com"));
+        assert!(!is_valid_email_address("ming@example.com\n"));
     }
 }

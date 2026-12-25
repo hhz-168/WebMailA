@@ -23,11 +23,37 @@ export function joinPath(parent: string | null, name: string, delimiter: string)
   return parent ? `${parent}${delimiter}${name}` : name
 }
 
+/**
+ * Folder path equality: exact, except the top-level INBOX segment,
+ * which IMAP defines as case-insensitive. Every other segment is
+ * case-sensitive, so `Work` and `work` are different folders.
+ */
+export function folderPathsEqual(a: string, b: string, delimiter = '/'): boolean {
+  if (a === b) return true
+  if (!delimiter) return a.toUpperCase() === 'INBOX' && b.toUpperCase() === 'INBOX'
+  const as = a.split(delimiter)
+  const bs = b.split(delimiter)
+  if (as.length !== bs.length) return false
+  return as.every((segment, i) =>
+    i === 0
+      ? segment === bs[i] ||
+        (segment.toUpperCase() === 'INBOX' && bs[i].toUpperCase() === 'INBOX')
+      : segment === bs[i]
+  )
+}
+
 /** path equals ancestor or lives under it (delimiter-aware). */
 export function isInSubtree(path: string, ancestor: string, delimiter: string): boolean {
-  const p = path.toLowerCase()
-  const a = ancestor.toLowerCase()
-  return p === a || (!!delimiter && p.startsWith(`${a}${delimiter}`))
+  if (folderPathsEqual(path, ancestor, delimiter)) return true
+  if (!delimiter) return false
+  const pathSegments = path.split(delimiter)
+  const ancestorSegments = ancestor.split(delimiter)
+  if (pathSegments.length <= ancestorSegments.length) return false
+  return folderPathsEqual(
+    pathSegments.slice(0, ancestorSegments.length).join(delimiter),
+    ancestor,
+    delimiter
+  )
 }
 
 export function rewritePathPrefix(
@@ -58,12 +84,13 @@ export function validateFolderName(name: string, delimiter: string): string | nu
 export function folderPathExists(
   folders: ImapFolderInfo[],
   path: string,
-  excludePath?: string
+  excludePath?: string,
+  delimiter = '/'
 ): boolean {
   return folders.some(
     (f) =>
-      f.displayName.toLowerCase() === path.toLowerCase() &&
-      f.displayName.toLowerCase() !== excludePath?.toLowerCase()
+      folderPathsEqual(f.displayName, path, delimiter) &&
+      !(excludePath && folderPathsEqual(f.displayName, excludePath, delimiter))
   )
 }
 
@@ -109,10 +136,15 @@ export function buildFolderMenuTree(folders: ImapFolderInfo[]): FolderMenuNode[]
     let node: FolderMenuNode | null = null
     for (let i = 0; i < segments.length; i++) {
       const path = segments.slice(0, i + 1).join(delimiter)
-      node = byPath.get(path.toLowerCase()) ?? null
+      // Exact-case keys (Work != work); only the INBOX segment folds case.
+      const key =
+        segments[0].toUpperCase() === 'INBOX'
+          ? ['INBOX', ...segments.slice(1, i + 1)].join(delimiter)
+          : path
+      node = byPath.get(key) ?? null
       if (!node) {
         node = { path, name: segments[i], depth: i, info: null, children: [] }
-        byPath.set(path.toLowerCase(), node)
+        byPath.set(key, node)
         siblings.push(node)
       }
       siblings = node.children

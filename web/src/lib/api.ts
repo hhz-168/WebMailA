@@ -188,35 +188,73 @@ export function officeUploadEditorUrl(uploadId: string, mode: 'edit' | 'view'): 
   return apiUrl(`/api/office/editor?${params.toString()}`)
 }
 
-export async function downloadUpload(uploadId: string, filename?: string): Promise<void> {
-  const url = uploadUrl(uploadId, true)
-  if (isTauriRuntime()) {
-    await openExternal(url)
-    return
+function filenameFromDisposition(disposition: string, fallback: string): string {
+  const utf8Name = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  const plainName = disposition.match(/filename="([^"]+)"/i)
+  if (utf8Name) {
+    try {
+      return decodeURIComponent(utf8Name[1])
+    } catch {
+      return utf8Name[1]
+    }
   }
-  const a = document.createElement('a')
-  a.href = url
-  if (filename) a.download = filename
-  a.rel = 'noopener'
-  a.style.display = 'none'
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
+  return plainName?.[1] ?? fallback
 }
 
-export async function downloadAttachment(emailId: string, attachmentId: string): Promise<void> {
-  const url = attachmentUrl(emailId, attachmentId, true)
+/**
+ * Download via fetch so success is known before the caller toasts it:
+ * an anchor click cannot report a 404/500 (the browser would happily
+ * save the error body). Throws ApiError on any failure. On Tauri the
+ * URL is handed to the OS instead, which is the best signal available.
+ */
+async function fetchDownload(url: string, fallbackName: string): Promise<void> {
   if (isTauriRuntime()) {
     await openExternal(url)
     return
   }
+  let res: Response
+  try {
+    res = await fetch(url)
+  } catch {
+    throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+  }
+  if (!res.ok) {
+    let message = `下載失敗（HTTP ${res.status}）`
+    try {
+      const data = (await res.json()) as { error?: string }
+      if (data?.error) message = data.error
+    } catch {
+      // response was not JSON; keep generic message
+    }
+    throw new ApiError(message, res.status)
+  }
+  const blob = await res.blob()
+  const filename = filenameFromDisposition(
+    res.headers.get('content-disposition') ?? '',
+    fallbackName
+  )
+  const objectUrl = URL.createObjectURL(blob)
   const a = document.createElement('a')
-  a.href = url
+  a.href = objectUrl
+  a.download = filename
   a.rel = 'noopener'
   a.style.display = 'none'
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 4000)
+}
+
+export async function downloadUpload(uploadId: string, filename?: string): Promise<void> {
+  await fetchDownload(uploadUrl(uploadId, true), filename || 'attachment')
+}
+
+export async function downloadAttachment(
+  emailId: string,
+  attachmentId: string,
+  filename?: string
+): Promise<void> {
+  await fetchDownload(attachmentUrl(emailId, attachmentId, true), filename || 'attachment')
 }
 
 export const api = {

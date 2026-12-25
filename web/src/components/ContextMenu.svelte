@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
-  import { computePopoverPosition } from '@/lib/popover'
+  import { computePopoverPosition, swallowNextClick } from '@/lib/popover'
 
   export interface ContextMenuItem {
     id: string
@@ -29,27 +29,53 @@
   let ready = $state(false)
   let focusIndex = $state(-1)
 
-  onMount(() => {
-    if (menuEl) {
-      const rect = menuEl.getBoundingClientRect()
-      const pos = computePopoverPosition(
-        { left: x, right: x, top: y, bottom: y, width: 0, height: 0 },
-        { width: rect.width, height: rect.height },
-        { width: window.innerWidth, height: window.innerHeight },
-        { gap: 2 }
-      )
-      left = pos.left
-      top = pos.top
-    }
-    ready = true
+  function positionMenu() {
+    if (!menuEl) return
+    const rect = menuEl.getBoundingClientRect()
+    const pos = computePopoverPosition(
+      { left: x, right: x, top: y, bottom: y, width: 0, height: 0 },
+      { width: rect.width, height: rect.height },
+      { width: window.innerWidth, height: window.innerHeight },
+      { gap: 2 }
+    )
+    left = pos.left
+    top = pos.top
+  }
+
+  function focusFirst() {
     const first = items.findIndex((i) => !i.disabled)
     focusIndex = first
     menuEl?.querySelectorAll<HTMLButtonElement>('.ctx-item')[first]?.focus()
+  }
+
+  onMount(() => {
+    positionMenu()
+    ready = true
+    focusFirst()
+  })
+
+  // Reused with new coordinates (right-click elsewhere while open):
+  // recompute the position and reset focus instead of staying put.
+  let lastPoint = untrack(() => `${x},${y}`)
+  $effect(() => {
+    const point = `${x},${y}`
+    if (point === lastPoint) return
+    lastPoint = point
+    ready = false
+    requestAnimationFrame(() => {
+      positionMenu()
+      ready = true
+      focusFirst()
+    })
   })
 
   $effect(() => {
     const onDown = (event: MouseEvent) => {
-      if (!menuEl?.contains(event.target as Node)) onClose()
+      if (!menuEl?.contains(event.target as Node)) {
+        // Dismissing must not also click through to what's underneath.
+        if (event.button === 0) swallowNextClick()
+        onClose()
+      }
     }
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -59,16 +85,21 @@
         onClose()
       }
     }
-    const onScroll = () => onClose()
+    const onScroll = (event: Event) => {
+      // Scrolling inside the menu itself must not close it.
+      if (menuEl?.contains(event.target as Node)) return
+      onClose()
+    }
+    const onResize = () => onClose()
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
     window.addEventListener('scroll', onScroll, true)
-    window.addEventListener('resize', onScroll)
+    window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey, true)
       window.removeEventListener('scroll', onScroll, true)
-      window.removeEventListener('resize', onScroll)
+      window.removeEventListener('resize', onResize)
     }
   })
 

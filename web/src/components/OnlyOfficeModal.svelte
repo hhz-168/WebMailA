@@ -76,11 +76,18 @@
   }
 
   async function handleDownload() {
-    if (uploadId) {
-      await downloadUpload(uploadId, attachment.name)
-      return
+    try {
+      if (uploadId) {
+        await downloadUpload(uploadId, attachment.name)
+      } else if (emailId) {
+        await downloadAttachment(emailId, attachment.id, attachment.name)
+      } else {
+        return
+      }
+      pushToast('已下載附件', 'success', attachment.name)
+    } catch (err) {
+      pushToast('下載附件失敗', 'error', (err as Error).message)
     }
-    if (emailId) await downloadAttachment(emailId, attachment.id)
   }
 
   async function copyCommand() {
