@@ -60,6 +60,8 @@ describe('folder path math', () => {
     expect(validateFolderName('a/b', '/')).toContain('分隔符')
     expect(validateFolderName('2024.01', '/')).toBeNull()
     expect(validateFolderName('INBOX', '/')).toContain('保留')
+    expect(validateFolderName('壞"名字', '/')).toContain('引號')
+    expect(validateFolderName('壞\\名字', '/')).toContain('反斜線')
   })
 })
 

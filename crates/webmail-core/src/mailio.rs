@@ -451,6 +451,18 @@ fn list_folders_on_session(
     session: &mut imap::Session<imap::Connection>,
     settings: &AccountSettings,
 ) -> Result<Vec<ImapFolderInfo>, String> {
+    list_folders_on_session_counts(session, settings, true)
+}
+
+/// LIST folders; STATUS counts only when the caller displays them.
+/// Folder operations and sync def refresh do not need counts, and one
+/// STATUS per folder per operation trips server rate limits under
+/// rapid folder/mail moves.
+fn list_folders_on_session_counts(
+    session: &mut imap::Session<imap::Connection>,
+    settings: &AccountSettings,
+    with_counts: bool,
+) -> Result<Vec<ImapFolderInfo>, String> {
     let names = session
         .list(None, Some("*"))
         .map_err(|e| format!("無法列出 IMAP 資料夾：{e}"))?;
@@ -472,7 +484,7 @@ fn list_folders_on_session(
         let special_use = special_use_from_attributes(&attributes)
             .or_else(|| guess_special_use(&server_name, delimiter.as_deref()).map(str::to_string));
         let local_id = local_folder_id(&server_name, special_use.as_deref());
-        let (messages, unseen) = if selectable {
+        let (messages, unseen) = if selectable && with_counts {
             match session.status(&server_name, "(MESSAGES UNSEEN)") {
                 Ok(mailbox) => (Some(mailbox.exists), mailbox.unseen),
                 Err(_) => (None, None),
@@ -670,7 +682,7 @@ pub fn sync_folders(
 
     // Refresh folder defs (special-use mapping for local views + moves).
     // Discovery failure is non-fatal: fall back to stored defs / guessing.
-    let defs: Vec<ServerFolderDef> = match list_folders_on_session(&mut session, settings) {
+    let defs: Vec<ServerFolderDef> = match list_folders_on_session_counts(&mut session, settings, false) {
         Ok(folders) => {
             let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
             let _ = store.save_server_folders(defs.clone());
@@ -1170,6 +1182,9 @@ fn sync_one_folder(
         unknown_uid_failure,
     );
     report.last_uid = last_uid;
+    state
+        .folders
+        .retain(|name, _| name == folder || !folder_names_equal(name, folder));
     state.folders.insert(
         folder.to_string(),
         FolderSyncState {
@@ -1518,6 +1533,9 @@ pub struct ServerMoveOutcome {
     /// New location after the move (None for delete, or when the new UID
     /// could not be determined yet).
     pub new_location: Option<ImapLocation>,
+    /// Highest UID in the target folder before the move; lets the caller
+    /// safely advance incremental sync state past the moved message.
+    pub target_max_uid_before: Option<u32>,
     pub error: Option<String>,
 }
 
@@ -1573,14 +1591,21 @@ fn resolve_target_folder(
     Ok(conventional.to_string())
 }
 
-fn capabilities_include(session: &mut imap::Session<imap::Connection>, wanted: &str) -> bool {
-    session
+/// (MOVE, UIDPLUS) support from one CAPABILITY query. A failed query
+/// (e.g. server rate limit) must surface as an error: treating it as
+/// "neither supported" misreports a transient failure as a permanent
+/// server limitation and refuses every move.
+fn move_capabilities(
+    session: &mut imap::Session<imap::Connection>,
+) -> Result<(bool, bool), String> {
+    let caps = session
         .capabilities()
-        .map(|caps| {
-            caps.iter()
-                .any(|cap| format!("{cap:?}").to_ascii_uppercase().contains(wanted))
-        })
-        .unwrap_or(false)
+        .map_err(|e| format!("查詢伺服器能力（CAPABILITY）失敗，請稍後重試：{e}"))?;
+    let has = |wanted: &str| {
+        caps.iter()
+            .any(|cap| format!("{cap:?}").to_ascii_uppercase().contains(wanted))
+    };
+    Ok((has("MOVE"), has("UIDPLUS")))
 }
 
 /// Move one message between server folders; returns the new UID when it can
@@ -1592,7 +1617,7 @@ fn move_one_on_server(
     target_folder: &str,
     has_move: bool,
     has_uidplus: bool,
-) -> Result<Option<ImapLocation>, String> {
+) -> Result<(Option<ImapLocation>, Option<u32>), String> {
     let uid = source
         .uid
         .ok_or_else(|| "本地沒有記錄這封郵件的 IMAP UID，無法在伺服器上移動".to_string())?;
@@ -1702,11 +1727,14 @@ fn move_one_on_server(
         }
         uids.into_iter().max()
     }));
-    Ok(Some(ImapLocation {
-        folder: target_folder.to_string(),
-        uid: new_uid,
-        uid_validity: target_validity,
-    }))
+    Ok((
+        Some(ImapLocation {
+            folder: target_folder.to_string(),
+            uid: new_uid,
+            uid_validity: target_validity,
+        }),
+        Some(target_max_uid_before),
+    ))
 }
 
 fn delete_one_on_server(
@@ -1749,13 +1777,19 @@ pub fn apply_server_moves(
     items: &[ServerMoveItem],
 ) -> Result<Vec<ServerMoveOutcome>, String> {
     let mut session = connect_imap(settings)?;
-    // Refresh defs so special-use targets are current.
-    let defs: Vec<ServerFolderDef> = match list_folders_on_session(&mut session, settings) {
-        Ok(folders) => folders.iter().map(|f| f.def()).collect(),
-        Err(_) => defs.to_vec(),
+    // Use the caller's cached defs (kept current by discovery and folder
+    // operations). Re-listing every folder with STATUS on each move batch
+    // costs ~2 commands per folder and trips server rate limits under
+    // rapid moves; only discover when we have nothing cached.
+    let defs: Vec<ServerFolderDef> = if defs.is_empty() {
+        match list_folders_on_session_counts(&mut session, settings, false) {
+            Ok(folders) => folders.iter().map(|f| f.def()).collect(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        defs.to_vec()
     };
-    let has_move = capabilities_include(&mut session, "MOVE");
-    let has_uidplus = capabilities_include(&mut session, "UIDPLUS");
+    let (has_move, has_uidplus) = move_capabilities(&mut session)?;
     let mut outcomes = Vec::new();
     for item in items {
         let email = &item.email;
@@ -1777,6 +1811,7 @@ pub fn apply_server_moves(
                 target: item.target.clone(),
                 source_folder: String::new(),
                 new_location: None,
+                target_max_uid_before: None,
                 error: Some("這封郵件沒有伺服器位置記錄".to_string()),
             });
             continue;
@@ -1790,7 +1825,7 @@ pub fn apply_server_moves(
                     break;
                 }
             }
-            first_error.map_or(Ok(None), Err)
+            first_error.map_or(Ok((None, None)), Err)
         } else {
             let resolved = match &item.target_folder {
                 // Move to an arbitrary folder: it must exist on the server
@@ -1810,7 +1845,7 @@ pub fn apply_server_moves(
             match resolved {
                 Ok(target_folder) => {
                     if folder_names_equal(&target_folder, &source.folder) {
-                        Ok(Some(source.clone()))
+                        Ok((Some(source.clone()), None))
                     } else {
                         move_one_on_server(
                             &mut session,
@@ -1826,11 +1861,12 @@ pub fn apply_server_moves(
             }
         };
         match result {
-            Ok(new_location) => outcomes.push(ServerMoveOutcome {
+            Ok((new_location, target_max_uid_before)) => outcomes.push(ServerMoveOutcome {
                 email_id: email.id.clone(),
                 target: item.target.clone(),
                 source_folder: source.folder.clone(),
                 new_location,
+                target_max_uid_before,
                 error: None,
             }),
             Err(message) => outcomes.push(ServerMoveOutcome {
@@ -1838,12 +1874,89 @@ pub fn apply_server_moves(
                 target: item.target.clone(),
                 source_folder: source.folder.clone(),
                 new_location: None,
+                target_max_uid_before: None,
                 error: Some(message),
             }),
         }
     }
     let _ = session.logout();
     Ok(outcomes)
+}
+
+fn advance_sync_state_past_move(
+    state: &mut SyncState,
+    location: &ImapLocation,
+    max_before: u32,
+) -> bool {
+    let (Some(uid), Some(validity)) = (location.uid, location.uid_validity) else {
+        return false;
+    };
+    if uid != max_before + 1 {
+        return false;
+    }
+    // The same folder may appear under both its display name and its
+    // modified-UTF-7 wire name (settings entries come in both forms);
+    // consider every matching entry and update them all, or a stale
+    // duplicate would block the advance / resurrect the old last_uid.
+    let matching: Vec<(String, FolderSyncState)> = state
+        .folders
+        .iter()
+        .filter(|(name, _)| folder_names_equal(name, &location.folder))
+        .map(|(name, saved)| (name.clone(), saved.clone()))
+        .collect();
+    if matching.is_empty()
+        || !matching
+            .iter()
+            .any(|(_, saved)| saved.uid_validity == Some(validity) && saved.last_uid >= max_before)
+    {
+        return false;
+    }
+    let reconcile_deferred = matching.iter().any(|(_, saved)| saved.reconcile_deferred);
+    for (name, _) in &matching {
+        state.folders.insert(
+            name.clone(),
+            FolderSyncState {
+                uid_validity: Some(validity),
+                last_uid: uid,
+                reconcile_deferred,
+            },
+        );
+    }
+    state.folders.insert(
+        location.folder.clone(),
+        FolderSyncState {
+            uid_validity: Some(validity),
+            last_uid: uid,
+            reconcile_deferred,
+        },
+    );
+    true
+}
+
+/// Advance incremental sync state past a message we just moved into a
+/// folder, so the next sync does not re-fetch it. Only when provably
+/// gap-free: the moved UID is exactly one past the target's pre-move
+/// maximum and saved state already covered that maximum. Otherwise an
+/// unseen message in between could be skipped forever.
+pub fn note_moved_location(
+    store: &Store,
+    settings: &AccountSettings,
+    location: &ImapLocation,
+    target_max_uid_before: Option<u32>,
+) {
+    let (Some(uid), Some(max_before)) = (location.uid, target_max_uid_before)
+    else {
+        return;
+    };
+    if uid != max_before + 1 {
+        return;
+    }
+    let account = settings.email.trim().to_ascii_lowercase();
+    let mut state = load_sync_state(store, &account);
+    if advance_sync_state_past_move(&mut state, location, max_before) {
+        state.updated_at = Utc::now().to_rfc3339();
+        save_sync_state(store, &state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1927,7 +2040,7 @@ pub fn create_server_folder(
     name: &str,
 ) -> Result<FolderOpResult, String> {
     let mut session = connect_imap(settings)?;
-    let folders = list_folders_on_session(&mut session, settings)?;
+    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
     let delimiter = server_delimiter(&folders);
     let leaf = validate_folder_segment(name, &delimiter)?;
     let parent = parent_path.map(str::trim).filter(|p| !p.is_empty());
@@ -1954,7 +2067,7 @@ pub fn create_server_folder(
         return Err(message);
     }
     // Refresh defs from the server so the sidebar tree is authoritative.
-    let folders = list_folders_on_session(&mut session, settings)?;
+    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
     let _ = session.logout();
     let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
     store
@@ -1987,7 +2100,7 @@ pub fn rename_server_folder(
     let old_display = old_display.trim();
     let new_display = new_display.trim();
     let mut session = connect_imap(settings)?;
-    let folders = list_folders_on_session(&mut session, settings)?;
+    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
     let delimiter = server_delimiter(&folders);
     let Some(folder) = find_folder(&folders, old_display) else {
         let _ = session.logout();
@@ -2042,7 +2155,7 @@ pub fn rename_server_folder(
         let _ = session.logout();
         return Err(message);
     }
-    let folders = list_folders_on_session(&mut session, settings)?;
+    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
     let _ = session.logout();
     // Local bookkeeping follows the new prefix.
     store
@@ -2079,7 +2192,7 @@ pub fn delete_server_folder(
 ) -> Result<FolderOpResult, String> {
     let display_path = display_path.trim();
     let mut session = connect_imap(settings)?;
-    let folders = list_folders_on_session(&mut session, settings)?;
+    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
     let delimiter = server_delimiter(&folders);
     let Some(folder) = find_folder(&folders, display_path) else {
         let _ = session.logout();
@@ -2103,7 +2216,7 @@ pub fn delete_server_folder(
         }
     }
     // Re-list: local cleanup follows what actually disappeared.
-    let folders_after = list_folders_on_session(&mut session, settings)?;
+    let folders_after = list_folders_on_session_counts(&mut session, settings, false)?;
     let _ = session.logout();
     let still_there = find_folder(&folders_after, display_path).is_some();
     let mut removed_emails = 0usize;
@@ -3459,6 +3572,8 @@ JVBERi0xLjQ=\r\n\
         assert!(validate_folder_segment("a/b", "/").is_err());
         assert_eq!(validate_folder_segment(" 2024.01 ", "/").unwrap(), "2024.01");
         assert!(validate_folder_segment("INBOX", "/").is_err());
+        assert!(validate_folder_segment("壞\"名字", "/").is_err());
+        assert!(validate_folder_segment("壞\\名字", "/").is_err());
     }
 
     #[test]
@@ -3483,5 +3598,36 @@ JVBERi0xLjQ=\r\n\
         let v2 = serde_json::to_vec(&state).unwrap();
         let round = parse_sync_state(&v2).unwrap();
         assert_eq!(incremental_from(&round, "INBOX", Some(42)), Some(11));
+    }
+
+    #[test]
+    fn advance_past_move_requires_gap_free_uid_and_updates_duplicate_keys() {
+        let mut state = SyncState {
+            account: "ming@example.com".into(),
+            folders: [
+                (
+                    "專案/曜星".to_string(),
+                    FolderSyncState { uid_validity: Some(7), last_uid: 2, reconcile_deferred: false },
+                ),
+                (
+                    "&XAhoSA-/&ZtxmHw-".to_string(),
+                    FolderSyncState { uid_validity: Some(7), last_uid: 3, reconcile_deferred: false },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            updated_at: String::new(),
+        };
+        let loc = ImapLocation {
+            folder: "&XAhoSA-/&ZtxmHw-".into(),
+            uid: Some(4),
+            uid_validity: Some(7),
+        };
+        assert!(advance_sync_state_past_move(&mut state, &loc, 3));
+        assert!(state.folders.values().all(|f| f.last_uid == 4));
+        // Gap (unseen UID 5 could exist): refuse.
+        let loc2 = ImapLocation { uid: Some(6), ..loc.clone() };
+        assert!(!advance_sync_state_past_move(&mut state, &loc2, 4));
+        assert!(state.folders.values().all(|f| f.last_uid == 4));
     }
 }

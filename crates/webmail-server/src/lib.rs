@@ -557,13 +557,25 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
                             Err(err) => result.errors.push(err.to_string()),
                         }
                     } else {
+                        let note = outcome.new_location.clone();
+                        let max_before = outcome.target_max_uid_before;
                         match state.store.apply_remote_move(
                             &outcome.email_id,
                             &outcome.target,
                             &outcome.source_folder,
                             outcome.new_location,
                         ) {
-                            Ok(()) => result.updated += 1,
+                            Ok(()) => {
+                                result.updated += 1;
+                                if let Some(loc) = &note {
+                                    mailio::note_moved_location(
+                                        &state.store,
+                                        &settings,
+                                        loc,
+                                        max_before,
+                                    );
+                                }
+                            }
                             Err(err) => result.errors.push(err.to_string()),
                         }
                     }
@@ -1116,10 +1128,20 @@ async fn move_to_folder(
             }
             None => {
                 for email in &local {
-                    result.errors.push(format!(
-                        "「{}」是本機郵件（未同步自伺服器），不能搬到「{target_display}」",
-                        email.subject
-                    ));
+                    // remote_deleted mail WAS synced once; its server copy
+                    // is gone, so there is nothing to MOVE. Say so plainly
+                    // instead of calling it local-only mail.
+                    if email.remote_deleted {
+                        result.errors.push(format!(
+                            "「{}」已不在伺服器的任何同步資料夾（伺服器副本已刪除），無法搬到「{target_display}」；本機副本保留在原處",
+                            email.subject
+                        ));
+                    } else {
+                        result.errors.push(format!(
+                            "「{}」是本機郵件（未同步自伺服器），不能搬到「{target_display}」",
+                            email.subject
+                        ));
+                    }
                 }
             }
         }
@@ -1161,13 +1183,25 @@ async fn move_to_folder(
                         continue;
                     }
                     result.server_moved += 1;
+                    let note = outcome.new_location.clone();
+                    let max_before = outcome.target_max_uid_before;
                     match state.store.apply_remote_move(
                         &outcome.email_id,
                         &outcome.target,
                         &outcome.source_folder,
                         outcome.new_location,
                     ) {
-                        Ok(()) => result.updated += 1,
+                        Ok(()) => {
+                            result.updated += 1;
+                            if let Some(loc) = &note {
+                                mailio::note_moved_location(
+                                    &state.store,
+                                    &settings,
+                                    loc,
+                                    max_before,
+                                );
+                            }
+                        }
                         Err(err) => result.errors.push(err.to_string()),
                     }
                 }

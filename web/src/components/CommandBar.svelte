@@ -24,6 +24,7 @@
   import type { LabelState, TargetCapabilities, TargetMode } from '@/lib/actions'
   import { LABEL_COLORS, exactLabel, filterLabels, nextLabelColor } from '@/lib/labels'
   import { popover } from '@/lib/popover'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     labels: LabelInfo[]
@@ -320,7 +321,7 @@
             aria-label="搜尋或建立標籤"
             maxlength="40"
             onkeydown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !isImeComposing(e)) {
                 e.preventDefault()
                 void createAndApply()
               }

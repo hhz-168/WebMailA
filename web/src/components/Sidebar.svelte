@@ -30,6 +30,7 @@
   import { ancestorPaths, buildFolderTree, flattenFolderTree } from '@/lib/folderTree'
   import { DRAG_FOLDER, DRAG_THREADS, dragKind } from '@/lib/drag'
   import { isInSubtree } from '@/lib/folderOps'
+  import { isImeComposing } from '@/lib/ime'
 
   export interface SidebarFolderRef {
     /** Display path on the server (null when the special folder does not exist yet). */
@@ -662,7 +663,7 @@
           aria-label="標籤名稱"
           maxlength="40"
           onkeydown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !isImeComposing(e)) {
               e.preventDefault()
               void saveEditor()
             } else if (e.key === 'Escape') {

@@ -431,6 +431,13 @@ pub fn validate_folder_segment(name: &str, delimiter: &str) -> Result<String, St
     if name.chars().any(|c| c.is_control()) {
         return Err("資料夾名稱不能包含控制字元".to_string());
     }
+    // IMAP quoted-string specials: the imap crate does not escape them in
+    // CREATE/RENAME/DELETE, so a quote creates a malformed mailbox whose
+    // real server name differs from the recorded path (found by stress
+    // test: creating 壞"名字 made a root mailbox named 名字).
+    if name.contains('"') || name.contains('\\') {
+        return Err("資料夾名稱不能包含引號或反斜線".to_string());
+    }
     if name.eq_ignore_ascii_case("INBOX") {
         return Err("INBOX 是系統保留名稱，不能使用".to_string());
     }

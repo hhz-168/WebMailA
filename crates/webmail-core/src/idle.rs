@@ -67,6 +67,33 @@ fn try_lock_unpoison<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 /// Only mailbox-content changes trigger a sync. Keepalive `OK`s,
 /// `RECENT`, `FLAGS` notices etc. keep waiting instead of causing a
 /// sync storm. (`Vanished` is the QRESYNC form of `EXPUNGE`.)
+/// Stalwart (and other servers) push unsolicited `* LIST ...` lines to
+/// IDLE connections when a folder is created/renamed/deleted anywhere.
+/// The imap crate's IDLE parser cannot represent those, so `wait_while`
+/// returns `Unexpected Response: MailboxData(List { ... })`. That is a
+/// folder-list change notice, not a connection failure: reconnect
+/// immediately without recording an error or growing the backoff.
+fn idle_error_is_folder_list_notice(message: &str) -> bool {
+    message.contains("MailboxData(List")
+}
+
+/// Servers rate-limit connection churn (Stalwart LIMIT response). Folder create/rename/delete makes
+/// every IDLE watcher reconnect at once, so rapid folder operations can
+/// trip the limit; honour the server's retry hint instead of hammering
+/// it on the short error backoff.
+fn rate_limit_retry_after(message: &str) -> Option<Duration> {
+    if !message.contains("[LIMIT]") {
+        return None;
+    }
+    let digits: String = message
+        .split("retry in ")
+        .nth(1)?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok().map(Duration::from_secs)
+}
+
 fn idle_response_triggers_sync(response: &UnsolicitedResponse) -> bool {
     matches!(
         response,
@@ -445,6 +472,18 @@ fn supervisor_loop(coordinator: &Arc<SyncCoordinator>, store: &Arc<Store>) {
             .map(|(k, g)| k != &key || *g != generation)
             .unwrap_or(true);
         if changed {
+            // Debounce: rapid folder operations bump the generation and
+            // change the folder list several times in a row. Respawning
+            // every watcher per operation opens a burst of IMAP sessions
+            // that trips server rate limits, so wait until the watch key
+            // is stable before respawning (initial start is immediate).
+            if current.is_some() {
+                std::thread::sleep(Duration::from_secs(2));
+                let settings2 = store.settings();
+                if WatchKey::from(&settings2) != key || coordinator.generation() != generation {
+                    continue;
+                }
+            }
             current = Some((key.clone(), generation));
             let epoch = coordinator.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             let enabled =
@@ -530,6 +569,32 @@ fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, 
         coordinator.set_folder_state(folder, "connecting");
         match run_idle_session(coordinator, store, &settings, folder, epoch, &mut backoff) {
             Ok(()) => return, // epoch changed
+            Err(message) if idle_error_is_folder_list_notice(&message) => {
+                // Folder created/renamed/deleted somewhere: the wait was
+                // interrupted by a LIST notice. Reconnect right away (the
+                // new session catch-up syncs) instead of backing off and
+                // flashing an error state after every folder operation.
+                if coordinator.epoch() != epoch {
+                    return;
+                }
+                backoff = BACKOFF_START;
+                coordinator.set_folder_state(folder, "connecting");
+                // Every watcher gets the LIST notice at once; stagger the
+                // reconnects (per-folder deterministic jitter) so rapid
+                // folder operations do not open 5 sessions in the same
+                // instant and trip server rate limits.
+                let jitter_ms = 500
+                    + (folder.bytes().fold(0u64, |acc, b| acc.wrapping_add(b as u64)) % 5) * 500;
+                let mut slept = Duration::ZERO;
+                let delay = Duration::from_millis(jitter_ms);
+                while slept < delay {
+                    if coordinator.epoch() != epoch {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    slept += Duration::from_millis(100);
+                }
+            }
             Err(message) => {
                 if coordinator.epoch() != epoch {
                     return;
@@ -540,8 +605,11 @@ fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, 
                     "[webmaila] IMAP IDLE（{folder}）連線失敗，{} 秒後重連：{message}",
                     backoff.as_secs()
                 );
+                let wait = rate_limit_retry_after(&message)
+                    .map(|retry| retry.max(backoff))
+                    .unwrap_or(backoff);
                 let mut slept = Duration::ZERO;
-                while slept < backoff {
+                while slept < wait {
                     if coordinator.epoch() != epoch {
                         return;
                     }
@@ -717,10 +785,30 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_retry_hint_is_parsed() {
+        assert_eq!(
+            rate_limit_retry_after("No Response: [LIMIT] Too many requests, retry in 17 seconds"),
+            Some(Duration::from_secs(17))
+        );
+        assert_eq!(rate_limit_retry_after("connection refused"), None);
+        assert_eq!(rate_limit_retry_after("[LIMIT] slow down"), None);
+    }
+
+    #[test]
     fn backoff_resets_only_after_successful_idle_wait() {
         let grown = Duration::from_secs(80);
         assert_eq!(backoff_after_idle_wait(true, grown), BACKOFF_START);
         assert_eq!(backoff_after_idle_wait(false, grown), grown);
+    }
+
+    #[test]
+    fn idle_list_notice_is_benign() {
+        assert!(idle_error_is_folder_list_notice(
+            "IMAP IDLE 等待失敗（INBOX）：Unexpected Response: MailboxData(List { name: \"X\" })"
+        ));
+        assert!(!idle_error_is_folder_list_notice(
+            "IMAP IDLE 等待失敗（INBOX）：Connection Lost"
+        ));
     }
 
     #[test]

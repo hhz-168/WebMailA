@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { validateFolderName } from '@/lib/folderOps'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     title: string
@@ -93,7 +94,8 @@
       aria-label="資料夾名稱"
       maxlength="100"
       onkeydown={(e) => {
-        if (e.key === 'Enter') {
+        // Enter confirming an IME composition is typing, not submit.
+        if (e.key === 'Enter' && !isImeComposing(e)) {
           e.preventDefault()
           void submit()
         }

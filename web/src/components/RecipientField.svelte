@@ -3,6 +3,7 @@
   import Avatar from './Avatar.svelte'
   import type { Contact } from '@/lib/types'
   import { popover } from '@/lib/popover'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     recipients?: string[]
@@ -184,7 +185,7 @@
       if (suggestions.length === 0) return
       event.preventDefault()
       activeIndex = activeIndex <= 0 ? suggestions.length - 1 : activeIndex - 1
-    } else if (event.key === 'Enter') {
+    } else if (event.key === 'Enter' && !isImeComposing(event)) {
       if (inputValue.trim()) {
         event.preventDefault()
         const parsed = parseRecipient(inputValue)

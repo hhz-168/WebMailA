@@ -76,6 +76,7 @@ export function validateFolderName(name: string, delimiter: string): string | nu
   }
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) return '名稱不能包含控制字元'
+  if (trimmed.includes('"') || trimmed.includes('\\')) return '名稱不能包含引號或反斜線'
   if (trimmed.toLowerCase() === 'inbox') return 'INBOX 是系統保留名稱，不能使用'
   return null
 }

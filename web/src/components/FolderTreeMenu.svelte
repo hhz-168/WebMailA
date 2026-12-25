@@ -4,6 +4,7 @@
   import type { ImapFolderInfo } from '@/lib/types'
   import { popover, computePopoverPosition, swallowNextClick } from '@/lib/popover'
   import { buildFolderMenuTree, flattenFolderMenu, folderPathsEqual, isInSubtree } from '@/lib/folderOps'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     folders: ImapFolderInfo[]
@@ -150,7 +151,8 @@
       placeholder="搜尋資料夾…"
       aria-label="搜尋資料夾"
       onkeydown={(e) => {
-        if (e.key === 'Enter') {
+        // Enter confirming an IME composition must not pick a folder.
+        if (e.key === 'Enter' && !isImeComposing(e)) {
           e.preventDefault()
           pickFirst()
         }

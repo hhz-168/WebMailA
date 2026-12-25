@@ -3,6 +3,7 @@
   import type { Component } from 'svelte'
   import type { Contact } from '@/lib/types'
   import Avatar from './Avatar.svelte'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     contacts: Contact[]
@@ -143,7 +144,7 @@
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
       if (results.length > 0) active = (safeActive - 1 + results.length) % results.length
-    } else if (event.key === 'Enter') {
+    } else if (event.key === 'Enter' && !isImeComposing(event)) {
       event.preventDefault()
       execute(results[safeActive])
     }
