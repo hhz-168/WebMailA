@@ -65,6 +65,7 @@
     rewritePathPrefix,
     subtreeStats
   } from './lib/folderOps'
+  import { createSeqGate } from './lib/seqGate'
 
   interface ComposeState {
     key: number
@@ -205,7 +206,11 @@
   let viewer = $state<ViewerState | null>(null)
   let composeSeq = 0
   let viewerSeq = 0
-  let listSeq = 0
+  const listGate = createSeqGate()
+  // Bootstrap (sidebar folders/labels/counts) has its own gate: a list
+  // reload triggered by switching folders must not discard a pending
+  // bootstrap refresh, or folder rename/move would only show after reload.
+  const bootGate = createSeqGate()
   let detailSeq = 0
   let topBar: any = $state()
 
@@ -349,8 +354,11 @@
 
   async function loadBootstrap() {
     bootError = ''
+    const seq = bootGate.next()
     try {
-      boot = await api.bootstrap()
+      const data = await api.bootstrap()
+      if (!bootGate.isCurrent(seq)) return
+      boot = data
       connection = 'online'
     } catch (err) {
       connection = 'offline'
@@ -391,7 +399,7 @@
   /** Load the page(s) covering [start, end) of the sparse list. */
   async function loadRange(start: number, end: number) {
     if (!boot || totalThreads === 0) return
-    const seq = listSeq
+    const seq = listGate.current()
     const firstPage = Math.max(0, Math.floor(start / PAGE_SIZE) * PAGE_SIZE)
     const lastPage = Math.floor(Math.max(start, end - 1) / PAGE_SIZE) * PAGE_SIZE
     for (let offset = firstPage; offset <= lastPage; offset += PAGE_SIZE) {
@@ -401,7 +409,7 @@
       loadingOffsets.add(offset)
       try {
         const page = await api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset })
-        if (seq !== listSeq) return
+        if (!listGate.isCurrent(seq)) return
         const next: Array<ThreadSummary | null> =
           page.total === threads.length ? [...threads] : new Array(page.total).fill(null)
         if (page.total !== threads.length) {
@@ -430,12 +438,12 @@
         // the range — retry a few times with backoff instead of leaving
         // skeleton rows until the next scroll. Bounded so a down backend
         // does not spin.
-        if (seq === listSeq) {
+        if (listGate.isCurrent(seq)) {
           const attempts = (rangeRetryAttempts.get(offset) ?? 0) + 1
           rangeRetryAttempts.set(offset, attempts)
           if (attempts <= 3) {
             setTimeout(() => {
-              if (seq === listSeq) void loadRange(offset, offset + 1)
+              if (listGate.isCurrent(seq)) void loadRange(offset, offset + 1)
             }, 800 * attempts)
           }
         }
@@ -447,13 +455,13 @@
 
   async function loadThreads(silent = false) {
     if (!boot) return
-    const seq = ++listSeq
+    const seq = listGate.next()
     loadingOffsets.clear()
     rangeRetryAttempts.clear()
     if (!silent) threadsLoading = true
     try {
       const page = await api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 })
-      if (seq !== listSeq) return
+      if (!listGate.isCurrent(seq)) return
       threads = sparseFromPage(page)
       totalThreads = page.total
       connection = 'online'
@@ -463,11 +471,11 @@
         if (found) readerSummary = found
       }
     } catch (err) {
-      if (seq !== listSeq) return
+      if (!listGate.isCurrent(seq)) return
       connection = 'offline'
       listError = (err as Error).message || '無法連線到 WebMailA 後端服務'
     } finally {
-      if (seq === listSeq) threadsLoading = false
+      if (listGate.isCurrent(seq)) threadsLoading = false
     }
   }
 
@@ -475,7 +483,8 @@
     opts?: { closeIfMissing?: boolean; reloadDetail?: boolean }
   ): Promise<boolean> {
     if (!boot) return false
-    const seq = ++listSeq
+    const seq = listGate.next()
+    const bootSeq = bootGate.next()
     loadingOffsets.clear()
     rangeRetryAttempts.clear()
     refreshing = true
@@ -484,7 +493,10 @@
         api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 }),
         api.bootstrap()
       ])
-      if (seq !== listSeq) return false
+      // Apply bootstrap even if a folder switch superseded the list page:
+      // the sidebar must reflect folder rename/move/delete immediately.
+      if (bootGate.isCurrent(bootSeq)) boot = data
+      if (!listGate.isCurrent(seq)) return false
       // New mail at the top (IDLE) shifts everything down; tell the list to
       // shift scroll by the same rows so the reading position does not jump.
       const delta = page.total - totalThreads
@@ -493,7 +505,6 @@
       }
       threads = sparseFromPage(page)
       totalThreads = page.total
-      boot = data
       connection = 'online'
       listError = ''
       if (selectedThreadId) {
@@ -506,12 +517,12 @@
       }
       return true
     } catch (err) {
-      if (seq !== listSeq) return false
+      if (!listGate.isCurrent(seq)) return false
       connection = 'offline'
       listError = (err as Error).message || '無法連線到 WebMailA 後端服務'
       return false
     } finally {
-      if (seq === listSeq) {
+      if (listGate.isCurrent(seq)) {
         refreshing = false
         threadsLoading = false
       }
@@ -1037,9 +1048,11 @@
 
   // ---------- Label definitions (user-owned: create / rename / recolor / delete) ----------
   async function refreshLabels() {
+    const seq = bootGate.next()
     try {
       const data = await api.bootstrap()
-      if (boot) boot = { ...boot, labels: data.labels, folders: data.folders }
+      if (boot && bootGate.isCurrent(seq))
+        boot = { ...boot, labels: data.labels, folders: data.folders }
     } catch {
       // keep optimistic label state; next refresh reconciles counts
     }
@@ -1611,8 +1624,10 @@
         smtpConfigured: settings.smtpConfigured
       }
     }
+    const seq = bootGate.next()
     try {
-      boot = await api.bootstrap()
+      const data = await api.bootstrap()
+      if (bootGate.isCurrent(seq)) boot = data
     } catch {
       // keep the optimistic update when the backend hiccups
     }
