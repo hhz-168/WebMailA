@@ -25,10 +25,10 @@
   import { perfStats } from '@/lib/stats.svelte'
   import { copyText } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
-  import { LABEL_COLORS, nextLabelColor } from '@/lib/labels'
+  import { LABEL_COLORS, nextLabelColor, safeLabelColor } from '@/lib/labels'
   import { popover } from '@/lib/popover'
   import { ancestorPaths, buildFolderTree, flattenFolderTree } from '@/lib/folderTree'
-  import { DRAG_FOLDER, DRAG_THREADS, dragKind } from '@/lib/drag'
+  import { DRAG_FOLDER, DRAG_THREADS, dragKind, getActiveFolderDrag, setActiveFolderDrag } from '@/lib/drag'
   import { isInSubtree } from '@/lib/folderOps'
   import { isImeComposing } from '@/lib/ime'
 
@@ -226,8 +226,12 @@
       // Mail can land on any real mailbox view except starred/drafts.
       return target.localId !== 'starred' && target.localId !== 'drafts' && target.selectable
     }
-    // Folder drag: re-parent under target (must exist on the server).
-    return target.path !== null && target.exists
+    // Folder drag: re-parent under target (must exist on the server,
+    // and must not be the dragged folder or inside its own subtree —
+    // highlighting those then no-opping on drop reads as broken).
+    if (target.path === null || !target.exists) return false
+    const source = getActiveFolderDrag()
+    return !source || !isInSubtree(target.path, source, delimiter)
   }
 
   function handleDragOver(key: string, target: SidebarFolderRef, event: DragEvent) {
@@ -311,7 +315,7 @@
       editor = null
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
         event.preventDefault()
         event.stopPropagation()
         editor = null
@@ -535,13 +539,17 @@
                 draggable={node.folderId !== null}
                 ondragstart={(e) => {
                   if (!e.dataTransfer) return
+                  setActiveFolderDrag(node.path)
                   e.dataTransfer.effectAllowed = 'move'
                   e.dataTransfer.setData(
                     DRAG_FOLDER,
                     JSON.stringify({ path: node.path, localId: node.folderId })
                   )
                 }}
-                ondragend={() => (dropKey = null)}
+                ondragend={() => {
+                  dropKey = null
+                  setActiveFolderDrag(null)
+                }}
                 oncontextmenu={(e) => {
                   e.preventDefault()
                   onFolderContextMenu(
@@ -652,7 +660,7 @@
     </div>
 
     {#if editor}
-      <div class="label-editor" bind:this={editorEl} use:popover={{ anchor: editorAnchor }} role="dialog" aria-label={editor.mode === 'create' ? '新增標籤' : '編輯標籤'}>
+      <div class="label-editor" data-shortcut-shield bind:this={editorEl} use:popover={{ anchor: editorAnchor }} role="dialog" aria-label={editor.mode === 'create' ? '新增標籤' : '編輯標籤'}>
         <div class="label-editor-title">{editor.mode === 'create' ? '新增標籤' : `編輯標籤「${editor.label.name}」`}</div>
         <input
           bind:this={editorInputEl}
@@ -726,7 +734,7 @@
             aria-label={`標籤 ${label.name}`}
             aria-current={active ? 'page' : undefined}
           >
-            <span class="label-dot" style:background={label.color}></span>
+            <span class="label-dot" style:background={safeLabelColor(label.color)}></span>
             <span class="nav-label">{label.name}</span>
             {#if label.unread > 0}
               <span class="nav-count">{label.unread}</span>

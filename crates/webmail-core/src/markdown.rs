@@ -84,6 +84,7 @@ fn strip_html_comments(html: &str) -> String {
 fn collapse_markdown_whitespace(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len().min(512 * 1024));
     let mut in_code = false;
+    let mut prev_is_sep = false;
     for line in markdown.lines() {
         let trimmed = line.trim_end();
         if trimmed.trim_start().starts_with("```") {
@@ -127,17 +128,21 @@ fn collapse_markdown_whitespace(markdown: &str) -> String {
         // Skip empty table cells/separator rows left behind by huge layout tables.
         if compact.is_empty() {
             out.push('\n');
+            prev_is_sep = false;
             continue;
         }
         if compact.starts_with('|') && compact.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
             // Collapse duplicate separator rows into a single one.
-            let prev_is_sep = out.lines().last().map(|l| l.starts_with('|') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))).unwrap_or(false);
+            // (Track the previous line kind instead of rescanning `out`
+            // per row, which is quadratic on layout-table mail.)
             if !prev_is_sep {
                 out.push_str(compact);
                 out.push('\n');
             }
+            prev_is_sep = true;
             continue;
         }
+        prev_is_sep = false;
         out.push_str(compact);
         out.push('\n');
     }
@@ -204,40 +209,35 @@ pub fn make_snippet(markdown: &str) -> String {
 }
 
 fn replace_markdown_links(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == '[' {
-            if let Some(close) = find_char(&bytes, i + 1, ']') {
-                if close + 1 < bytes.len() && bytes[close + 1] == '(' {
-                    if let Some(end) = find_char(&bytes, close + 2, ')') {
-                        let label: String = bytes[i + 1..close].iter().collect();
-                        out.push_str(&label);
-                        i = end + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+    if !input.contains("](") {
+        return input.to_string();
     }
-    out
-}
-
-fn remove_markdown_images(input: &str) -> String {
+    // Monotonic scan pointers keep this linear even on attacker bodies
+    // full of unmatched '[' (a naive find-per-bracket is quadratic).
     let chars: Vec<char> = input.chars().collect();
-    let mut out = String::new();
+    let mut out = String::with_capacity(input.len());
     let mut i = 0;
+    let mut close = 0usize;
+    let mut paren = 0usize;
     while i < chars.len() {
-        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
-            if let Some(close) = find_char(&chars, i + 2, ']') {
-                if close + 1 < chars.len() && chars[close + 1] == '(' {
-                    if let Some(end) = find_char(&chars, close + 2, ')') {
-                        i = end + 1;
-                        continue;
-                    }
+        if chars[i] == '[' {
+            if close < i + 1 {
+                close = i + 1;
+            }
+            while close < chars.len() && chars[close] != ']' {
+                close += 1;
+            }
+            if close < chars.len() && close + 1 < chars.len() && chars[close + 1] == '(' {
+                if paren < close + 2 {
+                    paren = close + 2;
+                }
+                while paren < chars.len() && chars[paren] != ')' {
+                    paren += 1;
+                }
+                if paren < chars.len() {
+                    out.extend(&chars[i + 1..close]);
+                    i = paren + 1;
+                    continue;
                 }
             }
         }
@@ -247,8 +247,40 @@ fn remove_markdown_images(input: &str) -> String {
     out
 }
 
-fn find_char(chars: &[char], from: usize, needle: char) -> Option<usize> {
-    (from..chars.len()).find(|&i| chars[i] == needle)
+fn remove_markdown_images(input: &str) -> String {
+    if !input.contains("![") {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut close = 0usize;
+    let mut paren = 0usize;
+    while i < chars.len() {
+        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if close < i + 2 {
+                close = i + 2;
+            }
+            while close < chars.len() && chars[close] != ']' {
+                close += 1;
+            }
+            if close < chars.len() && close + 1 < chars.len() && chars[close + 1] == '(' {
+                if paren < close + 2 {
+                    paren = close + 2;
+                }
+                while paren < chars.len() && chars[paren] != ')' {
+                    paren += 1;
+                }
+                if paren < chars.len() {
+                    i = paren + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn strip_emphasis(input: &str) -> String {
@@ -381,4 +413,12 @@ mod tests {
         assert!(!snip.contains("http"));
         assert!(!snip.contains("api/media"));
     }
+
+    #[test]
+    fn snippet_handles_bracket_flood() {
+        let body = "[".repeat(200_000) + "](https://example.com)";
+        let snip = make_snippet(&body);
+        assert!(snip.chars().count() <= 151);
+    }
+
 }

@@ -331,7 +331,6 @@
         return
       }
       if (status.lastSyncAt && status.lastSyncAt !== lastSeenSyncAt) {
-        lastSeenSyncAt = status.lastSyncAt
         if (status.lastAdded > 0 || (status.lastChanged ?? 0) > 0) {
           // Refresh list + folder unread counts; reload the opened thread
           // too, since the change may be a new message inside it. Do not
@@ -342,9 +341,17 @@
             closeIfMissing: false,
             reloadDetail: Boolean(selectedThreadId)
           })
-          if (refreshed && status.lastAdded > 0) {
-            pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
+          // Only advance the watermark once the refresh landed: if it
+          // failed (backend hiccup), the next poll must retry instead of
+          // silently dropping the new-mail refresh + toast.
+          if (refreshed) {
+            lastSeenSyncAt = status.lastSyncAt
+            if (status.lastAdded > 0) {
+              pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
+            }
           }
+        } else {
+          lastSeenSyncAt = status.lastSyncAt
         }
       }
     } catch {
@@ -361,6 +368,8 @@
       boot = data
       connection = 'online'
     } catch (err) {
+      // A stale failure must not overwrite a newer successful bootstrap.
+      if (!bootGate.isCurrent(seq)) return
       connection = 'offline'
       bootError = (err as Error).message || '無法連線到 WebMailA 後端服務'
     }
@@ -489,13 +498,21 @@
     rangeRetryAttempts.clear()
     refreshing = true
     try {
-      const [page, data] = await Promise.all([
+      // allSettled, not all: the sidebar payload and the list page fail
+      // independently. With Promise.all, a list hiccup discarded a good
+      // bootstrap (folder rename/move stayed stale until reload — the
+      // same class as the seq-gate bug), and vice versa.
+      const [pageResult, bootResult] = await Promise.allSettled([
         api.listThreadPage({ ...currentParams(), limit: PAGE_SIZE, offset: 0 }),
         api.bootstrap()
       ])
       // Apply bootstrap even if a folder switch superseded the list page:
       // the sidebar must reflect folder rename/move/delete immediately.
-      if (bootGate.isCurrent(bootSeq)) boot = data
+      if (bootResult.status === 'fulfilled' && bootGate.isCurrent(bootSeq)) {
+        boot = bootResult.value
+      }
+      if (pageResult.status === 'rejected') throw pageResult.reason
+      const page = pageResult.value
       if (!listGate.isCurrent(seq)) return false
       // New mail at the top (IDLE) shifts everything down; tell the list to
       // shift scroll by the same rows so the reading position does not jump.
@@ -1015,7 +1032,9 @@
         setChecked(checkedSummaries.filter((t) => !ids.includes(t.id)))
       }
       await refreshAll({ closeIfMissing: false })
-      if (removesOpened) {
+      // The user may have clicked another thread while the bulk call was
+      // in flight; only advance the reader if it still shows a target.
+      if (removesOpened && selectedThreadId !== null && ids.includes(selectedThreadId)) {
         if (neighbour) {
           // Selection follows the reader to the next thread.
           setChecked(singleSelection(neighbour))
@@ -1249,7 +1268,7 @@
       }
       setChecked(checkedSummaries.filter((t) => !threadIds.includes(t.id)))
       await refreshAll({ closeIfMissing: false })
-      if (removesOpened) {
+      if (removesOpened && selectedThreadId !== null && threadIds.includes(selectedThreadId)) {
         if (neighbour) {
           setChecked(singleSelection(neighbour))
           const neighbourIndex = threads.findIndex((t) => t?.id === neighbour.id)
@@ -1588,10 +1607,21 @@
       // Server-side over the whole filtered set, not just loaded pages.
       const result = await api.bulkQuery(currentParams(), 'markRead')
       await refreshAll({ closeIfMissing: false })
-      pushToast(
-        result.updated > 0 ? `已將 ${result.updated} 封郵件標示為已讀` : '目前篩選範圍沒有未讀郵件',
-        'info'
-      )
+      const errors = result.errors ?? []
+      if (errors.length > 0) {
+        pushToast(
+          result.updated > 0
+            ? `已將 ${result.updated} 封標示為已讀，但有 ${errors.length} 封失敗`
+            : '全部標示已讀失敗',
+          'error',
+          errors[0]
+        )
+      } else {
+        pushToast(
+          result.updated > 0 ? `已將 ${result.updated} 封郵件標示為已讀` : '目前篩選範圍沒有未讀郵件',
+          'info'
+        )
+      }
     } catch (err) {
       pushToast('操作失敗', 'error', (err as Error).message)
     } finally {
@@ -1942,6 +1972,12 @@
     if (folderContext || threadContext || moveMenu || parentMenu || nameDialog) {
       return
     }
+    // Component-owned popovers/dialogs (label menu, label editor,
+    // forward-original dialog) mark themselves with data-shortcut-shield:
+    // single-key shortcuts must not fire behind them either — pressing
+    // Delete with focus on a label option used to trash the opened mail.
+    // Their own capture handlers still own Escape.
+    if (document.querySelector('[data-shortcut-shield]')) return
     if (shortcutsOpen) {
       if (event.key === 'Escape' || event.key === '?') {
         event.preventDefault()
@@ -2206,8 +2242,7 @@
             onCheckboxClick={handleCheckboxClick}
             onRemoveLabel={handleRemoveLabel}
             onSelectAll={selectAll}
-            onClearSelection={clearChecked}
-            onToggleStar={handleToggleStar}
+              onToggleStar={handleToggleStar}
             onQuickAction={handleQuickAction}
             onThreadContextMenu={(thread, event) =>
               (threadContext = { x: event.clientX, y: event.clientY, thread })}

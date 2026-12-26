@@ -147,14 +147,14 @@ pub struct ThreadQuery {
 /// so e.g. "mark all read" covers the whole filtered set, not just the
 /// pages the virtualized list has loaded.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BulkQueryRequest {
     pub query: ThreadQuery,
     pub action: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BulkRequest {
     pub ids: Vec<String>,
     pub action: String,
@@ -277,15 +277,17 @@ fn queue_flag_op(
             state.pending_flag_ops.last_mut().unwrap()
         }
     };
+    // Flags/keywords are case-insensitive on the wire; merging must be
+    // too, or add($WMA1-..) + remove($wma1-..) would both be sent.
     for flag in add {
-        op.remove.retain(|f| f != &flag);
-        if !op.add.contains(&flag) {
+        op.remove.retain(|f| !f.eq_ignore_ascii_case(&flag));
+        if !op.add.iter().any(|f| f.eq_ignore_ascii_case(&flag)) {
             op.add.push(flag);
         }
     }
     for flag in remove {
-        op.add.retain(|f| f != &flag);
-        if !op.remove.contains(&flag) {
+        op.add.retain(|f| !f.eq_ignore_ascii_case(&flag));
+        if !op.remove.iter().any(|f| f.eq_ignore_ascii_case(&flag)) {
             op.remove.push(flag);
         }
     }
@@ -302,6 +304,11 @@ fn upsert_location(email: &mut Email, folder: &str, uid: Option<u32>, uid_validi
         .iter_mut()
         .find(|loc| folder_names_equal(&loc.folder, folder))
     {
+        // A new UIDVALIDITY with no UID must not keep the old UID: the
+        // pair would point at a different message.
+        if uid_validity.is_some() && loc.uid_validity != uid_validity && uid.is_none() {
+            loc.uid = None;
+        }
         if uid.is_some() {
             loc.uid = uid;
         }
@@ -408,6 +415,10 @@ pub struct Store {
     settings_path: PathBuf,
     state: RwLock<PersistedState>,
     settings: RwLock<AccountSettings>,
+    /// Serializes settings read-modify-write (update vs sync-folder
+    /// add/rename/remove) so concurrent writers cannot lose each
+    /// other's changes or leave memory/disk disagreeing.
+    settings_lock: std::sync::Mutex<()>,
     /// Bumped on every persisted mutation; invalidates the list cache.
     version: AtomicU64,
     /// Last list query's summaries, so paging through tens of thousands of
@@ -460,17 +471,27 @@ fn load_index_file(path: &Path) -> Result<PersistedState, StoreError> {
     let bak = sibling_with_suffix(path, ".bak");
     let primary_err = match fs::read(path) {
         Ok(raw) => match serde_json::from_slice::<PersistedState>(&raw) {
-            Ok(state) => return Ok(state),
+            Ok(state) if state.version == INDEX_VERSION => return Ok(state),
+            Ok(state) => {
+                return Err(StoreError::Invalid(format!(
+                    "index.json 版本 {} 不受支援（本程式支援版本 {INDEX_VERSION}）；未改用舊備份以免回滾資料，請使用較新版程式開啟",
+                    state.version
+                )))
+            }
             Err(err) => format!("index.json 無法解析：{err}"),
         },
         Err(err) => format!("index.json 無法讀取：{err}"),
     };
     match fs::read(&bak) {
         Ok(raw) => match serde_json::from_slice::<PersistedState>(&raw) {
-            Ok(state) => {
+            Ok(state) if state.version == INDEX_VERSION => {
                 eprintln!("[webmaila] {primary_err}；已改用備份 {} 載入", bak.display());
                 Ok(state)
             }
+            Ok(state) => Err(StoreError::Invalid(format!(
+                "{primary_err}；備份 index.json.bak 版本 {} 不受支援。郵件庫未被清空，請修復或還原 index.json 後重新啟動",
+                state.version
+            ))),
             Err(bak_err) => Err(StoreError::Invalid(format!(
                 "{primary_err}；備份 index.json.bak 也無法解析：{bak_err}。郵件庫未被清空，請修復或還原 index.json 後重新啟動"
             ))),
@@ -501,6 +522,7 @@ impl Store {
             settings_path,
             state: RwLock::new(PersistedState { version: INDEX_VERSION, seeded_at: Utc::now(), emails: vec![], labels: None, server_folders: Vec::new(), pending_flag_ops: Vec::new(), label_sync_supported: None, flags_migrated: false, flags_migrated_folders: Vec::new() }),
             settings: RwLock::new(loaded_settings),
+            settings_lock: std::sync::Mutex::new(()),
             version: AtomicU64::new(0),
             list_cache: RwLock::new(None),
             onlyoffice,
@@ -513,6 +535,21 @@ impl Store {
             store.migrate_labels()?;
             store.migrate_locations()?;
             store.heal_markdown_files()?;
+        } else if fs::read_dir(store.vault_dir.join("mail"))
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    fs::read_dir(entry.path())
+                        .map(|mut inner| inner.next().is_some())
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+        {
+            // Settings/vault exist but the index is gone: seeding demo
+            // mail over a real vault would orphan/overwrite real mail.
+            return Err(StoreError::Invalid(
+                "找不到 index.json，但設定或 Markdown 郵件庫已存在；為避免示範資料覆寫真實郵件，已停止啟動。請還原 index.json（或其 .bak），或確認要重置後手動清空 data 目錄".to_string(),
+            ));
         } else {
             store.seed_initial()?;
         }
@@ -772,10 +809,13 @@ impl Store {
     }
 
     pub fn update_settings(&self, update: &SettingsUpdate) -> Result<PublicSettings, StoreError> {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let next = self.merge_settings_update(update)?;
         {
             let current = self.settings.read().unwrap();
-            let account_changed = current.imap_host != next.imap_host
+            let account_changed = !current.imap_host.eq_ignore_ascii_case(&next.imap_host)
+                || current.imap_port != next.imap_port
+                || current.imap_security != next.imap_security
                 || current.login_username() != next.login_username();
             drop(current);
             if account_changed {
@@ -810,6 +850,7 @@ impl Store {
     /// when it was newly added. Legacy empty checklist is materialized
     /// first so adding one folder does not silently drop the others.
     pub fn add_sync_folder(&self, wire_name: &str) -> Result<bool, StoreError> {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.settings();
         let current = next.sync_folders();
         if current.iter().any(|f| folder_names_equal(f, wire_name)) {
@@ -833,6 +874,7 @@ impl Store {
         new_display: &str,
         delimiter: &str,
     ) -> Result<(), StoreError> {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.settings();
         let mut changed = false;
         let entries: Vec<String> = next
@@ -862,6 +904,7 @@ impl Store {
         display_path: &str,
         delimiter: &str,
     ) -> Result<(), StoreError> {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.settings();
         let entries: Vec<String> = next
             .sync_folders()
@@ -1306,15 +1349,18 @@ impl Store {
     /// (IDLE) does not shift later pages into duplicates or gaps. `offset`
     /// supports jumping deep into a huge list in one request.
     fn cached_summaries(&self, query: &ThreadQuery) -> Arc<Vec<ThreadSummary>> {
-        let key = format!(
-            "{}|{}|{}|{}|{}|{}",
+        // JSON tuple key: a delimiter-joined key collides when a field
+        // itself contains the delimiter (sort="newest|x" vs
+        // sort="newest"+category="x").
+        let key = serde_json::to_string(&(
             query.folder.as_deref().unwrap_or("inbox"),
             query.label.as_deref().unwrap_or(""),
             query.q.as_deref().unwrap_or(""),
             query.view.as_deref().unwrap_or("all"),
             query.sort.as_deref().unwrap_or("newest"),
-            query.category.as_deref().unwrap_or("")
-        );
+            query.category.as_deref().unwrap_or(""),
+        ))
+        .unwrap_or_default();
         let version = self.version.load(AtomicOrdering::Relaxed);
         if let Some(cached) = self.list_cache.read().unwrap().as_ref() {
             if cached.key == key && cached.version == version {
@@ -1341,7 +1387,15 @@ impl Store {
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let sort = query.sort.as_deref().unwrap_or("newest").to_string();
         let cursor = match &query.cursor {
-            Some(raw) if !raw.is_empty() => Some(decode_cursor(raw)?),
+            Some(raw) if !raw.is_empty() => {
+                let cursor = decode_cursor(raw)?;
+                if cursor.sort != sort {
+                    return Err(StoreError::Invalid(
+                        "cursor 與目前排序方式不符，請重新載入清單".into(),
+                    ));
+                }
+                Some(cursor)
+            }
             _ => None,
         };
         let summaries = self.cached_summaries(query);
@@ -1366,6 +1420,18 @@ impl Store {
     pub fn bulk_query(&self, req: BulkQueryRequest) -> Result<BulkResult, StoreError> {
         if !matches!(req.action.as_str(), "markRead" | "markUnread" | "star" | "unstar") {
             return Err(StoreError::Invalid("bulk-query 只支援已讀/星號切換".into()));
+        }
+        // A typo'd view/operator must not silently widen the matched set
+        // to the whole folder for a bulk mutation.
+        if let Some(view) = req.query.view.as_deref() {
+            if !matches!(view, "all" | "unread" | "starred" | "attachments") {
+                return Err(StoreError::Invalid(format!("不支援的檢視：{view}")));
+            }
+        }
+        if ParsedSearch::parse(req.query.q.as_deref().unwrap_or("")).unknown_operator {
+            return Err(StoreError::Invalid(
+                "搜尋條件含有不支援的 is:/has: 運算子，已取消批次操作".into(),
+            ));
         }
         let query = &req.query;
         let folder = query.folder.as_deref().unwrap_or("inbox");
@@ -1543,6 +1609,11 @@ impl Store {
         if invite.status.eq_ignore_ascii_case("CANCELLED") {
             return Err(StoreError::Invalid("這場活動已取消，不需要回覆".to_string()));
         }
+        if invite.superseded {
+            return Err(StoreError::Invalid(
+                "這封邀請已被較新的版本取代，請回覆最新一封邀請".to_string(),
+            ));
+        }
         let organizer = invite
             .organizer
             .clone()
@@ -1694,43 +1765,47 @@ impl Store {
                     if !email.read {
                         email.read = true;
                         queue(email, vec!["\\Seen".to_string()], vec![]);
+                        self.write_md(email)?;
+                        updated += 1;
                     }
-                    self.write_md(email)?;
-                    updated += 1;
                 }
                 "markUnread" => {
                     if email.read {
                         email.read = false;
                         queue(email, vec![], vec!["\\Seen".to_string()]);
+                        self.write_md(email)?;
+                        updated += 1;
                     }
-                    self.write_md(email)?;
-                    updated += 1;
                 }
                 "star" => {
                     if !email.starred {
                         email.starred = true;
                         queue(email, vec!["\\Flagged".to_string()], vec![]);
+                        self.write_md(email)?;
+                        updated += 1;
                     }
-                    self.write_md(email)?;
-                    updated += 1;
                 }
                 "unstar" => {
                     if email.starred {
                         email.starred = false;
                         queue(email, vec![], vec!["\\Flagged".to_string()]);
+                        self.write_md(email)?;
+                        updated += 1;
                     }
-                    self.write_md(email)?;
-                    updated += 1;
                 }
                 "important" => {
-                    email.important = true;
-                    self.write_md(email)?;
-                    updated += 1;
+                    if !email.important {
+                        email.important = true;
+                        self.write_md(email)?;
+                        updated += 1;
+                    }
                 }
                 "unimportant" => {
-                    email.important = false;
-                    self.write_md(email)?;
-                    updated += 1;
+                    if email.important {
+                        email.important = false;
+                        self.write_md(email)?;
+                        updated += 1;
+                    }
                 }
                 "addLabel" => {
                     if let Some(label) = req.label.as_deref() {
@@ -1767,8 +1842,10 @@ impl Store {
                     }
                 }
                 "archive" => {
-                    self.move_email(email, "archive")?;
-                    updated += 1;
+                    if email.folder != "archive" {
+                        self.move_email(email, "archive")?;
+                        updated += 1;
+                    }
                 }
                 "trash" => {
                     if email.folder != "trash" {
@@ -1777,12 +1854,16 @@ impl Store {
                     }
                 }
                 "junk" => {
-                    self.move_email(email, "junk")?;
-                    updated += 1;
+                    if email.folder != "junk" {
+                        self.move_email(email, "junk")?;
+                        updated += 1;
+                    }
                 }
                 "inbox" | "restore" => {
-                    self.move_email(email, "inbox")?;
-                    updated += 1;
+                    if email.folder != "inbox" {
+                        self.move_email(email, "inbox")?;
+                        updated += 1;
+                    }
                 }
                 "delete" => {
                     if matches!(email.folder.as_str(), "drafts" | "trash" | "junk") {
@@ -1959,7 +2040,7 @@ impl Store {
                     Err(StoreError::AttachmentNotFound) => {
                         // Only fail loudly for ids explicitly listed by the user; stale
                         // inline references in quoted bodies are simply left untouched.
-                        if requested_ids.iter().any(|r| r == id) {
+                        if requested_ids.iter().any(|r| r.trim() == id.as_str()) {
                             return Err(StoreError::Invalid(format!("找不到附件或上傳已過期：{id}")));
                         }
                         continue;
@@ -2116,34 +2197,32 @@ impl Store {
             .as_deref()
             .and_then(|id| state.emails.iter().find(|e| e.id == id).cloned());
 
-        // Recipients: request values first, then draft values for fields left blank.
-        let mut to_raw = req.to.clone();
-        if to_raw.iter().all(|s| s.trim().is_empty()) {
+        // Recipients: an absent field falls back to draft/target; an
+        // explicitly empty list is honoured as empty (never resurrect
+        // cc/bcc the user cleared in the compose form).
+        let mut to_raw = req.to.clone().unwrap_or_default();
+        if req.to.is_none() {
             if let Some(d) = &draft {
                 to_raw = d.to.iter().map(|c| c.formatted()).collect();
             }
-        }
-        if to_raw.iter().all(|s| s.trim().is_empty()) {
-            if let Some(t) = &target {
-                to_raw = vec![t.from.formatted()];
+            if to_raw.iter().all(|s| s.trim().is_empty()) {
+                if let Some(t) = &target {
+                    to_raw = vec![t.from.formatted()];
+                }
             }
         }
         let to = parse_recipients_strict(&to_raw, &state.emails, "收件人")?;
         if to.is_empty() {
             return Err(StoreError::Invalid("請至少填寫一位有效的收件人".to_string()));
         }
-        let mut cc_raw = req.cc.clone();
-        if cc_raw.iter().all(|s| s.trim().is_empty()) {
-            if let Some(d) = &draft {
-                cc_raw = d.cc.iter().map(|c| c.formatted()).collect();
-            }
-        }
-        let mut bcc_raw = req.bcc.clone();
-        if bcc_raw.iter().all(|s| s.trim().is_empty()) {
-            if let Some(d) = &draft {
-                bcc_raw = d.bcc.iter().map(|c| c.formatted()).collect();
-            }
-        }
+        let cc_raw = match &req.cc {
+            Some(list) => list.clone(),
+            None => draft.as_ref().map(|d| d.cc.iter().map(|c| c.formatted()).collect()).unwrap_or_default(),
+        };
+        let bcc_raw = match &req.bcc {
+            Some(list) => list.clone(),
+            None => draft.as_ref().map(|d| d.bcc.iter().map(|c| c.formatted()).collect()).unwrap_or_default(),
+        };
         let cc = parse_recipients_strict(&cc_raw, &state.emails, "副本收件人")?;
         let bcc = parse_recipients_strict(&bcc_raw, &state.emails, "密件副本收件人")?;
 
@@ -2156,16 +2235,17 @@ impl Store {
             .or_else(|| draft.as_ref().map(|d| d.thread_id.clone()))
             .unwrap_or_else(|| new_id("t"));
 
-        // Subject: request value, then draft/target subject.
-        let mut subject = req.subject.trim().to_string();
-        if subject.is_empty() {
+        // Subject: absent field falls back to draft/target; an explicit
+        // empty subject stays empty (-> （無主旨） below).
+        let mut subject = req.subject.as_deref().unwrap_or("").trim().to_string();
+        if req.subject.is_none() && subject.is_empty() {
             if let Some(d) = &draft {
                 subject = d.subject.clone();
             }
-        }
-        if subject.is_empty() {
-            if let Some(t) = &target {
-                subject = t.subject.clone();
+            if subject.is_empty() {
+                if let Some(t) = &target {
+                    subject = t.subject.clone();
+                }
             }
         }
         subject = strip_header_controls(&subject);
@@ -2179,10 +2259,9 @@ impl Store {
             }
         }
 
-        let raw_body = if req.body_md.trim().is_empty() {
-            draft.as_ref().map(|d| d.body_md.clone()).unwrap_or_default().trim().to_string()
-        } else {
-            req.body_md.trim().to_string()
+        let raw_body = match &req.body_md {
+            Some(body) => body.trim().to_string(),
+            None => draft.as_ref().map(|d| d.body_md.clone()).unwrap_or_default().trim().to_string(),
         };
         if raw_body.is_empty() {
             return Err(StoreError::Invalid("請輸入郵件內容".to_string()));
@@ -2271,6 +2350,9 @@ impl Store {
         if !source.to.is_empty() {
             let recipients = source.to.iter().map(|c| c.formatted()).collect::<Vec<_>>().join("、");
             body.push_str(&format!("收件人：{recipients}\n"));
+        }
+        if !source.bcc.is_empty() {
+            body.push_str("\n注意：原始郵件含有密件副本（Bcc）資訊，.eml 附件會完整保留原始標頭，轉寄前請確認收件人可以看見。\n");
         }
         body.push_str("\n原始郵件以 .eml 附件附上，可用郵件軟體開啟查看完整內容與附件。");
         let account_email = self.settings.read().unwrap().email.clone();
@@ -2534,7 +2616,9 @@ impl Store {
 
     pub fn emails_by_ids(&self, ids: &[String]) -> Vec<Email> {
         let state = self.state.read().unwrap();
+        let mut seen: HashSet<&str> = HashSet::new();
         ids.iter()
+            .filter(|id| seen.insert(id.as_str()))
             .filter_map(|id| state.emails.iter().find(|e| &e.id == id).cloned())
             .collect()
     }
@@ -2709,8 +2793,8 @@ impl Store {
         let mut state = self.state.write().unwrap();
         for (email_id, add, remove) in done {
             if let Some(op) = state.pending_flag_ops.iter_mut().find(|op| &op.email_id == email_id) {
-                op.add.retain(|f| !add.contains(f));
-                op.remove.retain(|f| !remove.contains(f));
+                op.add.retain(|f| !add.iter().any(|done| done.eq_ignore_ascii_case(f)));
+                op.remove.retain(|f| !remove.iter().any(|done| done.eq_ignore_ascii_case(f)));
             }
         }
         state
@@ -2755,7 +2839,8 @@ impl Store {
     /// so flag reconcile only fetches FLAGS for mail we actually hold.
     pub fn known_uid_map(&self, server_folder: &str, uid_validity: Option<u32>) -> HashMap<u32, String> {
         let state = self.state.read().unwrap();
-        let mut map = HashMap::new();
+        let mut map: HashMap<u32, String> = HashMap::new();
+        let mut ambiguous: HashSet<u32> = HashSet::new();
         for email in &state.emails {
             for loc in &email.imap_locations {
                 if !folder_names_equal(&loc.folder, server_folder) {
@@ -2767,9 +2852,21 @@ impl Store {
                     }
                 }
                 if let Some(uid) = loc.uid {
-                    map.insert(uid, email.id.clone());
+                    match map.get(&uid) {
+                        Some(existing) if existing != &email.id => {
+                            ambiguous.insert(uid);
+                        }
+                        _ => {
+                            map.insert(uid, email.id.clone());
+                        }
+                    }
                 }
             }
+        }
+        // A UID claimed by two records cannot be attributed safely;
+        // applying its flags to either could corrupt the other.
+        for uid in ambiguous {
+            map.remove(&uid);
         }
         map
     }
@@ -2817,7 +2914,7 @@ impl Store {
                         let already = entry.keywords.iter().any(|k| {
                             k == &kw
                                 || decode_label_keyword(k)
-                                    .map(|(name, _)| crate::model::folder_names_equal(&name, &def.name))
+                                    .map(|(name, _)| name.eq_ignore_ascii_case(&def.name))
                                     .unwrap_or(false)
                                 || thunderbird_label(k)
                                     .map(|(name, _)| name.eq_ignore_ascii_case(&def.name))
@@ -2908,9 +3005,17 @@ impl Store {
         let mut report = FlagApplyReport::default();
         let mut defs_changed = false;
 
-        // Ensure a definition for every label name the server carries.
+        // Ensure a definition for every label name the server carries
+        // on a message we actually hold (stale entries for deleted mail
+        // must not resurrect orphan label definitions).
+        let live_ids: HashSet<String> = state
+            .emails
+            .iter()
+            .filter(|e| !e.imap_locations.is_empty() && !e.remote_deleted)
+            .map(|e| e.id.clone())
+            .collect();
         let mut name_to_id: HashMap<String, String> = HashMap::new();
-        for entry in merged.values() {
+        for entry in merged.values().filter(|e| live_ids.contains(e.email_id.as_str())) {
             for kw in &entry.keywords {
                 let decoded = decode_label_keyword(kw)
                     .map(|(name, color)| (name, Some(color)))
@@ -2923,7 +3028,7 @@ impl Store {
                     continue;
                 }
                 let defs = state.labels.get_or_insert_with(Vec::new);
-                if let Some(def) = defs.iter_mut().find(|d| crate::model::folder_names_equal(&d.name, &name)) {
+                if let Some(def) = defs.iter_mut().find(|d| d.name.eq_ignore_ascii_case(&name)) {
                     // Server keyword color wins over the local definition.
                     if let Some(color) = canonical_color(&name) {
                         if def.color != color {
@@ -3068,7 +3173,10 @@ impl Store {
                     .imap_locations
                     .iter()
                     .any(|loc| local_id_for_server_folder(&defs, &loc.folder) == existing.folder);
-                if !folder_has_location && existing.folder != msg.local_folder {
+                if !folder_has_location
+                    && existing.folder != msg.local_folder
+                    && !matches!(existing.folder.as_str(), "trash" | "junk" | "drafts" | "sent")
+                {
                     let snapshot_folder = existing.folder.clone();
                     let _ = snapshot_folder;
                     self.move_email(existing, &msg.local_folder)?;
@@ -3100,7 +3208,7 @@ impl Store {
                     .or_else(|| thunderbird_label(kw).map(|(name, color)| (name.to_string(), color.to_string())));
                 if let Some((name, color)) = decoded {
                     let defs = state.labels.get_or_insert_with(Vec::new);
-                    let id = match defs.iter().find(|d| crate::model::folder_names_equal(&d.name, &name)) {
+                    let id = match defs.iter().find(|d| d.name.eq_ignore_ascii_case(&name)) {
                         Some(def) => def.id.clone(),
                         None => {
                             let def = LabelDef { id: new_id("lbl"), name, color };
@@ -3376,7 +3484,7 @@ fn upload_as_attachment(info: &UploadInfo) -> Attachment {
 
 fn new_id(prefix: &str) -> String {
     let raw = Uuid::new_v4().simple().to_string();
-    format!("{}-{}", prefix, &raw[..10])
+    format!("{}-{}", prefix, &raw[..16])
 }
 
 fn short_hash(input: &str) -> String {
@@ -3677,6 +3785,9 @@ fn encode_cursor(sort: &str, key: &GroupKey) -> String {
 }
 
 fn decode_cursor(raw: &str) -> Result<CursorPayload, StoreError> {
+    if raw.len() > 8192 {
+        return Err(StoreError::Invalid("cursor 無效".into()));
+    }
     let bytes = hex::decode(raw).map_err(|_| StoreError::Invalid("cursor 無效".into()))?;
     serde_json::from_slice(&bytes).map_err(|_| StoreError::Invalid("cursor 無效".into()))
 }
@@ -3733,6 +3844,7 @@ struct ParsedSearch {
     starred: bool,
     important: bool,
     attachment: bool,
+    unknown_operator: bool,
 }
 
 /// Case-insensitive substring check without allocating. `needle` is already
@@ -3784,6 +3896,7 @@ impl ParsedSearch {
             starred: false,
             important: false,
             attachment: false,
+            unknown_operator: false,
         };
         for token in raw.split_whitespace() {
             let lower = token.to_lowercase();
@@ -3828,7 +3941,9 @@ impl ParsedSearch {
                     parsed.category = Some(mapped.to_string());
                 }
             } else if lower.starts_with("is:") || lower.starts_with("has:") {
-                // Unknown operator: ignore instead of making the search impossible.
+                // Unknown operator: ignored for listing, but recorded so
+                // bulk mutations can refuse a silently widened set.
+                parsed.unknown_operator = true;
             } else if !lower.is_empty() {
                 parsed.terms.push(lower);
             }
@@ -3972,6 +4087,10 @@ fn contact_from_raw(raw: &str, emails: &[Email], strict: bool) -> Option<Contact
             if !raw[gt + 1..].trim().is_empty() {
                 return None;
             }
+        }
+        // "Name <a@b> <c@d>" would silently send to the second address.
+        if raw.matches('<').count() > 1 || raw.matches('>').count() > 1 {
+            return None;
         }
     }
     let (name, email) = split_recipient(raw);
@@ -4346,8 +4465,9 @@ mod tests {
         let (dir, store) = test_store();
         let thread = store.get_thread("t-q4-review").unwrap();
         let ids: Vec<String> = thread.messages.iter().map(|e| e.id.clone()).collect();
+        let unread_before = thread.messages.iter().filter(|e| !e.read).count();
         let res = store.bulk(BulkRequest { ids: ids.clone(), action: "markRead".into(), label: None }).unwrap();
-        assert_eq!(res.updated, ids.len());
+        assert_eq!(res.updated, unread_before);
         assert!(store.get_thread("t-q4-review").unwrap().messages.iter().all(|e| e.read));
         let inbox = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
         assert!(inbox.iter().all(|t| t.unread_count == 0 || t.id != "t-q4-review"));
@@ -4386,11 +4506,11 @@ mod tests {
         let (dir, store) = test_store();
         let reply = store
             .send(SendRequest {
-                to: vec![],
-                cc: vec![],
-                bcc: vec![],
-                subject: String::new(),
-                body_md: "謝謝，我週四會開場。\n\nAlex".into(),
+                to: None,
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: None,
+                body_md: Some("謝謝，我週四會開場。\n\nAlex".into()),
                 reply_to_thread_id: Some("t-q4-review".into()),
                 reply_to_email_id: Some("m-q4-2".into()),
                 draft_id: None,
@@ -4407,11 +4527,11 @@ mod tests {
 
         let new_mail = store
             .send(SendRequest {
-                to: vec!["new.person@example.com".into(), "Maya Chen <maya@northstar.studio>".into()],
-                cc: vec![],
-                bcc: vec![],
-                subject: "Hello".into(),
-                body_md: "Body".into(),
+                to: Some(vec!["new.person@example.com".into(), "Maya Chen <maya@northstar.studio>".into()]),
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: Some("Hello".into()),
+                body_md: Some("Body".into()),
                 reply_to_thread_id: None,
                 reply_to_email_id: None,
                 draft_id: None,
@@ -4423,11 +4543,11 @@ mod tests {
         assert_eq!(new_mail.to[1].name, "Maya Chen");
 
         let invalid = store.send(SendRequest {
-            to: vec!["not-an-email".into()],
-            cc: vec![],
-            bcc: vec![],
-            subject: "x".into(),
-            body_md: "y".into(),
+            to: Some(vec!["not-an-email".into()]),
+            cc: Some(vec![]),
+            bcc: Some(vec![]),
+            subject: Some("x".into()),
+            body_md: Some("y".into()),
             reply_to_thread_id: None,
             reply_to_email_id: None,
             draft_id: None,
@@ -4471,11 +4591,11 @@ mod tests {
         // Send from draft removes the draft
         let sent = store
             .send(SendRequest {
-                to: vec![],
-                cc: vec![],
-                bcc: vec![],
-                subject: String::new(),
-                body_md: String::new(),
+                to: None,
+                cc: None,
+                bcc: None,
+                subject: None,
+                body_md: None,
                 reply_to_thread_id: None,
                 reply_to_email_id: None,
                 draft_id: Some(updated.id.clone()),
@@ -4567,11 +4687,11 @@ mod tests {
         // rewrites inline image URLs to the new email id.
         let sent = store
             .send(SendRequest {
-                to: vec![],
-                cc: vec![],
-                bcc: vec![],
-                subject: String::new(),
-                body_md: String::new(),
+                to: None,
+                cc: None,
+                bcc: None,
+                subject: None,
+                body_md: None,
                 reply_to_thread_id: None,
                 reply_to_email_id: None,
                 draft_id: Some(updated.id.clone()),
@@ -5315,6 +5435,224 @@ mod tests {
         assert_eq!(email.imap_locations.len(), 1);
         assert_eq!(email.imap_folder.as_deref(), Some("INBOX"));
         assert_eq!(email.imap_uid, Some(10));
+    }
+
+
+    #[test]
+    fn probe_list_cache_key_collision() {
+        let (_dir, store) = test_store();
+        let a = store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()), sort: Some("newest|x".into()),
+            limit: Some(500), ..Default::default()
+        }).unwrap();
+        assert!(!a.threads.is_empty());
+        let b = store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()), sort: Some("newest".into()),
+            category: Some("x".into()),
+            limit: Some(500), ..Default::default()
+        }).unwrap();
+        assert!(b.threads.is_empty(), "cache collision returned {} threads", b.threads.len());
+    }
+
+    #[test]
+    fn probe_bulk_query_unknown_operator_and_view_rejected() {
+        let (_dir, store) = test_store();
+        for query in [
+            ThreadQuery { folder: Some("inbox".into()), q: Some("is:unred".into()), ..Default::default() },
+            ThreadQuery { folder: Some("inbox".into()), view: Some("unred".into()), ..Default::default() },
+        ] {
+            assert!(store.bulk_query(BulkQueryRequest { query, action: "markRead".into() }).is_err());
+        }
+    }
+
+    #[test]
+    fn probe_explicit_attachment_id_with_spaces_not_silently_dropped() {
+        let (_dir, store) = test_store();
+        let result = store.save_draft(DraftRequest {
+            id: None, to: vec![], cc: vec![], bcc: vec![],
+            subject: "x".into(), body_md: "y".into(), reply_to_thread_id: None,
+            attachment_ids: Some(vec![" up-missing ".into()]),
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn probe_emails_by_ids_dedupes() {
+        let (_dir, store) = test_store();
+        let id = store.state.read().unwrap().emails[0].id.clone();
+        assert_eq!(store.emails_by_ids(&[id.clone(), id]).len(), 1);
+    }
+
+    #[test]
+    fn probe_import_does_not_resurrect_trashed_mail() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        store.bulk(BulkRequest { ids: vec![id.clone()], action: "trash".into(), label: None }).unwrap();
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "trash");
+        // Same message seen again in another synced folder (full refetch).
+        store.import_incoming(vec![incoming("Archive", "archive", 5)]).unwrap();
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "trash");
+    }
+
+    #[test]
+    fn probe_apply_flags_utf7_literal_label_not_merged() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        // Existing preset label 工作; server keyword encodes the literal
+        // name "&XAhoSA-" which modified-UTF7-decodes to 專案, not 工作.
+        // Use a label def named 專案 first.
+        let def = store.create_label(LabelRequest { name: "專案".into(), color: "#FF0000".into() }).unwrap();
+        let kw = encode_label_keyword("&XAhoSA-", "#00FF00");
+        store.apply_server_flags(&[ServerFlagEntry {
+            email_id: id.clone(), seen: false, flagged: false, keywords: vec![kw],
+        }], true).unwrap();
+        let email = store.email_by_id(&id).unwrap();
+        assert!(!email.labels.contains(&def.id), "literal utf7-looking label merged into 專案");
+    }
+
+    #[test]
+    fn probe_known_uid_map_omits_ambiguous_uid() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let mut other = incoming("INBOX", "inbox", 10);
+        other.dedupe_key = "other@example.com".into();
+        other.message_id = Some("other@example.com".into());
+        store.import_incoming(vec![other]).unwrap();
+        assert!(!store.known_uid_map("INBOX", Some(7)).contains_key(&10));
+    }
+
+    #[test]
+    fn probe_apply_flags_unknown_email_creates_no_label_def() {
+        let (_dir, store) = test_store();
+        let before = label_defs(&store.state.read().unwrap()).len();
+        store.apply_server_flags(&[ServerFlagEntry {
+            email_id: "m-missing".into(), seen: true, flagged: false,
+            keywords: vec![encode_label_keyword("幽靈標籤", "#FF0000")],
+        }], true).unwrap();
+        assert_eq!(label_defs(&store.state.read().unwrap()).len(), before);
+    }
+
+    #[test]
+    fn probe_bulk_noop_not_counted_as_updated() {
+        let (_dir, store) = test_store();
+        let id = store.state.read().unwrap().emails.iter()
+            .find(|e| e.read).unwrap().id.clone();
+        let result = store.bulk(BulkRequest {
+            ids: vec![id], action: "markRead".into(), label: None,
+        }).unwrap();
+        assert_eq!(result.updated, 0);
+    }
+
+    #[test]
+    fn probe_complete_flag_ops_case_insensitive() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        {
+            let mut state = store.state.write().unwrap();
+            state.pending_flag_ops.push(PendingFlagOp {
+                email_id: id.clone(),
+                add: vec!["$wma1-abc-ff0000".into()],
+                remove: vec![],
+            });
+        }
+        store.complete_flag_ops(&[(id, vec!["$WMA1-ABC-FF0000".into()], vec![])]).unwrap();
+        assert_eq!(store.pending_flag_op_count(), 0);
+    }
+
+    #[test]
+    fn probe_upsert_location_validity_change_clears_stale_uid() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        let mut email = store.email_by_id(&id).unwrap();
+        upsert_location(&mut email, "INBOX", None, Some(99));
+        assert_eq!(email.imap_locations[0].uid, None);
+        assert_eq!(email.imap_locations[0].uid_validity, Some(99));
+    }
+
+    #[test]
+    fn probe_send_explicit_empty_bcc_not_resurrected_from_draft() {
+        let (_dir, store) = test_store();
+        let draft = store.save_draft(DraftRequest {
+            id: None,
+            to: vec!["a@example.com".into()],
+            cc: vec!["cc@example.com".into()],
+            bcc: vec!["bcc@example.com".into()],
+            subject: "主旨".into(), body_md: "內容".into(),
+            reply_to_thread_id: None, attachment_ids: Some(vec![]),
+        }).unwrap();
+        let prepared = store.prepare_send(SendRequest {
+            to: Some(vec!["a@example.com".into()]),
+            cc: Some(vec![]), bcc: Some(vec![]),
+            subject: Some("主旨".into()), body_md: Some("內容".into()),
+            reply_to_thread_id: None, reply_to_email_id: None,
+            draft_id: Some(draft.id), attachment_ids: Some(vec![]),
+        }).unwrap();
+        assert!(prepared.email.cc.is_empty(), "cc resurrected: {:?}", prepared.email.cc);
+        assert!(prepared.email.bcc.is_empty(), "bcc resurrected: {:?}", prepared.email.bcc);
+    }
+
+
+    #[test]
+    fn missing_index_with_existing_vault_refuses_to_seed() {
+        let (dir, store) = test_store();
+        drop(store);
+        let _ = fs::remove_file(dir.path().join("index.json"));
+        let _ = fs::remove_file(dir.path().join("index.json.bak"));
+        assert!(Store::open(dir.path(), None, true).is_err());
+    }
+
+    #[test]
+    fn future_index_version_is_loud() {
+        let (dir, store) = test_store();
+        drop(store);
+        let path = dir.path().join("index.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["version"] = serde_json::json!(999);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let _ = fs::remove_file(dir.path().join("index.json.bak"));
+        assert!(Store::open(dir.path(), None, true).is_err());
+    }
+
+    #[test]
+    fn concurrent_settings_writers_do_not_lose_updates() {
+        let (_dir, store) = test_store();
+        let store = std::sync::Arc::new(store);
+        let a = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for i in 0..20 {
+                    let update: SettingsUpdate = serde_json::from_str(
+                        &format!(r#"{{"name":"Name{i}"}}"#),
+                    )
+                    .unwrap();
+                    store.update_settings(&update).unwrap();
+                }
+            })
+        };
+        let b = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for i in 0..20 {
+                    store.add_sync_folder(&format!("Folder{i}")).unwrap();
+                }
+            })
+        };
+        a.join().unwrap();
+        b.join().unwrap();
+        let settings = store.settings();
+        assert!(settings.name.starts_with("Name"), "{}", settings.name);
+        for i in 0..20 {
+            assert!(
+                settings.sync_folders().iter().any(|f| f == &format!("Folder{i}")),
+                "Folder{i} lost: {:?}",
+                settings.sync_folders()
+            );
+        }
     }
 
 }

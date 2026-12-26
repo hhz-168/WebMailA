@@ -135,7 +135,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
       onClose()
     } else if (event.key === 'ArrowDown') {

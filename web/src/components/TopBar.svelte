@@ -4,6 +4,7 @@
   import Avatar from './Avatar.svelte'
   import type { AppInfo, Contact } from '@/lib/types'
   import { MOD_KEY } from '@/lib/format'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     account: Contact
@@ -56,7 +57,7 @@
         type="text"
         bind:value={searchQuery}
         onkeydown={(e) => {
-          if (e.key === 'Escape') {
+          if (e.key === 'Escape' && !isImeComposing(e)) {
             e.preventDefault()
             if (searchQuery) searchQuery = ''
             else inputEl?.blur()
@@ -470,10 +471,15 @@
     }
   }
 
-  @media (max-width: 1040px) {
+  /* The operator hint chips squeeze the input until its placeholder is
+     invisible and the box no longer reads as a search field. */
+  @media (max-width: 1560px) {
     .search-hint {
       display: none;
     }
+  }
+
+  @media (max-width: 1040px) {
     .topbar {
       gap: 12px;
       padding: 0 14px;

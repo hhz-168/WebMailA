@@ -58,6 +58,9 @@ export function apiUrl(path: string): string {
 
 export async function openExternal(url: string): Promise<void> {
   if (!url) return
+  // Defense in depth: callers filter schemes, but a javascript:/data:
+  // URL reaching window.open / the OS opener must never execute.
+  if (!/^(https?:|mailto:)/i.test(url) && !url.startsWith('/')) return
   if (isTauriRuntime()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core')

@@ -34,6 +34,7 @@
   import { MOD_KEY } from '@/lib/format'
   import { api, apiUrl, attachmentUrl, uploadAttachment, uploadUrl } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { isImeComposing } from '@/lib/ime'
   import { isPreviewableAttachment } from '@/lib/attachmentPreview'
   import {
     editorHtmlToMarkdown,
@@ -520,10 +521,10 @@
   }
 
   function handleLinkInputKeydown(event: KeyboardEvent) {
-    if (event.key === 'Enter') {
+    if (event.key === 'Enter' && !isImeComposing(event)) {
       event.preventDefault()
       submitLink()
-    } else if (event.key === 'Escape') {
+    } else if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
       event.stopPropagation()
       closeLinkBar()
@@ -889,6 +890,13 @@
 
   async function requestClose() {
     if (sending || closing) return
+    if (uploading > 0) {
+      // Closing now would save the draft without the in-flight
+      // attachment (and the upload would land in a closed drawer).
+      errorMessage = '附件仍在上傳中，請稍候再關閉'
+      pushToast('附件仍在上傳中，請稍候再關閉', 'info')
+      return
+    }
     if (!sourceMode) syncFromEditor({ mark: false })
     if (autoSaveTimer) {
       clearTimeout(autoSaveTimer)
@@ -927,7 +935,12 @@
     if (draftId) {
       saving = true
       try {
-        await api.bulk([draftId], 'delete')
+        const result = await api.bulk([draftId], 'delete')
+        if (result.updated <= 0 || (result.errors?.length ?? 0) > 0) {
+          // The draft was not actually deleted; closing with a
+          // "discarded" toast would fake success.
+          throw new Error(result.errors?.[0] ?? '草稿未被刪除，請重新整理後再試一次')
+        }
       } catch (err) {
         saving = false
         errorMessage = (err as Error).message || '無法刪除草稿'
@@ -946,6 +959,9 @@
 
   function handleWindowKeydown(event: KeyboardEvent) {
     if (previewAtt || officeTarget) return
+    // Escape/Enter that confirms or cancels an IME composition is
+    // typing, not a command: it must not close the drawer or send.
+    if (isImeComposing(event)) return
     const mod = event.metaKey || event.ctrlKey
     if (mod && event.key === 'Enter') {
       event.preventDefault()

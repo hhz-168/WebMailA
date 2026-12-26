@@ -122,6 +122,18 @@ describe('folder case sensitivity (only INBOX folds case)', () => {
     expect(folderPathExists(folders, 'Work', 'Work', '/')).toBe(false)
   })
 
+  it('settings sync-folder selection keeps Foo and foo distinct', () => {
+    // Mirrors SettingsModal syncFolderSelected/toggleSyncFolder matching.
+    const selected = ['Foo', 'inbox']
+    const checked = (name: string) =>
+      selected.some((f) => folderPathsEqual(f, name, '/'))
+    expect(checked('Foo')).toBe(true)
+    expect(checked('foo')).toBe(false)
+    expect(checked('INBOX')).toBe(true)
+    const afterUncheckFoo = selected.filter((f) => !folderPathsEqual(f, 'Foo', '/'))
+    expect(afterUncheckFoo).toEqual(['inbox'])
+  })
+
   it('menu tree keeps Work and work apart but merges INBOX variants', () => {
     const roots = buildFolderMenuTree([
       folder('Work'),

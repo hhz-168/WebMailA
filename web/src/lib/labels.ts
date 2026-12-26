@@ -33,3 +33,13 @@ export function exactLabel(labels: LabelInfo[], name: string): LabelInfo | null 
   if (!n) return null
   return labels.find((l) => l.name.toLowerCase() === n) ?? null
 }
+
+/**
+ * Label colors land in inline `style` attributes (`--tag-color:${color}`),
+ * so only plain hex colors may pass: anything else (a hand-edited vault /
+ * settings file, a future import) falls back to the default instead of
+ * injecting extra CSS declarations into the row.
+ */
+export function safeLabelColor(color: string | null | undefined): string {
+  return color && /^#[0-9a-fA-F]{3,8}$/.test(color.trim()) ? color.trim() : LABEL_COLORS[0]
+}

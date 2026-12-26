@@ -211,7 +211,7 @@
     } else if (event.key === 'Backspace' && inputValue === '' && recipients.length > 0) {
       event.preventDefault()
       remove(recipients.length - 1)
-    } else if (event.key === 'Escape') {
+    } else if (event.key === 'Escape' && !isImeComposing(event)) {
       if (suggestions.length > 0) {
         event.stopPropagation()
         focused = false

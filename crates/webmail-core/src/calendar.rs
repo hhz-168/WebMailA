@@ -122,6 +122,8 @@ fn unescape_text(value: &str) -> String {
 fn escape_text(value: &str) -> String {
     value
         .replace('\\', "\\\\")
+        .replace("\r\n", "\\n")
+        .replace('\r', "\\n")
         .replace('\n', "\\n")
         .replace(',', "\\,")
         .replace(';', "\\;")
@@ -130,11 +132,30 @@ fn escape_text(value: &str) -> String {
 /// `mailto:ming@example.com` (any case, optional angle brackets) -> email.
 fn mailto_email(value: &str) -> String {
     let v = value.trim().trim_matches(|c| c == '<' || c == '>');
-    let v = v
-        .strip_prefix("mailto:")
-        .or_else(|| v.strip_prefix("MAILTO:"))
-        .unwrap_or(v);
-    v.trim().trim_matches(|c| c == '<' || c == '>').to_string()
+    // Scheme is case-insensitive (MailTo: is legal); a ?subject= query
+    // is not part of the address.
+    let v = match v.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("mailto:") => &v[7..],
+        _ => v,
+    };
+    let v = v.split('?').next().unwrap_or(v);
+    let v = v.trim().trim_matches(|c| c == '<' || c == '>');
+    // Percent-encoded addresses (a%40example.com) decode to the mailbox.
+    let bytes = v.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
 }
 
 /// Convert an iCalendar DATE / DATE-TIME value into the stored ISO form.
@@ -156,7 +177,14 @@ fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
                 .iter()
                 .all(|&(a, b)| v.get(a..b).map(|s| s.bytes().all(|c| c.is_ascii_digit())).unwrap_or(false))
     };
-    if is_date && value.len() == 8 && all_digits(value, &[(0, 8)]) {
+    if is_date && value.len() == 8 && all_digits(value, &[(0, 8)])
+        && chrono::NaiveDate::from_ymd_opt(
+            value[0..4].parse().unwrap_or(0),
+            value[4..6].parse().unwrap_or(0),
+            value[6..8].parse().unwrap_or(0),
+        )
+        .is_some()
+    {
         return (
             format!("{}-{}-{}", &value[0..4], &value[4..6], &value[6..8]),
             None,
@@ -171,6 +199,15 @@ fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
     if core.len() == 15
         && core.as_bytes().get(8) == Some(&b'T')
         && all_digits(core, &[(0, 8), (9, 15)])
+        && chrono::NaiveDate::from_ymd_opt(
+            core[0..4].parse().unwrap_or(0),
+            core[4..6].parse().unwrap_or(0),
+            core[6..8].parse().unwrap_or(0),
+        )
+        .is_some()
+        && core[9..11].parse::<u32>().unwrap_or(99) < 24
+        && core[11..13].parse::<u32>().unwrap_or(99) < 60
+        && core[13..15].parse::<u32>().unwrap_or(99) < 60
     {
         let iso = format!(
             "{}-{}-{}T{}:{}:{}",
@@ -219,14 +256,19 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
         superseded: false,
     };
     let mut in_event = false;
+    // Nested components (VALARM etc.) carry their own DESCRIPTION /
+    // SUMMARY-like properties that must not overwrite the event's.
+    let mut sub_depth = 0usize;
     for prop in &props {
         match prop.name.as_str() {
-            "BEGIN" if prop.value.eq_ignore_ascii_case("VEVENT") => in_event = true,
+            "BEGIN" if prop.value.eq_ignore_ascii_case("VEVENT") && !in_event => in_event = true,
+            "BEGIN" if in_event => sub_depth += 1,
+            "END" if sub_depth > 0 => sub_depth -= 1,
             "END" if prop.value.eq_ignore_ascii_case("VEVENT") => break,
             "METHOD" if invite.method.is_empty() => {
                 invite.method = prop.value.trim().to_ascii_uppercase();
             }
-            _ if !in_event => {}
+            _ if !in_event || sub_depth > 0 => {}
             "UID" => invite.uid = prop.value.trim().to_string(),
             "SEQUENCE" => invite.sequence = prop.value.trim().parse().unwrap_or(0),
             "SUMMARY" => invite.summary = unescape_text(prop.value.trim()),
@@ -309,7 +351,7 @@ pub fn build_rsvp_ics(invite: &CalendarInvite, me: &Contact, partstat: &str) -> 
         "VERSION:2.0".to_string(),
         "METHOD:REPLY".to_string(),
         "BEGIN:VEVENT".to_string(),
-        format!("UID:{}", invite.uid),
+        format!("UID:{}", invite.uid.chars().filter(|c| !c.is_control()).collect::<String>()),
         format!("SEQUENCE:{}", invite.sequence),
         format!("DTSTAMP:{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
     ];
@@ -328,12 +370,12 @@ pub fn build_rsvp_ics(invite: &CalendarInvite, me: &Contact, partstat: &str) -> 
         } else {
             lines.push(format!(
                 "ORGANIZER;CN={}:mailto:{}",
-                org.name.trim().replace(['"', ';', ':', ','], " "),
+                org.name.trim().chars().map(|c| if c.is_control() || matches!(c, '"' | ';' | ':' | ',') { ' ' } else { c }).collect::<String>(),
                 org.email
             ));
         }
     }
-    let cn = me.name.trim().replace(['"', ';', ':', ','], " ");
+    let cn: String = me.name.trim().chars().map(|c| if c.is_control() || matches!(c, '"' | ';' | ':' | ',') { ' ' } else { c }).collect();
     if cn.is_empty() {
         lines.push(format!(
             "ATTENDEE;PARTSTAT={partstat}:mailto:{}",
@@ -468,4 +510,21 @@ END:VCALENDAR\r\n";
         assert_eq!(back.attendees[0].partstat, "ACCEPTED");
         assert_eq!(back.organizer.unwrap().email, "hua.li@webmaila.test");
     }
+
+    #[test]
+    fn valarm_description_does_not_overwrite_event_and_mailto_case() {
+        let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:evt-alarm\nDTSTART:20261225T100000Z\nSUMMARY:會議\nDESCRIPTION:活動說明\nORGANIZER;CN=Org:MailTo:org@example.com?subject=x\nBEGIN:VALARM\nTRIGGER:-PT15M\nDESCRIPTION:提醒文字\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.description, "活動說明");
+        assert_eq!(inv.organizer.unwrap().email, "org@example.com");
+    }
+
+
+    #[test]
+    fn invalid_datetime_is_not_fabricated_into_iso() {
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:evt-bad\nDTSTART:20261340T256060Z\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.dtstart, "20261340T256060Z");
+    }
+
 }

@@ -605,6 +605,21 @@ fn parse_sync_state(raw: &[u8]) -> Option<SyncState> {
     })
 }
 
+/// Identity the incremental cursors belong to. Email alone is not
+/// enough: pointing the same address at a different server/port (or a
+/// different login) must not reuse UID cursors, or incremental sync
+/// would skip mail and reconciliation would strip locations.
+fn sync_account_key(settings: &AccountSettings) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        settings.email.trim().to_ascii_lowercase(),
+        settings.login_username().to_ascii_lowercase(),
+        settings.imap_host.trim().to_ascii_lowercase(),
+        settings.imap_port,
+        settings.imap_security
+    )
+}
+
 fn load_sync_state(store: &Store, account: &str) -> SyncState {
     let loaded = std::fs::read(sync_state_path(store))
         .ok()
@@ -672,23 +687,34 @@ pub fn sync_folders(
     settings: &AccountSettings,
     only: Option<&[String]>,
 ) -> Result<SyncReport, String> {
-    let account = settings.email.trim().to_ascii_lowercase();
+    let account = sync_account_key(settings);
     let limit = settings.sync_limit.clamp(1, 1000);
     let targets: Vec<String> = match only {
         Some(folders) => folders.to_vec(),
         None => settings.sync_folders(),
     };
+    if targets.is_empty() {
+        return Err("沒有指定要同步的資料夾".to_string());
+    }
     let mut session = connect_imap(settings)?;
 
     // Refresh folder defs (special-use mapping for local views + moves).
     // Discovery failure is non-fatal: fall back to stored defs / guessing.
+    let mut discovery_error: Option<String> = None;
     let defs: Vec<ServerFolderDef> = match list_folders_on_session_counts(&mut session, settings, false) {
         Ok(folders) => {
             let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
-            let _ = store.save_server_folders(defs.clone());
+            if let Err(e) = store.save_server_folders(defs.clone()) {
+                discovery_error = Some(format!("儲存伺服器資料夾定義失敗：{e}"));
+            }
             defs
         }
-        Err(_) => store.server_folders(),
+        Err(e) => {
+            discovery_error = Some(format!(
+                "探索伺服器資料夾失敗，本次使用先前儲存的定義：{e}"
+            ));
+            store.server_folders()
+        }
     };
     // Resolve a checked folder (possibly user-typed UTF-8) to the
     // server's canonical protocol name (modified UTF-7 from LIST).
@@ -751,11 +777,15 @@ pub fn sync_folders(
     if !flush_failed {
         let fetch_entries = |session: &mut imap::Session<imap::Connection>,
                              reports: &mut Vec<FolderSyncReport>|
-         -> Vec<ServerFlagEntry> {
+         -> (Vec<ServerFlagEntry>, Vec<String>) {
             let mut entries = Vec::new();
+            let mut ok_folders = Vec::new();
             for (idx, folder, uid_validity) in synced_folders.iter() {
                 match fetch_folder_flags(store, session, folder, *uid_validity) {
-                    Ok(mut folder_entries) => entries.append(&mut folder_entries),
+                    Ok(mut folder_entries) => {
+                        entries.append(&mut folder_entries);
+                        ok_folders.push(folder.clone());
+                    }
                     Err(message) => {
                         if let Some(report) = reports.get_mut(*idx) {
                             report.errors.push(message);
@@ -763,24 +793,29 @@ pub fn sync_folders(
                     }
                 }
             }
-            entries
+            (entries, ok_folders)
         };
-        let mut entries = fetch_entries(&mut session, &mut reports);
+        let (mut entries, flag_ok_folders) = fetch_entries(&mut session, &mut reports);
 
         // One-time migration: push pre-existing local read/star/label
         // state up (union only) before server flags become authoritative,
         // so labels applied before keyword sync existed are not wiped.
-        if !store.flags_migrated() {
+        // Server labels may only become authoritative once the one-time
+        // migration actually pushed local state up; if migration failed,
+        // applying server flags authoritatively would strip local labels.
+        let mut migration_ok = store.flags_migrated();
+        if !migration_ok {
             let include_labels = label_sync_supported != Some(false);
             match store.queue_flag_migration(&entries, include_labels) {
                 Ok(_) => {
                     let migration_flush = push_flag_ops_on_session(store, &mut session);
                     if migration_flush.errors.is_empty() {
-                        let covered: Vec<String> =
-                            synced_folders.iter().map(|(_, f, _)| f.clone()).collect();
-                        let _ = store.mark_flags_migrated(&covered, &settings.sync_folders());
+                        migration_ok = true;
+                        // Only folders whose flags were actually read
+                        // count as migration-covered.
+                        let _ = store.mark_flags_migrated(&flag_ok_folders, &settings.sync_folders());
                         // Server state changed under us; re-read flags.
-                        entries = fetch_entries(&mut session, &mut reports);
+                        entries = fetch_entries(&mut session, &mut reports).0;
                     } else if let Some(report) = reports.first_mut() {
                         report.errors.extend(migration_flush.errors);
                     }
@@ -793,7 +828,7 @@ pub fn sync_folders(
             }
         }
 
-        let authoritative = store.label_sync_supported() != Some(false);
+        let authoritative = store.label_sync_supported() != Some(false) && migration_ok;
         match store.apply_server_flags(&entries, authoritative) {
             Ok(applied) => {
                 if let Some(report) = reports.first_mut() {
@@ -839,6 +874,11 @@ pub fn sync_folders(
     }
 
     let _ = session.logout();
+    if let Some(message) = discovery_error {
+        if let Some(report) = reports.first_mut() {
+            report.errors.push(message);
+        }
+    }
     let mut report = SyncReport::aggregate(reports);
     report.label_sync_supported = store.label_sync_supported();
     Ok(report)
@@ -1561,9 +1601,12 @@ fn resolve_target_folder(
     if target == "inbox" {
         return Ok("INBOX".to_string());
     }
+    if !matches!(target, "archive" | "trash" | "junk" | "sent" | "drafts") {
+        return Err(format!("不支援的移動目標：{target}"));
+    }
     if let Some(def) = defs
         .iter()
-        .find(|d| d.special_use.as_deref() == Some(target))
+        .find(|d| d.special_use.as_deref() == Some(target) && d.selectable)
     {
         return Ok(def.name.clone());
     }
@@ -1721,8 +1764,15 @@ fn move_one_on_server(
             None => Vec::new(),
         };
         if uids.is_empty() {
+            // Header scan is a substring match (References etc. count);
+            // verify the Message-ID before trusting the UID.
             if let Some(found) = scan_folder_for_message_id(session, mid) {
-                uids.push(found);
+                if fetch_uid_raw(session, found)
+                    .map(|raw| raw_message_id_matches(&raw, mid))
+                    .unwrap_or(false)
+                {
+                    uids.push(found);
+                }
             }
         }
         uids.into_iter().max()
@@ -1891,7 +1941,7 @@ fn advance_sync_state_past_move(
     let (Some(uid), Some(validity)) = (location.uid, location.uid_validity) else {
         return false;
     };
-    if uid != max_before + 1 {
+    if max_before.checked_add(1) != Some(uid) {
         return false;
     }
     // The same folder may appear under both its display name and its
@@ -1948,10 +1998,10 @@ pub fn note_moved_location(
     else {
         return;
     };
-    if uid != max_before + 1 {
+    if max_before.checked_add(1) != Some(uid) {
         return;
     }
-    let account = settings.email.trim().to_ascii_lowercase();
+    let account = sync_account_key(settings);
     let mut state = load_sync_state(store, &account);
     if advance_sync_state_past_move(&mut state, location, max_before) {
         state.updated_at = Utc::now().to_rfc3339();
@@ -2010,7 +2060,7 @@ fn rewrite_sync_state(
     new_display: Option<&str>,
     delimiter: &str,
 ) {
-    let account = settings.email.trim().to_ascii_lowercase();
+    let account = sync_account_key(settings);
     let mut state = load_sync_state(store, &account);
     let mut folders = std::collections::HashMap::new();
     for (name, value) in state.folders.drain() {
@@ -2067,12 +2117,20 @@ pub fn create_server_folder(
         return Err(message);
     }
     // Refresh defs from the server so the sidebar tree is authoritative.
-    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
+    // The folder already exists at this point: a refresh failure is a
+    // warning, not a reason to report the create as failed.
+    let (folders, refresh_warning) =
+        match list_folders_on_session_counts(&mut session, settings, false) {
+            Ok(folders) => (folders, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
     let _ = session.logout();
-    let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
-    store
-        .save_server_folders(defs)
-        .map_err(|e| e.to_string())?;
+    if refresh_warning.is_none() {
+        let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
+        store
+            .save_server_folders(defs)
+            .map_err(|e| e.to_string())?;
+    }
     let def = find_folder(&folders, &display_path);
     let wire_name = def.map(|f| f.name.clone()).unwrap_or(wire);
     let local_id = def
@@ -2084,7 +2142,12 @@ pub fn create_server_folder(
         local_id,
         added_to_sync,
         removed_emails: 0,
-        message: format!("已建立資料夾「{display_path}」並加入同步"),
+        message: match &refresh_warning {
+            Some(e) => format!(
+                "已建立資料夾「{display_path}」並加入同步（重新整理資料夾清單失敗：{e}）"
+            ),
+            None => format!("已建立資料夾「{display_path}」並加入同步"),
+        },
     })
 }
 
@@ -2155,9 +2218,15 @@ pub fn rename_server_folder(
         let _ = session.logout();
         return Err(message);
     }
-    let folders = list_folders_on_session_counts(&mut session, settings, false)?;
+    let (folders, refresh_warning) =
+        match list_folders_on_session_counts(&mut session, settings, false) {
+            Ok(folders) => (folders, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
     let _ = session.logout();
-    // Local bookkeeping follows the new prefix.
+    // Local bookkeeping follows the new prefix (the rename already
+    // happened on the server, so it must follow even if re-listing
+    // failed).
     store
         .rename_sync_folder_prefix(old_display, &new_display, &delimiter)
         .map_err(|e| e.to_string())?;
@@ -2165,10 +2234,12 @@ pub fn rename_server_folder(
     store
         .rename_folder_paths(old_display, &new_display, &delimiter)
         .map_err(|e| e.to_string())?;
-    let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
-    store
-        .save_server_folders(defs)
-        .map_err(|e| e.to_string())?;
+    if refresh_warning.is_none() {
+        let defs: Vec<ServerFolderDef> = folders.iter().map(|f| f.def()).collect();
+        store
+            .save_server_folders(defs)
+            .map_err(|e| e.to_string())?;
+    }
     let local_id = find_folder(&folders, &new_display)
         .map(|f| f.local_id.clone())
         .unwrap_or_else(|| format!("imap:{new_display}"));
@@ -2177,7 +2248,12 @@ pub fn rename_server_folder(
         local_id,
         added_to_sync: false,
         removed_emails: 0,
-        message: format!("資料夾已改為「{new_display}」，子資料夾與郵件位置已跟著更新"),
+        message: match &refresh_warning {
+            Some(e) => format!(
+                "資料夾已改為「{new_display}」，子資料夾與郵件位置已跟著更新（重新整理資料夾清單失敗：{e}）"
+            ),
+            None => format!("資料夾已改為「{new_display}」，子資料夾與郵件位置已跟著更新"),
+        },
     })
 }
 
@@ -2812,6 +2888,9 @@ fn scan_folder_for_message_id(
     message_id: &str,
 ) -> Option<u32> {
     let needle = normalize_message_id(message_id).to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
     let mut uids: Vec<u32> = session.uid_search("ALL").ok()?.into_iter().collect();
     uids.sort_unstable_by(|a, b| b.cmp(a));
     for chunk in uids.chunks(100) {
@@ -2919,7 +2998,13 @@ fn fetch_raw_eml_inner(
                     // Guard against a UID that now points at a different message.
                     let id_ok = message_id.map(|mid| raw_message_id_matches(&bytes, mid)).unwrap_or(true);
                     if id_ok {
-                        let sha256 = verify_raw_hash(email.raw_sha256.as_deref(), &bytes)?;
+                        // A hash mismatch on this copy may just mean a
+                        // different copy of the same Message-ID; keep
+                        // looking instead of failing outright.
+                        let Ok(sha256) = verify_raw_hash(email.raw_sha256.as_deref(), &bytes)
+                        else {
+                            continue;
+                        };
                         let (calendar, auth) = parse_calendar_auth(&bytes);
                         return Ok(RawEml {
                             size: bytes.len() as u64,
@@ -2993,7 +3078,9 @@ fn fetch_raw_eml_inner(
             if !raw_message_id_matches(&bytes, message_id) {
                 continue;
             }
-            let sha256 = verify_raw_hash(email.raw_sha256.as_deref(), &bytes)?;
+            let Ok(sha256) = verify_raw_hash(email.raw_sha256.as_deref(), &bytes) else {
+                continue;
+            };
             let (calendar, auth) = parse_calendar_auth(&bytes);
             return Ok(RawEml {
                 size: bytes.len() as u64,
@@ -3040,11 +3127,19 @@ fn build_smtp_transport(settings: &AccountSettings) -> Result<SmtpTransport, Str
 pub fn test_smtp(settings: &AccountSettings) -> Result<String, String> {
     let transport = build_smtp_transport(settings)?;
     match transport.test_connection() {
-        Ok(true) => Ok(format!(
-            "SMTP 連線與認證成功（{}:{}）",
-            settings.smtp_host.trim(),
-            settings.smtp_port
-        )),
+        Ok(true) => Ok(if settings.password.is_empty() {
+            format!(
+                "SMTP 連線成功（未提供密碼，未認證）（{}:{}）",
+                settings.smtp_host.trim(),
+                settings.smtp_port
+            )
+        } else {
+            format!(
+                "SMTP 連線與認證成功（{}:{}）",
+                settings.smtp_host.trim(),
+                settings.smtp_port
+            )
+        }),
         Ok(false) => Err("SMTP 伺服器有回應，但連線測試未通過".to_string()),
         Err(e) => Err(format!("SMTP 連線失敗：{e}。{IMAP_TIMEOUT_NOTE}")),
     }
@@ -3088,32 +3183,32 @@ pub fn send_via_smtp_calendar(
         .from(Mailbox::new(from_name, from_address))
         .subject(email.subject.clone());
 
-    if let Some(id) = &email.message_id {
-        let id = normalize_message_id(id);
-        if !id.is_empty() {
-            builder = builder.message_id(Some(format!("<{id}>")));
+    // Message-IDs come from untrusted mail (In-Reply-To); only emit
+    // them when they are a single whitespace/control-free token.
+    let safe_id = |raw: &str| -> Option<String> {
+        let id = normalize_message_id(raw);
+        if id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            None
+        } else {
+            Some(id)
         }
+    };
+    if let Some(id) = email.message_id.as_deref().and_then(safe_id) {
+        builder = builder.message_id(Some(format!("<{id}>")));
     }
-    if let Some(parent) = in_reply_to {
-        let parent = normalize_message_id(parent);
-        if !parent.is_empty() {
-            builder = builder.in_reply_to(format!("<{parent}>"));
-        }
+    if let Some(parent) = in_reply_to.and_then(safe_id) {
+        builder = builder.in_reply_to(format!("<{parent}>"));
     }
+    // Never silently drop a recipient the address parser rejects:
+    // sending to a subset while reporting success is data loss.
     for c in &email.to {
-        if let Some(mb) = contact_to_mailbox(c) {
-            builder = builder.to(mb);
-        }
+        builder = builder.to(contact_to_mailbox(c)?);
     }
     for c in &email.cc {
-        if let Some(mb) = contact_to_mailbox(c) {
-            builder = builder.cc(mb);
-        }
+        builder = builder.cc(contact_to_mailbox(c)?);
     }
     for c in &email.bcc {
-        if let Some(mb) = contact_to_mailbox(c) {
-            builder = builder.bcc(mb);
-        }
+        builder = builder.bcc(contact_to_mailbox(c)?);
     }
 
     let plain = if email.body_md.trim().is_empty() {
@@ -3203,11 +3298,20 @@ pub fn send_via_smtp_calendar(
         .map_err(|e| format!("SMTP 寄送失敗：{e}"))
 }
 
-fn contact_to_mailbox(c: &Contact) -> Option<Mailbox> {
-    let address: lettre::Address = c.email.trim().parse().ok()?;
-    let name = c.name.trim();
-    let name = if name.is_empty() { None } else { Some(name.to_string()) };
-    Some(Mailbox::new(name, address))
+fn contact_to_mailbox(c: &Contact) -> Result<Mailbox, String> {
+    let address: lettre::Address = c
+        .email
+        .trim()
+        .parse()
+        .map_err(|_| format!("收件人電子郵件格式無效：{}，已取消寄送", c.email.trim()))?;
+    let name: String = c
+        .name
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let name = if name.trim().is_empty() { None } else { Some(name) };
+    Ok(Mailbox::new(name, address))
 }
 
 /// Render outgoing Markdown into a clean, mail-client friendly HTML body.
@@ -3630,4 +3734,64 @@ JVBERi0xLjQ=\r\n\
         assert!(!advance_sync_state_past_move(&mut state, &loc2, 4));
         assert!(state.folders.values().all(|f| f.last_uid == 4));
     }
+
+    #[test]
+    fn probe_smtp_invalid_recipient_not_silently_dropped() {
+        let mut settings = AccountSettings::default();
+        settings.smtp_host = "127.0.0.1".into();
+        settings.smtp_port = 1;
+        settings.smtp_security = "none".into();
+        settings.email = "ming@example.com".into();
+        let email = Email {
+            id: "m-x".into(), thread_id: "t-x".into(), folder: "sent".into(),
+            from: Contact::new("Ming", "ming@example.com"),
+            to: vec![
+                Contact::new("", "ok@example.com"),
+                Contact::new("", "a..b@example.com"),
+            ],
+            cc: vec![], bcc: vec![], subject: "x".into(), snippet: String::new(),
+            date: Utc::now(), read: true, starred: false, important: false,
+            labels: vec![], attachments: vec![], category: "primary".into(),
+            cover: None, message_id: Some("x@example.com".into()),
+            imap_uid: None, uid_validity: None, imap_folder: None,
+            imap_locations: vec![], remote_deleted: false,
+            raw_sha256: None, raw_size: None, calendar: None, auth: None,
+            body_md: "hi".into(),
+        };
+        let err = send_via_smtp(&settings, &email, None, &[]).unwrap_err();
+        assert!(err.contains("a..b@example.com"), "{err}");
+    }
+
+    #[test]
+    fn probe_advance_past_move_max_uid_no_overflow() {
+        let mut state = SyncState {
+            account: "a".into(),
+            folders: std::collections::HashMap::new(),
+            updated_at: String::new(),
+        };
+        let loc = ImapLocation {
+            folder: "INBOX".into(), uid: Some(u32::MAX), uid_validity: Some(1),
+        };
+        assert!(!advance_sync_state_past_move(&mut state, &loc, u32::MAX));
+    }
+
+
+    #[test]
+    fn sync_account_key_includes_server_identity() {
+        let mut a = AccountSettings::default();
+        a.email = "ming@example.com".into();
+        a.username = "ming@example.com".into();
+        a.imap_host = "imap.example.com".into();
+        let base = sync_account_key(&a);
+        let mut b = a.clone();
+        b.imap_port = 1143;
+        assert_ne!(base, sync_account_key(&b));
+        let mut c = a.clone();
+        c.imap_host = "other.example.com".into();
+        assert_ne!(base, sync_account_key(&c));
+        let mut d = a.clone();
+        d.username = "other@example.com".into();
+        assert_ne!(base, sync_account_key(&d));
+    }
+
 }

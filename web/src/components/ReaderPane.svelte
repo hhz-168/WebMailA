@@ -47,7 +47,9 @@
   } from '@/lib/format'
   import { api, copyText } from '@/lib/api'
   import { threadQuickActions } from '@/lib/actions'
+  import { safeLabelColor } from '@/lib/labels'
   import { pushToast } from '@/lib/toast.svelte'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     thread: ThreadDetail | null
@@ -720,8 +722,8 @@
             {#if summary}
               {#each summary.labels as lid (lid)}
                 {@const lm = labelMeta(lid)}
-                <span class="subject-label" style={`--tag-color:${lm.color}`} title={`標籤：${lm.name}`}>
-                  <span class="subject-label-dot" style:background={lm.color}></span>
+                <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={`標籤：${lm.name}`}>
+                  <span class="subject-label-dot" style:background={safeLabelColor(lm.color)}></span>
                   {lm.name}
                   <button
                     type="button"
@@ -1087,9 +1089,10 @@
     <div
       class="forward-overlay"
       role="presentation"
+      data-shortcut-shield
       onclick={() => !forwardBusy && (forwardTarget = null)}
       onkeydowncapture={(e) => {
-        if (e.key === 'Escape' && !forwardBusy) {
+        if (e.key === 'Escape' && !forwardBusy && !isImeComposing(e)) {
           e.preventDefault()
           e.stopPropagation()
           forwardTarget = null
@@ -1102,7 +1105,19 @@
         aria-modal="true"
         aria-label="轉寄原始郵件"
         onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => e.key === 'Escape' && !forwardBusy && (forwardTarget = null)}
+        onkeydown={(e) => {
+          if (e.key === 'Escape' && !forwardBusy && !isImeComposing(e)) forwardTarget = null
+          // Enter in the recipient fields submits, like other dialogs;
+          // the note textarea keeps Enter for newlines.
+          if (
+            e.key === 'Enter' &&
+            !isImeComposing(e) &&
+            (e.target as HTMLElement)?.tagName === 'INPUT'
+          ) {
+            e.preventDefault()
+            void submitForwardOriginal()
+          }
+        }}
         tabindex="-1"
       >
         <h3>轉寄原始郵件</h3>

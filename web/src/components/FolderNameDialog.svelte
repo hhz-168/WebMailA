@@ -48,7 +48,7 @@
 
   $effect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
         event.preventDefault()
         event.stopPropagation()
         if (!busy) onClose()

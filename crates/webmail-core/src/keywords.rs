@@ -33,14 +33,12 @@ pub const KEYWORD_PREFIX: &str = "$wma1-";
 
 /// Encode a label name + `#RRGGBB` color as an IMAP keyword.
 pub fn encode_label_keyword(name: &str, color: &str) -> String {
-    let hex: String = color
-        .trim()
-        .trim_start_matches('#')
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let hex = if hex.len() == 6 { hex } else { "1e5b48".to_string() };
+    let raw = color.trim().trim_start_matches('#');
+    let hex = if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        raw.to_ascii_lowercase()
+    } else {
+        "1e5b48".to_string()
+    };
     format!("{KEYWORD_PREFIX}{}-{hex}", base32_encode(name.trim().as_bytes()))
 }
 
@@ -156,6 +154,16 @@ fn base32_decode(input: &str) -> Option<Vec<u8>> {
             8 => 5,
             _ => return None,
         };
+        // Reject non-canonical encodings: padding bits in the final
+        // char of a short chunk must be zero, or two different keywords
+        // would decode to the same label name.
+        let unused_bits = chunk.len() * 5 - bytes * 8;
+        if unused_bits > 0 {
+            let last = chunk[chunk.len() - 1];
+            if last & ((1u64 << unused_bits) - 1) != 0 {
+                return None;
+            }
+        }
         let mut acc: u64 = 0;
         for (i, v) in chunk.iter().enumerate() {
             acc |= v << (35 - 5 * i);
@@ -249,4 +257,20 @@ mod tests {
         let kw = encode_label_keyword("測試", "not-a-color");
         assert_eq!(decode_label_keyword(&kw).unwrap().1, "#1E5B48");
     }
+
+    #[test]
+    fn noncanonical_base32_alias_is_rejected() {
+        // "a" encodes to a 2-char payload whose last char carries 2
+        // padding bits; flipping them must not decode to the same label.
+        let kw = encode_label_keyword("a", "#FF0000");
+        let payload_start = KEYWORD_PREFIX.len();
+        let mut alias = kw.clone().into_bytes();
+        // last payload char is 8 chars before the end (-rrggbb = 7)
+        let pos = alias.len() - 8;
+        alias[pos] += 1; // flip a padding bit only
+        let alias = String::from_utf8(alias).unwrap();
+        assert_ne!(alias, kw);
+        assert_eq!(decode_label_keyword(&alias), None, "{alias} vs {kw} at {payload_start}");
+    }
+
 }

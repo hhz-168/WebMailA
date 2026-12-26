@@ -184,6 +184,39 @@ impl AccountSettings {
                 return Err("請填寫有效的電子郵件地址".to_string());
             }
         }
+        if let Some(limit) = update.sync_limit {
+            if limit == 0 || limit > MAX_SYNC_LIMIT {
+                return Err(format!("同步封數上限必須介於 1 與 {MAX_SYNC_LIMIT} 之間"));
+            }
+        }
+        for (host, label) in [(&update.imap_host, "IMAP"), (&update.smtp_host, "SMTP")] {
+            if let Some(host) = host {
+                if !host.trim().is_empty() && !is_valid_host(host.trim()) {
+                    return Err(format!("{label} 伺服器位址無效：{}", host.trim()));
+                }
+            }
+        }
+        for (value, label) in [
+            (&update.name, "顯示名稱"),
+            (&update.username, "登入帳號"),
+            (&update.imap_folder, "IMAP 資料夾"),
+        ] {
+            if let Some(value) = value {
+                if value.chars().any(|c| c.is_control()) {
+                    return Err(format!("{label}不能包含控制字元"));
+                }
+            }
+        }
+        if let Some(username) = &update.username {
+            if username.trim().chars().any(|c| c.is_whitespace()) {
+                return Err("登入帳號不能包含空白".to_string());
+            }
+        }
+        if let Some(folders) = &update.imap_folders {
+            if folders.iter().any(|name| name.chars().any(|c| c.is_control())) {
+                return Err("同步資料夾名稱不能包含控制字元".to_string());
+            }
+        }
         let mut next = self.clone();
         if let Some(v) = &update.name {
             next.name = v.clone();
@@ -251,20 +284,61 @@ pub fn is_valid_email_address(value: &str) -> bool {
         return false;
     }
     let (local, domain) = value.split_once('@').unwrap();
-    !local.is_empty()
+    value.len() <= 254
+        && !local.is_empty()
+        && local.len() <= 64
         && !domain.is_empty()
+        && domain.len() <= 253
         && !local.starts_with('.')
         && !local.ends_with('.')
+        && !local.contains("..")
         && !domain.starts_with('.')
         && !domain.ends_with('.')
-        && !domain.starts_with('-')
-        && !domain.ends_with('-')
-        && domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        && local
-            .chars()
-            .all(|c| !matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | ',' | ';' | ':'))
+        && !domain.contains("..")
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && local.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '/' | '='
+                        | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~'
+                )
+        })
+}
+
+/// A bare hostname / IPv4 / IPv6 literal for IMAP/SMTP connection.
+/// Schemes, userinfo, paths and host:port forms are rejected instead of
+/// being handed to the resolver/TLS layer to misinterpret.
+pub fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if inner.contains(':') {
+        // IPv6 literal (bracketed or bare): hex groups and colons only.
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.starts_with('[') || host.contains(['@', '/', '\\', '?', '#']) {
+        return false;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 /// Accept the canonical modes plus the aliases `normalize_security` maps;
@@ -341,7 +415,7 @@ impl From<&AccountSettings> for PublicSettings {
 /// (partial update), never "reset to the factory default". The settings UI
 /// still sends the full form; API clients may send a subset.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsUpdate {
     pub name: Option<String>,
     pub email: Option<String>,
@@ -446,4 +520,21 @@ mod tests {
         assert!(!is_valid_email_address("ming wang@example.com"));
         assert!(!is_valid_email_address("ming@example.com\n"));
     }
+
+    #[test]
+    fn probe_invalid_host_sync_limit_and_unknown_field() {
+        for json in [
+            r#"{"syncLimit":0}"#,
+            r#"{"imapHost":"imap.example.com:993"}"#,
+            r#"{"imapHost":"https://imap.example.com"}"#,
+            r#"{"smtpHost":"smtp example.com"}"#,
+            r#"{"email":"a..b@example.com"}"#,
+            r#"{"email":"a@exa_mple.com"}"#,
+        ] {
+            let update: SettingsUpdate = serde_json::from_str(json).unwrap();
+            assert!(stored().apply_update(&update).is_err(), "{json}");
+        }
+        assert!(serde_json::from_str::<SettingsUpdate>(r#"{"imapHostt":"x"}"#).is_err());
+    }
+
 }

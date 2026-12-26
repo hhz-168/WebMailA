@@ -31,7 +31,7 @@ pub struct LabelDef {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LabelRequest {
     pub name: String,
     #[serde(default)]
@@ -775,18 +775,21 @@ pub struct BulkResult {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SendRequest {
+    /// `None` (field absent) falls back to the draft/reply target;
+    /// `Some(vec![])` is an explicit empty list and must NOT resurrect
+    /// draft cc/bcc the user cleared.
     #[serde(default)]
-    pub to: Vec<String>,
+    pub to: Option<Vec<String>>,
     #[serde(default)]
-    pub cc: Vec<String>,
+    pub cc: Option<Vec<String>>,
     #[serde(default)]
-    pub bcc: Vec<String>,
+    pub bcc: Option<Vec<String>>,
     #[serde(default)]
-    pub subject: String,
+    pub subject: Option<String>,
     #[serde(default)]
-    pub body_md: String,
+    pub body_md: Option<String>,
     #[serde(default)]
     pub reply_to_thread_id: Option<String>,
     #[serde(default)]
@@ -800,7 +803,7 @@ pub struct SendRequest {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DraftRequest {
     #[serde(default)]
     pub id: Option<String>,
@@ -828,7 +831,7 @@ pub struct DraftRequest {
 /// Create a server folder. `parent_path` is the display path of the parent
 /// (None/empty = root); `name` is one leaf segment.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FolderCreateRequest {
     #[serde(default)]
     pub parent_path: Option<String>,
@@ -838,14 +841,14 @@ pub struct FolderCreateRequest {
 /// Rename and/or re-parent a server folder: display paths, whole subtree
 /// follows (IMAP RENAME).
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FolderRenameRequest {
     pub path: String,
     pub new_path: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FolderDeleteRequest {
     pub path: String,
 }
@@ -855,7 +858,7 @@ pub struct FolderDeleteRequest {
 /// imap:…) disambiguates special views and lets the server create a
 /// missing special folder (e.g. Archive) like the fixed move actions do.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MoveToFolderRequest {
     pub ids: Vec<String>,
     #[serde(default)]

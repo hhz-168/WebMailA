@@ -73,8 +73,18 @@ fn try_lock_unpoison<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 /// returns `Unexpected Response: MailboxData(List { ... })`. That is a
 /// folder-list change notice, not a connection failure: reconnect
 /// immediately without recording an error or growing the backoff.
-fn idle_error_is_folder_list_notice(message: &str) -> bool {
-    message.contains("MailboxData(List")
+/// Folder names are attacker/user-controlled and appear inside the error
+/// message; strip the known prefix for this folder before classifying,
+/// so a folder named like the notice cannot turn every failure into an
+/// immediate-reconnect loop with no backoff.
+fn idle_error_is_folder_list_notice_for(message: &str, folder: Option<&str>) -> bool {
+    let body = match folder {
+        Some(folder) => message
+            .strip_prefix(&format!("IMAP IDLE 等待失敗（{folder}）："))
+            .unwrap_or(message),
+        None => message,
+    };
+    body.contains("MailboxData(List")
 }
 
 /// Servers rate-limit connection churn (Stalwart LIMIT response). Folder create/rename/delete makes
@@ -91,7 +101,13 @@ fn rate_limit_retry_after(message: &str) -> Option<Duration> {
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
-    digits.parse::<u64>().ok().map(Duration::from_secs)
+    // Cap the server hint: an absurd value must not park the watcher
+    // for years (epoch changes still interrupt the sleep, but a plain
+    // rate limit should recover on its own).
+    digits
+        .parse::<u64>()
+        .ok()
+        .map(|secs| Duration::from_secs(secs.min(600)))
 }
 
 fn idle_response_triggers_sync(response: &UnsolicitedResponse) -> bool {
@@ -422,15 +438,20 @@ impl SyncCoordinator {
             return;
         }
         let coordinator = self.clone();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("webmaila-imap-supervisor".to_string())
             .spawn(move || supervisor_loop(&coordinator, &store))
-            .ok();
+            .is_err()
+        {
+            // Allow a later start() to retry instead of wedging forever.
+            self.started.store(false, Ordering::SeqCst);
+            self.record_error(None, "無法啟動 IMAP 同步監督執行緒");
+        }
     }
 }
 
 /// The subset of settings that decides where/how watchers connect.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 struct WatchKey {
     auto_sync: bool,
     host: String,
@@ -440,6 +461,21 @@ struct WatchKey {
     username: String,
     password: String,
     sync_limit: u32,
+}
+
+impl std::fmt::Debug for WatchKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchKey")
+            .field("auto_sync", &self.auto_sync)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("folders", &self.folders)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("sync_limit", &self.sync_limit)
+            .finish()
+    }
 }
 
 impl From<&AccountSettings> for WatchKey {
@@ -455,6 +491,15 @@ impl From<&AccountSettings> for WatchKey {
             sync_limit: s.sync_limit,
         }
     }
+}
+
+/// True when the settings a watcher session started with are still the
+/// stored settings. The supervisor debounces respawns for 2s after a
+/// settings change; without this check a watcher waking in that window
+/// would sync the OLD account (old host/password/folders) into the
+/// vault after the user already switched accounts.
+fn settings_still_current(session_settings: &AccountSettings, store: &Store) -> bool {
+    WatchKey::from(session_settings) == WatchKey::from(&store.settings())
 }
 
 fn next_backoff(current: Duration) -> Duration {
@@ -537,6 +582,17 @@ fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], e
             return;
         }
         let settings = store.settings();
+        if !settings.auto_sync
+            || !settings.imap_configured()
+            || folders.iter().any(|folder| {
+                !settings
+                    .sync_folders()
+                    .iter()
+                    .any(|checked| folder_names_equal(checked, folder))
+            })
+        {
+            return;
+        }
         for folder in folders {
             coordinator.set_folder_state(folder, "polling");
         }
@@ -569,7 +625,7 @@ fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, 
         coordinator.set_folder_state(folder, "connecting");
         match run_idle_session(coordinator, store, &settings, folder, epoch, &mut backoff) {
             Ok(()) => return, // epoch changed
-            Err(message) if idle_error_is_folder_list_notice(&message) => {
+            Err(message) if idle_error_is_folder_list_notice_for(&message, Some(folder)) => {
                 // Folder created/renamed/deleted somewhere: the wait was
                 // interrupted by a LIST notice. Reconnect right away (the
                 // new session catch-up syncs) instead of backing off and
@@ -630,6 +686,9 @@ fn run_idle_session(
     epoch: u64,
     backoff: &mut Duration,
 ) -> Result<(), String> {
+    if !settings_still_current(settings, store) {
+        return Ok(());
+    }
     // Catch up on mail that arrived while offline / disabled.
     let folders = vec![folder.to_string()];
     let mut pending_sync = false;
@@ -638,7 +697,7 @@ fn run_idle_session(
         Some(Err(message)) => return Err(message),
         None => pending_sync = true,
     }
-    if coordinator.epoch() != epoch {
+    if coordinator.epoch() != epoch || !settings_still_current(settings, store) {
         return Ok(());
     }
 
@@ -680,6 +739,14 @@ fn run_idle_session(
                 return Ok(());
             }
             let settings = store.settings();
+            if !settings.auto_sync
+                || !settings
+                    .sync_folders()
+                    .iter()
+                    .any(|checked| folder_names_equal(checked, folder))
+            {
+                return Ok(());
+            }
             delay = match coordinator.try_run_sync_folders(store, &settings, &folders) {
                 Some(Ok(_)) => {
                     coordinator.set_folder_state(folder, "polling");
@@ -698,6 +765,10 @@ fn run_idle_session(
             return Ok(());
         }
         if pending_sync {
+            if !settings_still_current(settings, store) {
+                let _ = session.logout();
+                return Ok(());
+            }
             match coordinator.try_run_sync_folders(store, settings, &folders) {
                 Some(Ok(_)) => {
                     pending_sync = false;
@@ -744,6 +815,10 @@ fn run_idle_session(
 
         match outcome {
             WaitOutcome::MailboxChanged => {
+                if !settings_still_current(settings, store) {
+                    let _ = session.logout();
+                    return Ok(());
+                }
                 match coordinator.try_run_sync_folders(store, settings, &folders) {
                     Some(Ok(_)) => coordinator.set_folder_state(folder, "idle"),
                     Some(Err(message)) => {
@@ -803,11 +878,18 @@ mod tests {
 
     #[test]
     fn idle_list_notice_is_benign() {
-        assert!(idle_error_is_folder_list_notice(
-            "IMAP IDLE 等待失敗（INBOX）：Unexpected Response: MailboxData(List { name: \"X\" })"
+        assert!(idle_error_is_folder_list_notice_for(
+            "IMAP IDLE 等待失敗（INBOX）：Unexpected Response: MailboxData(List { name: \"X\" })",
+            Some("INBOX")
         ));
-        assert!(!idle_error_is_folder_list_notice(
-            "IMAP IDLE 等待失敗（INBOX）：Connection Lost"
+        assert!(!idle_error_is_folder_list_notice_for(
+            "IMAP IDLE 等待失敗（INBOX）：Connection Lost",
+            Some("INBOX")
+        ));
+        // A folder named like the notice must not spoof the classification.
+        assert!(!idle_error_is_folder_list_notice_for(
+            "IMAP IDLE 等待失敗（MailboxData(List）：Connection Lost",
+            Some("MailboxData(List")
         ));
     }
 
@@ -927,4 +1009,13 @@ mod tests {
         assert_eq!(status.folders[0].state, "idle");
         assert_eq!(status.folders[0].mode, "idle");
     }
+
+    #[test]
+    fn rate_limit_hint_is_capped() {
+        assert_eq!(
+            rate_limit_retry_after("[LIMIT] retry in 999999999 seconds"),
+            Some(Duration::from_secs(600))
+        );
+    }
+
 }

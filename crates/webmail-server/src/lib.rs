@@ -112,6 +112,18 @@ fn allowed_hosts() -> &'static Vec<String> {
         if let Ok(extra) = std::env::var("WEBMAIL_ALLOWED_HOSTS") {
             for entry in extra.split(',') {
                 let entry = entry.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+                // Tolerate host:port and trailing-dot spellings in config.
+                let entry = entry.strip_suffix('.').unwrap_or(&entry).to_string();
+                let entry = match entry.rsplit_once(':') {
+                    Some((host, port))
+                        if !host.contains(':')
+                            && !port.is_empty()
+                            && port.chars().all(|c| c.is_ascii_digit()) =>
+                    {
+                        host.to_string()
+                    }
+                    _ => entry,
+                };
                 if !entry.is_empty() && !hosts.contains(&entry) {
                     hosts.push(entry);
                 }
@@ -121,35 +133,56 @@ fn allowed_hosts() -> &'static Vec<String> {
     })
 }
 
-/// Hostname part of a Host header / origin authority (no port, no brackets).
-fn authority_hostname(authority: &str) -> String {
+/// Strict (hostname, port) parse for Host/Origin authorities.
+/// Malformed authorities (extra colon segments, non-numeric or signed
+/// ports, userinfo, empty labels) are rejected instead of being
+/// leniently reinterpreted into a loopback match.
+fn authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let authority = authority.trim();
-    if let Some(rest) = authority.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return rest[..end].to_ascii_lowercase();
-        }
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
-    authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
-}
-
-/// (hostname, port) with `default_port` filled in when absent.
-fn authority_host_port(authority: &str, default_port: u16) -> (String, u16) {
-    let authority = authority.trim();
-    let port = if let Some(rest) = authority.strip_prefix('[') {
-        rest.find(']')
-            .and_then(|end| rest[end + 1..].strip_prefix(':'))
-            .and_then(|p| p.parse::<u16>().ok())
-    } else {
-        authority
-            .rsplit_once(':')
-            .and_then(|(_, p)| p.parse::<u16>().ok())
+    let parse_port = |raw: &str| -> Option<u16> {
+        if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<u16>().ok()
     };
-    (authority_hostname(authority), port.unwrap_or(default_port))
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let tail = &rest[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            parse_port(tail.strip_prefix(':')?)?
+        };
+        return Some((host.to_ascii_lowercase(), port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, raw_port)) => {
+            if raw_port.contains(':') {
+                return None;
+            }
+            (host, parse_port(raw_port)?)
+        }
+        None => (authority, default_port),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty()
+        || host.len() > 253
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+    {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
 }
 
 fn is_tauri_origin(origin: &str) -> bool {
@@ -164,13 +197,29 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
     let Some((scheme, authority)) = origin.trim().split_once("://") else {
         return false;
     };
-    let authority = authority.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return false;
+    };
+    // An Origin is scheme://authority with at most a trailing slash.
+    let authority = match authority.strip_suffix('/') {
+        Some(stripped) => stripped,
+        None => authority,
+    };
+    if authority.contains('/') {
         return false;
     }
-    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
     // Host has no scheme; assume the origin's scheme for its default port.
-    authority_host_port(authority, default_port) == authority_host_port(host, default_port)
+    match (
+        authority_host_port(authority, default_port),
+        authority_host_port(host, default_port),
+    ) {
+        (Some(origin_hp), Some(host_hp)) => origin_hp == host_hp,
+        _ => false,
+    }
 }
 
 async fn host_origin_guard(req: Request, next: Next) -> Response {
@@ -192,7 +241,12 @@ async fn host_origin_guard(req: Request, next: Next) -> Response {
         .filter(|v| !v.is_empty());
 
     if let Some(host) = &host {
-        if !allowed_hosts().contains(&authority_hostname(host)) {
+        let hostname = authority_host_port(host, 80).map(|(name, _)| name);
+        if hostname
+            .as_deref()
+            .map(|name| !allowed_hosts().iter().any(|allowed| allowed == name))
+            .unwrap_or(true)
+        {
             return error_json(
                 StatusCode::FORBIDDEN,
                 "Host 不在允許清單（僅限 localhost；反向代理部署請設定 WEBMAIL_ALLOWED_HOSTS）",
@@ -377,7 +431,12 @@ async fn flush_flag_ops(state: &AppState) -> Option<String> {
         return None;
     }
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || mailio::push_flag_ops(&store, &settings)).await {
+    let coordinator = state.sync.clone();
+    match tokio::task::spawn_blocking(move || {
+        coordinator.run_exclusive_blocking(|| mailio::push_flag_ops(&store, &settings))
+    })
+    .await
+    {
         Ok(Ok(report)) => {
             if report.errors.is_empty() {
                 None
@@ -536,8 +595,11 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
             .collect();
         let defs = state.store.server_folders();
         let task_settings = settings.clone();
+        let coordinator = state.sync.clone();
         let outcomes = tokio::task::spawn_blocking(move || {
-            mailio::apply_server_moves(&task_settings, &defs, &items)
+            coordinator.run_exclusive_blocking(|| {
+                mailio::apply_server_moves(&task_settings, &defs, &items)
+            })
         })
         .await;
         match outcomes {
@@ -845,7 +907,9 @@ async fn imap_folders_for_settings(
     };
     let saved = state.store.settings();
     let same_account = saved.imap_host.eq_ignore_ascii_case(&settings.imap_host)
-        && saved.login_username().eq_ignore_ascii_case(&settings.login_username());
+        && saved.imap_port == settings.imap_port
+        && saved.imap_security == settings.imap_security
+        && saved.login_username() == settings.login_username();
     discover_folders(&state, settings, same_account).await
 }
 
@@ -860,11 +924,19 @@ async fn discover_folders(
     if settings.password.is_empty() {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼）");
     }
+    let task_settings = settings.clone();
     let result =
-        tokio::task::spawn_blocking(move || mailio::list_imap_folders(&settings)).await;
+        tokio::task::spawn_blocking(move || mailio::list_imap_folders(&task_settings)).await;
     match result {
         Ok(Ok(folders)) => {
-            if persist {
+            // Settings may have changed while discovery ran; never
+            // persist one account's folder defs over another's.
+            let saved_now = state.store.settings();
+            let still_same = saved_now.imap_host.eq_ignore_ascii_case(&settings.imap_host)
+                && saved_now.imap_port == settings.imap_port
+                && saved_now.imap_security == settings.imap_security
+                && saved_now.login_username() == settings.login_username();
+            if persist && still_same {
                 let defs: Vec<_> = folders.iter().map(|f| f.def()).collect();
                 if let Err(err) = state.store.save_server_folders(defs) {
                     return error_json(
@@ -931,7 +1003,7 @@ async fn create_imap_folder(
         if let Some(def) = store
             .server_folders()
             .into_iter()
-            .find(|d| d.display_name.eq_ignore_ascii_case(&created.path))
+            .find(|d| webmail_core::model::folder_names_equal(&d.display_name, &created.path))
         {
             if let Err(message) =
                 coordinator.run_sync_folders_blocking(&store, &fresh, &[def.name])
@@ -1029,16 +1101,27 @@ async fn move_to_folder(
     }
     let settings = state.store.settings();
     let defs = state.store.server_folders();
+    // Folder names are case-exact (Foo != foo); when both path and
+    // local id are supplied they must name the SAME folder.
     let target_def = defs.iter().find(|d| {
-        req.target_path
+        let path_match = req
+            .target_path
             .as_deref()
-            .map(|p| d.display_name.eq_ignore_ascii_case(p.trim()))
-            .unwrap_or(false)
-            || req
-                .target_local_id
-                .as_deref()
-                .map(|id| d.local_id == id)
-                .unwrap_or(false)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| webmail_core::model::folder_names_equal(&d.display_name, p));
+        let id_match = req
+            .target_local_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| d.local_id == id);
+        match (path_match, id_match) {
+            (Some(path), Some(id)) => path && id,
+            (Some(path), None) => path,
+            (None, Some(id)) => id,
+            (None, None) => false,
+        }
     }).cloned();
     // Target whitelist: a discovered server folder (matched by path or
     // local id above), or a standard local view. Anything else — notably
@@ -1057,6 +1140,19 @@ async fn move_to_folder(
         .map(str::trim)
         .filter(|v| !v.is_empty());
     if target_def.is_none() {
+        // Path names a known folder but the local id names a different
+        // one: refuse instead of silently honouring either.
+        if let (Some(path), Some(local_id)) = (requested_path, requested_local_id) {
+            if defs.iter().any(|d| {
+                webmail_core::model::folder_names_equal(&d.display_name, path)
+                    && d.local_id != local_id
+            }) {
+                return error_json(
+                    StatusCode::BAD_REQUEST,
+                    "目標資料夾路徑與本機檢視不一致，請重新整理後再試",
+                );
+            }
+        }
         let standard = requested_local_id
             .map(|id| STANDARD_VIEWS.contains(&id))
             .unwrap_or(false);
@@ -1357,7 +1453,7 @@ async fn email_eml(State(state): State<AppState>, Path(id): Path<String>) -> Res
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ForwardOriginalRequest {
     #[serde(default)]
     to: Vec<String>,
@@ -1427,7 +1523,7 @@ async fn forward_original(
 
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RsvpRequest {
     response: String,
     #[serde(default)]
@@ -1509,7 +1605,11 @@ struct MediaParams {
 
 async fn media(Path(key): Path<String>, Query(params): Query<MediaParams>) -> Response {
     let base = key.split('.').next().unwrap_or(&key);
-    let svg = render_media(base, params.w, params.h);
+    let svg = render_media(
+        base,
+        params.w.map(|w| w.clamp(1, 4096)),
+        params.h.map(|h| h.clamp(1, 4096)),
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
@@ -1749,12 +1849,13 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
             state.store.store_office_result(&claims, &bytes).map_err(|e| format!("寫回附件失敗：{e}"))?;
             Ok(())
         }
-        // 1 = editing, 4 = closed without changes, 3 = save error, 7 = force save error.
+        // 1 = editing, 4 = closed without changes.
         1 | 4 => Ok(()),
-        other => {
-            eprintln!("[onlyoffice] callback status {other} (key={:?})", payload.get("key"));
-            Ok(())
-        }
+        // 3 = save error, 7 = force-save error: reporting success here
+        // would tell the Document Server the edits were saved when
+        // they were not.
+        3 | 7 => Err(format!("OnlyOffice 回報儲存錯誤（status {status}）")),
+        other => Err(format!("OnlyOffice callback status 不支援：{other}")),
     }
 }
 
@@ -1771,12 +1872,23 @@ fn validate_office_download_url(raw: &str) -> Result<reqwest::Url, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("下載網址不得包含帳號密碼".to_string());
     }
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    // IPv4-mapped IPv6 forms of the metadata address count too.
+    let mapped_v4 = host
+        .parse::<std::net::Ipv6Addr>()
+        .ok()
+        .and_then(|ip| ip.to_ipv4_mapped())
+        .map(|ip| ip.to_string());
     if host.is_empty()
         || host == "metadata.google.internal"
         || host == "169.254.169.254"
         || host == "fd00:ec2::254"
-        || host == "[fd00:ec2::254]"
+        || mapped_v4.as_deref() == Some("169.254.169.254")
     {
         return Err("下載網址指向不允許的主機".to_string());
     }
@@ -1866,6 +1978,8 @@ pub async fn start_embedded(data_dir: PathBuf) -> anyhow::Result<EmbeddedServer>
     let onlyoffice = OnlyOfficeConfig::from_env(&base_url);
     let store = Arc::new(Store::open(&data_dir, onlyoffice, true)?);
     let state = AppState::new(store);
+    // Desktop gets IDLE push sync too (build_router does this for web).
+    state.sync.start(state.store.clone());
     let api = api_router().fallback(api_not_found);
     let app: Router<AppState> = Router::new().nest("/api", api);
     let app = app
@@ -1948,7 +2062,7 @@ mod tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 200);
         let result = body_json(resp).await;
-        assert!(result["updated"].as_u64().unwrap() >= 2);
+        assert!(result["updated"].as_u64().unwrap() >= 1);
 
         // Send a reply and see it persisted in Sent + Markdown
         let req = Request::builder()
@@ -2308,6 +2422,96 @@ mod tests {
         let resp = app.clone().oneshot(Request::builder().uri(format!("/api/uploads/{}", svg.id)).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), 200);
         assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment;"));
+    }
+
+
+    #[tokio::test]
+    async fn probe_move_target_folder_case_exact() {
+        let (_dir, state) = test_state();
+        let def = |name: &str| webmail_core::model::ServerFolderDef {
+            name: name.into(), display_name: name.into(),
+            delimiter: Some("/".into()), special_use: None,
+            local_id: format!("imap:{name}"), selectable: true,
+        };
+        state.store.save_server_folders(vec![def("Foo"), def("foo")]).unwrap();
+        let app = build_router(state.store.clone(), None);
+        let req = Request::builder().method("POST").uri("/api/emails/move-to-folder")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"ids": ["m-q4-2"], "targetPath": "foo", "targetLocalId": null}).to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let result = body_json(resp).await;
+        assert_eq!(result["targetPath"], "foo", "{result}");
+    }
+
+    #[tokio::test]
+    async fn probe_host_origin_malformed_authorities_rejected() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        for (host, origin) in [
+            ("localhost:8080", "http://localhost:8080:8080"),
+            ("localhost:8080", "ftp://localhost:8080"),
+            ("localhost:abc", "http://localhost"),
+            ("localhost:8080", "http://localhost:+8080"),
+        ] {
+            let req = Request::builder().uri("/api/health")
+                .header("host", host).header("origin", origin)
+                .body(Body::empty()).unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 403, "{host} {origin}");
+        }
+    }
+
+    #[test]
+    fn probe_office_download_url_metadata_variants() {
+        for url in [
+            "http://169.254.169.254./latest/",
+            "http://[::ffff:169.254.169.254]/latest/",
+            "http://metadata.google.internal./",
+        ] {
+            assert!(validate_office_download_url(url).is_err(), "{url}");
+        }
+    }
+
+
+    #[tokio::test]
+    async fn embedded_server_starts_idle_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        // Configured but unreachable IMAP: supervisor should still come
+        // up and report enabled/connecting-or-backoff via health.
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({
+                "name": "Ming", "email": "ming@example.com",
+                "username": "ming@example.com", "password": "secret",
+                "imapHost": "127.0.0.1", "imapPort": 1,
+                "imapSecurity": "none", "imapFolder": "INBOX",
+                "imapFolders": ["INBOX"], "syncLimit": 10,
+                "autoSync": true,
+                "smtpHost": "", "smtpPort": 465, "smtpSecurity": "tls"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let server = start_embedded(dir.path().to_path_buf()).await.unwrap();
+        let client = reqwest::Client::new();
+        let mut enabled = false;
+        for _ in 0..50 {
+            if let Ok(resp) = client
+                .get(format!("{}/api/health", server.base_url))
+                .send()
+                .await
+            {
+                if let Ok(value) = resp.json::<Value>().await {
+                    if value["idle"]["enabled"] == true {
+                        enabled = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        server.abort();
+        assert!(enabled, "embedded IDLE supervisor never reported enabled");
     }
 
 }

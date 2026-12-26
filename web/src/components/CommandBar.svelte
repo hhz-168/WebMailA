@@ -22,7 +22,7 @@
   } from '@lucide/svelte'
   import type { BulkAction, LabelInfo, LayoutMode, SortMode } from '@/lib/types'
   import type { LabelState, TargetCapabilities, TargetMode } from '@/lib/actions'
-  import { LABEL_COLORS, exactLabel, filterLabels, nextLabelColor } from '@/lib/labels'
+  import { LABEL_COLORS, exactLabel, filterLabels, nextLabelColor, safeLabelColor } from '@/lib/labels'
   import { popover } from '@/lib/popover'
   import { isImeComposing } from '@/lib/ime'
 
@@ -103,7 +103,7 @@
       }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
         // Only close the menu; do not let the global Esc also close the reader.
         event.preventDefault()
         event.stopPropagation()
@@ -143,6 +143,7 @@
 
   /** Apply/remove a label but keep the menu open for multi-label tagging. */
   function toggleLabel(label: LabelInfo) {
+    if (busy) return
     const state = labelStates[label.id] ?? 'none'
     onBulk(state === 'all' ? 'removeLabel' : 'addLabel', label.id)
   }
@@ -306,7 +307,7 @@
         <ChevronDown size={13} class="chev" />
       </button>
       {#if labelMenuOpen}
-        <div class="label-popover" role="menu" bind:this={labelPopoverEl} use:popover={{ anchor: labelBtnEl }}>
+        <div class="label-popover" role="menu" data-shortcut-shield bind:this={labelPopoverEl} use:popover={{ anchor: labelBtnEl }}>
           <div class="popover-title">
             {targetMode === 'checked' && !targetIsOpened
               ? `套用到選取的 ${targetCount} 個對話`
@@ -335,10 +336,11 @@
                 class="label-option"
                 role="menuitemcheckbox"
                 aria-checked={state === 'all' ? true : state === 'some' ? 'mixed' : false}
-                title={state === 'all' ? '點擊移除標籤' : state === 'some' ? '部分對話已有此標籤，點擊全部加上' : '點擊加上標籤'}
+                aria-disabled={busy || undefined}
+                title={busy ? BUSY_REASON : state === 'all' ? '點擊移除標籤' : state === 'some' ? '部分對話已有此標籤，點擊全部加上' : '點擊加上標籤'}
                 onclick={() => toggleLabel(label)}
               >
-                <span class="label-swatch" style:background={label.color}></span>
+                <span class="label-swatch" style:background={safeLabelColor(label.color)}></span>
                 <span class="label-option-name">{label.name}</span>
                 <span class="label-option-count">{label.total}</span>
                 {#if state === 'all'}
@@ -750,7 +752,9 @@
     color: var(--forest);
   }
 
-  @media (max-width: 1400px) {
+  /* With the selection chip shown, icon+text buttons overflow the bar
+     (the 標籤 button was clipped out of reach) well above 1400px. */
+  @media (max-width: 1600px) {
     .action-text {
       display: none;
     }

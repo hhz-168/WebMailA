@@ -36,6 +36,7 @@
   } from '@/lib/format'
   import { mediaUrl } from '@/lib/api'
   import { threadQuickActions } from '@/lib/actions'
+  import { safeLabelColor } from '@/lib/labels'
   import { perfStats } from '@/lib/stats.svelte'
   import { DRAG_THREADS } from '@/lib/drag'
   import {
@@ -67,7 +68,6 @@
     onCheckboxClick: (thread: ThreadSummary, index: number, event: MouseEvent) => void
     onRemoveLabel: (thread: ThreadSummary, labelId: string) => void
     onSelectAll: () => void
-    onClearSelection: () => void
     onToggleStar: (thread: ThreadSummary) => void
     onQuickAction: (thread: ThreadSummary, action: BulkAction) => void
     onThreadContextMenu: (thread: ThreadSummary, event: MouseEvent) => void
@@ -99,7 +99,6 @@
     onCheckboxClick,
     onRemoveLabel,
     onSelectAll,
-    onClearSelection,
     onToggleStar,
     onQuickAction,
     onThreadContextMenu,
@@ -464,9 +463,11 @@
           disabled={loadedCount === 0 || busy}
           bind:this={selectAllEl}
           checked={allChecked}
-          onchange={(e) => {
-            if ((e.currentTarget as HTMLInputElement).checked) onSelectAll()
-            else onClearSelection()
+          onchange={() => {
+            // Always delegate: App toggles (union all loaded, or drop
+            // only the loaded rows when already all-checked) so checked
+            // threads on unloaded pages are never silently cleared here.
+            onSelectAll()
           }}
           aria-label={`全選已載入的 ${loadedCount} 個對話`}
         />
@@ -516,7 +517,7 @@
       <div class="header-meta">
         {#if labelInfo}
           <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的對話（所有資料夾，垃圾桶/垃圾郵件除外）`}>
-            <span class="tag-dot" style:background={labelInfo.color}></span>
+            <span class="tag-dot" style:background={safeLabelColor(labelInfo.color)}></span>
             <span class="search-chip-text">標籤：{labelInfo.name}</span>
           </span>
         {/if}
@@ -690,8 +691,8 @@
                       <span class="important-chip">重要</span>
                     {/if}
                     {#each lbls as lbl (lbl.id)}
-                      <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${lbl.color}`}>
-                        <span class="tag-dot" style:background={lbl.color}></span>
+                      <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${safeLabelColor(lbl.color)}`}>
+                        <span class="tag-dot" style:background={safeLabelColor(lbl.color)}></span>
                         {lbl.name}
                         <button
                           type="button"
@@ -909,8 +910,8 @@
                           </span>
                         {:else if lbls.length > 0}
                           {#each lbls as lbl (lbl.id)}
-                            <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${lbl.color}`}>
-                              <span class="tag-dot" style:background={lbl.color}></span>
+                            <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${safeLabelColor(lbl.color)}`}>
+                              <span class="tag-dot" style:background={safeLabelColor(lbl.color)}></span>
                               {lbl.name}
                               <button
                                 type="button"
@@ -933,7 +934,7 @@
                         {#if thread.attachments.length > 0 && lbls.length > 0}
                           <span class="card-foot-labels">
                             {#each lbls.slice(0, 1) as lbl (lbl.id)}
-                              <span class="tag-dot" style:background={lbl.color} title={lbl.name}></span>
+                              <span class="tag-dot" style:background={safeLabelColor(lbl.color)} title={lbl.name}></span>
                             {/each}
                           </span>
                         {/if}

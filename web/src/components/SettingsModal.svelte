@@ -20,6 +20,8 @@
   import type { ImapFolderInfo, ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport, SyncStatus } from '@/lib/types'
   import { api } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { isImeComposing } from '@/lib/ime'
+  import { folderPathsEqual } from '@/lib/folderOps'
 
   interface Props {
     onClose: () => void
@@ -131,6 +133,16 @@
   let serverFolders = $state<ImapFolderInfo[]>([])
   let foldersLoading = $state(false)
   let foldersError = $state('')
+  // Snapshot of the last loaded/saved form, for unsaved-changes checks.
+  // `editVersion` bumps on every edit so a slow test/save response can
+  // tell whether the form changed underneath it.
+  let baselineJson = $state('')
+  let editVersion = 0
+
+  function formJson(): string {
+    return JSON.stringify({ ...form, password: form.password ? '•' : '' })
+  }
+  const isDirty = $derived(baselineJson !== '' && formJson() !== baselineJson)
 
   const SPECIAL_LABELS: Record<string, string> = {
     sent: '已寄出',
@@ -153,6 +165,9 @@
       // defaults (INBOX + special-use folders) into the form.
       if (form.imapFolders.length === 0) {
         form.imapFolders = folders.filter((f) => f.selected && f.selectable).map((f) => f.name)
+        // Adopting server defaults on open is not a user edit; fold it
+        // into the baseline so closing does not prompt about it.
+        if (baselineJson) baselineJson = formJson()
       }
     } catch (err) {
       foldersError = (err as Error).message || '無法列出伺服器資料夾'
@@ -161,11 +176,17 @@
     }
   }
 
+  // Case-exact folder matching (only INBOX folds case, mirroring the
+  // backend folder_names_equal): Foo and foo may be distinct folders.
+  function syncFolderSelected(folder: ImapFolderInfo): boolean {
+    return form.imapFolders.some((f) => folderPathsEqual(f, folder.name, folder.delimiter ?? ''))
+  }
+
   function toggleSyncFolder(folder: ImapFolderInfo) {
     if (!folder.selectable) return
-    if (form.imapFolders.some((f) => f.toLowerCase() === folder.name.toLowerCase())) {
+    if (syncFolderSelected(folder)) {
       form.imapFolders = form.imapFolders.filter(
-        (f) => f.toLowerCase() !== folder.name.toLowerCase()
+        (f) => !folderPathsEqual(f, folder.name, folder.delimiter ?? '')
       )
     } else {
       form.imapFolders = [...form.imapFolders, folder.name]
@@ -174,7 +195,7 @@
   }
 
   function folderChecked(folder: ImapFolderInfo): boolean {
-    return form.imapFolders.some((f) => f.toLowerCase() === folder.name.toLowerCase())
+    return syncFolderSelected(folder)
   }
 
   function folderDepth(folder: ImapFolderInfo): number {
@@ -302,6 +323,7 @@
       smtpPort: Number(s.smtpPort) || 465,
       smtpSecurity: s.smtpSecurity || 'tls'
     }
+    baselineJson = formJson()
   }
 
   async function loadSettings() {
@@ -340,6 +362,7 @@
   }
 
   function applyPreset(preset: Preset) {
+    editVersion += 1
     form.imapHost = preset.imapHost
     form.imapPort = preset.imapPort
     form.imapSecurity = preset.imapSecurity
@@ -352,6 +375,7 @@
   }
 
   function markDirty() {
+    editVersion += 1
     justSaved = false
     errorMessage = ''
     testResult = null
@@ -363,8 +387,17 @@
     errorMessage = ''
     testResult = null
     justSaved = false
+    const version = editVersion
     try {
-      testResult = await api.testSettings(buildPayload())
+      const result = await api.testSettings(buildPayload())
+      // The form changed while testing (inputs are disabled during the
+      // test, but presets/folder toggles race the same way): a result
+      // for the old payload must not pose as current.
+      if (version !== editVersion) {
+        errorMessage = '設定在測試期間已變更，請重新測試連線'
+        return
+      }
+      testResult = result
     } catch (err) {
       errorMessage = (err as Error).message || '連線測試失敗'
     } finally {
@@ -417,10 +450,16 @@
     }
   }
 
+  function requestClose() {
+    if (busy) return
+    if (isDirty && !window.confirm('設定有未儲存的變更，確定要關閉並捨棄嗎？')) return
+    onClose()
+  }
+
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
-      if (!busy) onClose()
+      requestClose()
     }
   }
 </script>
@@ -431,7 +470,7 @@
   class="settings-scrim"
   role="presentation"
   onclick={(e) => {
-    if (e.target === e.currentTarget && !busy) onClose()
+    if (e.target === e.currentTarget) requestClose()
   }}
 >
   <section class="settings-panel" role="dialog" aria-modal="true" aria-label="帳號與 IMAP/SMTP 設定">
@@ -443,12 +482,12 @@
           <span>IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼只存在本機</span>
         </div>
       </div>
-      <button type="button" class="head-close" onclick={() => !busy && onClose()} disabled={busy} aria-label="關閉設定">
+      <button type="button" class="head-close" onclick={requestClose} disabled={busy} aria-label="關閉設定">
         <X size={18} />
       </button>
     </header>
 
-    <div class="settings-body scroll-area">
+    <fieldset class="settings-body scroll-area" disabled={busy}>
       {#if loading}
         <div class="state-box" role="status">
           <RotateCw size={20} class="spinning" />
@@ -840,7 +879,7 @@
           </section>
         {/if}
       {/if}
-    </div>
+    </fieldset>
 
     <footer class="settings-foot">
       <div class="foot-left">
@@ -875,7 +914,7 @@
         </button>
       </div>
       <div class="foot-right">
-        <button type="button" class="btn btn-soft" onclick={() => !busy && onClose()} disabled={busy}>關閉</button>
+        <button type="button" class="btn btn-soft" onclick={requestClose} disabled={busy}>關閉</button>
         <button
           type="button"
           class="btn btn-primary"
@@ -1014,6 +1053,11 @@
   }
 
   .settings-body {
+    /* fieldset reset: it only exists to disable inputs while busy, so a
+       save/test response can never hydrate over in-flight edits. */
+    border: 0;
+    margin: 0;
+    min-width: 0;
     flex: 1;
     min-height: 0;
     overflow-y: auto;
