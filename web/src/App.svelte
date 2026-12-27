@@ -3019,7 +3019,7 @@
             <X size={17} />
           </button>
         </header>
-        <div class="shortcut-grid">
+        <div class="shortcut-grid scroll-area">
           {#each allHints as hint (hint.keys + hint.label)}
             <div class="shortcut-row">
               <span class="shortcut-keys">
@@ -3405,6 +3405,7 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 2px 16px;
     padding: 12px 14px 14px;
+    min-height: 0;
     overflow-y: auto;
   }
 

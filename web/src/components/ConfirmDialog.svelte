@@ -39,7 +39,7 @@
     }}
   >
     <div
-      class="confirm-dialog"
+      class="confirm-dialog scroll-area"
       role="alertdialog"
       aria-modal="true"
       aria-label={req.title}
@@ -88,6 +88,8 @@
   .confirm-dialog {
     width: 400px;
     max-width: 100%;
+    max-height: calc(100dvh - 40px);
+    overflow-y: auto;
     padding: 20px;
     border-radius: 18px;
     background: var(--surface, #fcfaf6);

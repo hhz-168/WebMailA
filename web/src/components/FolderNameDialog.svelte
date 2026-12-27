@@ -76,7 +76,7 @@
 
 <div class="fnd-backdrop" role="presentation" onclick={() => !busy && onClose()}>
   <div
-    class="fnd-dialog"
+    class="fnd-dialog scroll-area"
     role="dialog"
     aria-modal="true"
     tabindex="-1"
@@ -138,6 +138,8 @@
   .fnd-dialog {
     width: 360px;
     max-width: 100%;
+    max-height: calc(100dvh - 40px);
+    overflow-y: auto;
     padding: 20px;
     border-radius: 18px;
     background: var(--surface, #fcfaf6);

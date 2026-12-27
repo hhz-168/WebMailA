@@ -2072,6 +2072,19 @@
     color: var(--faint);
   }
 
+  @media (max-height: 600px) {
+    .compose-panel {
+      right: 12px;
+      bottom: 12px;
+      height: calc(100dvh - 24px);
+      max-height: calc(100dvh - 24px);
+    }
+    .rich-editor,
+    .source-textarea {
+      min-height: 60px;
+    }
+  }
+
   .attachment-tray {
     flex: none;
     display: flex;

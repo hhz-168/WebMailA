@@ -249,7 +249,7 @@ select:focus-visible {
 /* ---------- Scrollbars ---------- */
 .scroll-area {
   scrollbar-width: thin;
-  scrollbar-color: rgba(var(--ink-rgb), 0.22) transparent;
+  scrollbar-color: rgba(var(--ink-rgb), 0.38) rgba(var(--ink-rgb), 0.06);
   overscroll-behavior: contain;
 }
 
@@ -259,18 +259,18 @@ select:focus-visible {
 }
 
 .scroll-area::-webkit-scrollbar-track {
-  background: transparent;
+  background: rgba(var(--ink-rgb), 0.06);
 }
 
 .scroll-area::-webkit-scrollbar-thumb {
-  background: rgba(var(--ink-rgb), 0.17);
+  background: rgba(var(--ink-rgb), 0.36);
   border-radius: 999px;
-  border: 3px solid transparent;
+  border: 2px solid transparent;
   background-clip: padding-box;
 }
 
 .scroll-area::-webkit-scrollbar-thumb:hover {
-  background: rgba(var(--ink-rgb), 0.3);
+  background: rgba(var(--ink-rgb), 0.52);
   border: 2px solid transparent;
   background-clip: padding-box;
 }
@@ -571,8 +571,12 @@ select:focus-visible {
   font-size: 15.5px;
   line-height: 1.78;
   color: var(--md-text);
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  /* Normal CJK line breaking: `anywhere`/`break-word` here made
+     Chinese table cells wrap one character per line. Long URLs
+     opt back in below. */
+  overflow-wrap: break-word;
+  word-break: normal;
+  line-break: strict;
 }
 
 .md-body > *:first-child {
@@ -619,6 +623,7 @@ select:focus-visible {
 }
 
 .md-body a {
+  overflow-wrap: anywhere;
   color: var(--forest);
   font-weight: 600;
   text-decoration: underline;
@@ -780,13 +785,33 @@ select:focus-visible {
 .md-body img {
   max-width: 100%;
   height: auto;
+  vertical-align: middle;
   border-radius: 16px;
   box-shadow: 0 18px 40px -26px rgba(13, 30, 22, 0.45);
   background: var(--forest-mist);
 }
 
 .md-body img:not([src]) {
-  min-height: 180px;
+  /* Lazy placeholder: reserve some space without stretching
+     small inline icons to full column width. */
+  min-height: 72px;
+  width: 120px;
+}
+
+.md-body img.md-img-block:not([src]) {
+  width: 100%;
+}
+
+/* A lone image in a paragraph (banner / illustration) is a block;
+   wide images (natural width >= 480px, marked on load by lazy.ts)
+   fill the reading column, small ones keep natural size so they
+   do not upscale into blur. */
+.md-body img.md-img-block {
+  display: block;
+  margin: 0 auto;
+}
+
+.md-body img.md-img-wide {
   width: 100%;
 }
 
@@ -807,6 +832,7 @@ select:focus-visible {
 
 .md-table-wrap {
   margin: 1.35em 0;
+  max-width: 100%;
   overflow-x: auto;
   border-radius: 14px;
   border: 1px solid var(--line);
@@ -815,7 +841,11 @@ select:focus-visible {
 }
 
 .md-body table {
-  width: 100%;
+  /* Size to content but never narrower than the column; when the
+     per-cell minimums exceed the column the wrap scrolls sideways
+     instead of squeezing Chinese cells into one-char columns. */
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: 13.5px;
   line-height: 1.55;
@@ -830,13 +860,22 @@ select:focus-visible {
   color: var(--forest);
   background: var(--forest-mist);
   border-bottom: 1px solid var(--line);
-  white-space: nowrap;
+  min-width: 7.5em;
+  max-width: 28em;
+  word-break: normal;
+  overflow-wrap: break-word;
+  line-break: strict;
 }
 
 .md-body td {
-  padding: 11px 16px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--line-soft);
   vertical-align: top;
+  min-width: 7.5em;
+  max-width: 28em;
+  word-break: normal;
+  overflow-wrap: break-word;
+  line-break: strict;
 }
 
 .md-body tr:last-child td {
