@@ -366,6 +366,27 @@ impl SyncCoordinator {
         self.run_sync_locked(store, settings, None)
     }
 
+    /// Manual sync that re-reads the settings AFTER taking the sync
+    /// lock: a settings snapshot captured before waiting for the lock
+    /// may name the previous account if the user switched accounts in
+    /// the meantime, and syncing that old account into the vault is
+    /// exactly what must not happen. Validation errors are prefixed
+    /// with `未設定：` so callers can map them to HTTP 400.
+    pub fn run_sync_current_blocking(
+        &self,
+        store: &Store,
+    ) -> Result<SyncReport, String> {
+        let _guard = lock_unpoison(&self.sync_lock);
+        let settings = store.settings();
+        if !settings.imap_configured() {
+            return Err("未設定：尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫".to_string());
+        }
+        if settings.password.is_empty() {
+            return Err("未設定：尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫".to_string());
+        }
+        self.run_sync_locked(store, &settings, None)
+    }
+
     /// Sync specific folders, waiting for in-flight syncs (folder create /
     /// move-to-folder follow-up sync).
     pub fn run_sync_folders_blocking(
@@ -376,6 +397,26 @@ impl SyncCoordinator {
     ) -> Result<SyncReport, String> {
         let _guard = lock_unpoison(&self.sync_lock);
         self.run_sync_locked(store, settings, Some(folders))
+    }
+
+    /// Like `run_sync_folders_blocking`, but the folder list belongs to
+    /// `expected_account_key`: if the account changed while waiting for
+    /// the lock, refuse instead of syncing the old account's folder
+    /// names against the new account's server.
+    pub fn run_sync_folders_if_current_blocking(
+        &self,
+        store: &Store,
+        expected_account_key: &str,
+        folders: &[String],
+    ) -> Result<SyncReport, String> {
+        let _guard = lock_unpoison(&self.sync_lock);
+        let settings = store.settings();
+        if settings.account_key() != expected_account_key {
+            return Err(
+                "帳號設定已變更（可能已切換帳號），本次同步未執行，請重新整理後再試".to_string(),
+            );
+        }
+        self.run_sync_locked(store, &settings, Some(folders))
     }
 
     /// Run a server folder operation (CREATE/RENAME/DELETE/move) under the
@@ -508,10 +549,20 @@ fn next_backoff(current: Duration) -> Duration {
 
 fn supervisor_loop(coordinator: &Arc<SyncCoordinator>, store: &Arc<Store>) {
     let mut current: Option<(WatchKey, u64)> = None;
+    // Cache: only recompute the watch key (settings clone + folder
+    // dedupe) when the generation or persisted settings actually change,
+    // not every second.
+    let mut seen_stamp: Option<(u64, u64)> = None;
     loop {
+        let generation = coordinator.generation();
+        let stamp = (generation, store.settings_version());
+        if current.is_some() && seen_stamp == Some(stamp) {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        seen_stamp = Some(stamp);
         let settings = store.settings();
         let key = WatchKey::from(&settings);
-        let generation = coordinator.generation();
         let changed = current
             .as_ref()
             .map(|(k, g)| k != &key || *g != generation)
@@ -582,11 +633,11 @@ fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], e
             return;
         }
         let settings = store.settings();
+        let checked = settings.sync_folders();
         if !settings.auto_sync
             || !settings.imap_configured()
             || folders.iter().any(|folder| {
-                !settings
-                    .sync_folders()
+                !checked
                     .iter()
                     .any(|checked| folder_names_equal(checked, folder))
             })

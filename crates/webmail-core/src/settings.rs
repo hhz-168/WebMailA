@@ -8,6 +8,29 @@ pub const DEFAULT_SMTP_PORT: u16 = 465;
 pub const DEFAULT_IMAP_FOLDER: &str = "INBOX";
 pub const DEFAULT_SYNC_LIMIT: u32 = 100;
 pub const MAX_SYNC_LIMIT: u32 = 1000;
+/// Sync-checklist caps: an unbounded `imap_folders` made every
+/// sync_folders()/supervisor tick quadratic and could spawn unbounded
+/// watcher work. 200 folders is far beyond real mailboxes.
+pub const MAX_IMAP_FOLDERS: usize = 200;
+pub const MAX_FOLDER_NAME_CHARS: usize = 512;
+pub const MAX_DISPLAY_NAME_CHARS: usize = 200;
+
+/// Normalized dedupe key matching `folder_names_equal` semantics:
+/// modified-UTF-7 decoded, exact case except an INBOX head segment.
+pub(crate) fn folder_dedupe_key(name: &str) -> String {
+    let decoded = crate::model::decode_modified_utf7(name.trim());
+    if decoded.eq_ignore_ascii_case("INBOX") {
+        return "INBOX".to_string();
+    }
+    for delimiter in ['/', '.'] {
+        if let Some((head, rest)) = decoded.split_once(delimiter) {
+            if head.eq_ignore_ascii_case("INBOX") {
+                return format!("INBOX{delimiter}{rest}");
+            }
+        }
+    }
+    decoded
+}
 
 /// Full account settings, including the mail password. Persisted to `data/settings.json`
 /// and never returned verbatim by the API.
@@ -69,6 +92,21 @@ impl AccountSettings {
         !self.smtp_host.trim().is_empty() && !self.login_username().is_empty()
     }
 
+    /// Stable identity of the configured IMAP account. Email alone is not
+    /// enough: pointing the same address at a different server/port (or a
+    /// different login) is a different account for sync cursors and for
+    /// stamping imported mail (`Email::account_key`).
+    pub fn account_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.email.trim().to_ascii_lowercase(),
+            self.login_username().to_ascii_lowercase(),
+            self.imap_host.trim().to_ascii_lowercase(),
+            self.imap_port,
+            self.imap_security
+        )
+    }
+
     pub fn login_username(&self) -> String {
         let u = self.username.trim();
         if !u.is_empty() {
@@ -82,10 +120,17 @@ impl AccountSettings {
     /// single folder. INBOX is always first (IDLE priority).
     pub fn sync_folders(&self) -> Vec<String> {
         let mut folders: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for name in &self.imap_folders {
             let name = name.trim();
-            if !name.is_empty() && !folders.iter().any(|f| crate::model::folder_names_equal(f, name)) {
+            if name.is_empty() || name.chars().count() > MAX_FOLDER_NAME_CHARS {
+                continue;
+            }
+            if seen.insert(folder_dedupe_key(name)) {
                 folders.push(name.to_string());
+                if folders.len() >= MAX_IMAP_FOLDERS {
+                    break;
+                }
             }
         }
         if folders.is_empty() {
@@ -117,17 +162,30 @@ impl AccountSettings {
         if self.imap_folder.is_empty() {
             self.imap_folder = DEFAULT_IMAP_FOLDER.to_string();
         }
+        // HashSet dedupe (was O(n^2) via folder_names_equal per pair) and
+        // hard caps so a hostile/corrupt settings file cannot make every
+        // later sync_folders() call quadratic.
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut seen: Vec<String> = Vec::new();
-        self.imap_folders.retain(|name| {
+        for name in std::mem::take(&mut self.imap_folders) {
             let name = name.trim().to_string();
-            if name.is_empty() || seen.iter().any(|f| crate::model::folder_names_equal(f, &name)) {
-                false
-            } else {
-                seen.push(name);
-                true
+            if name.is_empty() || name.chars().count() > MAX_FOLDER_NAME_CHARS {
+                continue;
             }
-        });
+            if seen_keys.insert(folder_dedupe_key(&name)) {
+                seen.push(name);
+                if seen.len() >= MAX_IMAP_FOLDERS {
+                    break;
+                }
+            }
+        }
         self.imap_folders = seen;
+        if self.imap_folder.chars().count() > MAX_FOLDER_NAME_CHARS {
+            self.imap_folder = DEFAULT_IMAP_FOLDER.to_string();
+        }
+        if self.name.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            self.name = self.name.chars().take(MAX_DISPLAY_NAME_CHARS).collect();
+        }
         if self.imap_port == 0 {
             self.imap_port = DEFAULT_IMAP_PORT;
         }
@@ -153,6 +211,20 @@ impl AccountSettings {
         }
         if self.imap_port == 0 || self.smtp_port == 0 {
             return Err("連接埠必須大於 0".to_string());
+        }
+        if self.imap_folders.len() > MAX_IMAP_FOLDERS {
+            return Err(format!("同步資料夾最多 {MAX_IMAP_FOLDERS} 個"));
+        }
+        if self
+            .imap_folders
+            .iter()
+            .any(|name| name.chars().count() > MAX_FOLDER_NAME_CHARS)
+            || self.imap_folder.chars().count() > MAX_FOLDER_NAME_CHARS
+        {
+            return Err(format!("資料夾名稱太長（最多 {MAX_FOLDER_NAME_CHARS} 個字）"));
+        }
+        if self.name.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(format!("顯示名稱太長（最多 {MAX_DISPLAY_NAME_CHARS} 個字）"));
         }
         Ok(())
     }
@@ -215,6 +287,25 @@ impl AccountSettings {
         if let Some(folders) = &update.imap_folders {
             if folders.iter().any(|name| name.chars().any(|c| c.is_control())) {
                 return Err("同步資料夾名稱不能包含控制字元".to_string());
+            }
+            if folders.len() > MAX_IMAP_FOLDERS {
+                return Err(format!("同步資料夾最多 {MAX_IMAP_FOLDERS} 個"));
+            }
+            if folders
+                .iter()
+                .any(|name| name.trim().chars().count() > MAX_FOLDER_NAME_CHARS)
+            {
+                return Err(format!("資料夾名稱太長（最多 {MAX_FOLDER_NAME_CHARS} 個字）"));
+            }
+        }
+        if let Some(folder) = &update.imap_folder {
+            if folder.trim().chars().count() > MAX_FOLDER_NAME_CHARS {
+                return Err(format!("資料夾名稱太長（最多 {MAX_FOLDER_NAME_CHARS} 個字）"));
+            }
+        }
+        if let Some(name) = &update.name {
+            if name.trim().chars().count() > MAX_DISPLAY_NAME_CHARS {
+                return Err(format!("顯示名稱太長（最多 {MAX_DISPLAY_NAME_CHARS} 個字）"));
             }
         }
         let mut next = self.clone();
@@ -519,6 +610,36 @@ mod tests {
         assert!(!is_valid_email_address("ming@@example.com"));
         assert!(!is_valid_email_address("ming wang@example.com"));
         assert!(!is_valid_email_address("ming@example.com\n"));
+    }
+
+    #[test]
+    fn imap_folders_capped_and_deduped_linearly() {
+        let many: Vec<String> = (0..5000).map(|i| format!("Folder{i}")).collect();
+        let update = SettingsUpdate { imap_folders: Some(many), ..Default::default() };
+        assert!(stored().apply_update(&update).is_err());
+        let long = SettingsUpdate {
+            imap_folders: Some(vec!["x".repeat(MAX_FOLDER_NAME_CHARS + 1)]),
+            ..Default::default()
+        };
+        assert!(stored().apply_update(&long).is_err());
+        // A corrupt/hostile stored file is capped by normalized() instead.
+        let mut s = stored();
+        s.imap_folders = (0..5000).map(|i| format!("Folder{i}")).collect();
+        s.imap_folders.push("INBOX".into());
+        s.imap_folders.push("inbox".into());
+        let s = s.normalized();
+        assert!(s.imap_folders.len() <= MAX_IMAP_FOLDERS);
+        assert!(s.sync_folders().len() <= MAX_IMAP_FOLDERS);
+        // Dedupe keeps folder_names_equal semantics (INBOX case-insensitive,
+        // other folders exact).
+        let mut s = stored();
+        s.imap_folders = vec!["INBOX".into(), "inbox".into(), "Foo".into(), "foo".into()];
+        assert_eq!(s.normalized().imap_folders.len(), 3);
+        // account_key identity changes with host/port/login/security.
+        let base = stored().account_key();
+        let mut other = stored();
+        other.imap_port = 1143;
+        assert_ne!(base, other.account_key());
     }
 
     #[test]

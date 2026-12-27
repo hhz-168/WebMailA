@@ -9,10 +9,205 @@ use crate::model::{Attachment, Contact, Email};
 /// tables. We strip non-content blocks before conversion and collapse the huge amounts of
 /// whitespace padding that `html2md` emits for wide tables, otherwise a single promo mail can
 /// turn into a multi-megabyte `.md` file.
+/// Poison-mail guards for html2md: nested layout tables make it blow up
+/// exponentially (depth 10 already takes seconds / >1GB, depth ~2000
+/// overflows the stack), so anything beyond these bounds degrades to a
+/// linear plain-text extraction instead of feeding html2md.
+const MAX_HTML_BYTES_FOR_MD: usize = 1_000_000;
+const MAX_TABLE_NESTING: usize = 6;
+const MAX_TAG_NESTING: usize = 100;
+const MAX_HTML_TAGS: usize = 20_000;
+const MAX_PLAIN_TEXT_CHARS: usize = 512 * 1024;
+
 pub fn html_to_markdown(html: &str) -> String {
     let cleaned = strip_non_content_html(html);
+    if cleaned.len() > MAX_HTML_BYTES_FOR_MD || html_nesting_exceeded(&cleaned) {
+        return html_to_plain_text(&cleaned);
+    }
     let converted = html2md::parse_html(&cleaned);
     collapse_markdown_whitespace(&converted).trim().to_string()
+}
+
+/// Linear tag scan measuring nesting depth (overall and `<table>`-only)
+/// and tag count. Attribute quotes are honoured so a `>` inside an
+/// attribute value cannot fake a tag boundary.
+fn html_nesting_exceeded(html: &str) -> bool {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    let bytes = html.as_bytes();
+    let mut stack: Vec<String> = Vec::new();
+    let mut table_depth = 0usize;
+    let mut tags = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Comment / doctype / processing instruction: skip to '>'.
+        if html[i..].starts_with("<!--") {
+            match html[i + 4..].find("-->") {
+                Some(end) => i += 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        let mut j = i + 1;
+        let closing = j < bytes.len() && bytes[j] == b'/';
+        if closing {
+            j += 1;
+        }
+        let name_start = j;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+            j += 1;
+        }
+        if j == name_start {
+            i += 1; // a literal '<' in text
+            continue;
+        }
+        let name = html[name_start..j].to_ascii_lowercase();
+        // Find the tag end, respecting quoted attribute values.
+        let mut quote: Option<u8> = None;
+        let mut k = j;
+        while k < bytes.len() {
+            match quote {
+                Some(q) if bytes[k] == q => quote = None,
+                Some(_) => {}
+                None if bytes[k] == b'"' || bytes[k] == b'\'' => quote = Some(bytes[k]),
+                None if bytes[k] == b'>' => break,
+                None => {}
+            }
+            k += 1;
+        }
+        if k >= bytes.len() {
+            break;
+        }
+        let self_closing = k > i && bytes[k - 1] == b'/';
+        tags += 1;
+        if tags > MAX_HTML_TAGS {
+            return true;
+        }
+        if closing {
+            if let Some(pos) = stack.iter().rposition(|t| t == &name) {
+                table_depth -= stack[pos..].iter().filter(|t| t.as_str() == "table").count();
+                stack.truncate(pos);
+            }
+        } else if !self_closing && !VOID.contains(&name.as_str()) {
+            if name == "table" {
+                table_depth += 1;
+                if table_depth > MAX_TABLE_NESTING {
+                    return true;
+                }
+            }
+            stack.push(name);
+            if stack.len() > MAX_TAG_NESTING {
+                return true;
+            }
+        }
+        i = k + 1;
+    }
+    false
+}
+
+/// Degraded conversion for poison/oversized HTML: strip tags linearly,
+/// keep block breaks, decode the common entities, cap the output.
+fn html_to_plain_text(html: &str) -> String {
+    const BLOCK: &[&str] = &[
+        "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table",
+        "ul", "ol", "pre", "section", "article", "header", "footer",
+    ];
+    let bytes = html.as_bytes();
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() && chars < MAX_PLAIN_TEXT_CHARS {
+        if bytes[i] == b'<' {
+            if html[i..].starts_with("<!--") {
+                match html[i + 4..].find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                j += 1;
+            }
+            let name = html[name_start..j].to_ascii_lowercase();
+            let mut quote: Option<u8> = None;
+            let mut k = j;
+            while k < bytes.len() {
+                match quote {
+                    Some(q) if bytes[k] == q => quote = None,
+                    Some(_) => {}
+                    None if bytes[k] == b'"' || bytes[k] == b'\'' => quote = Some(bytes[k]),
+                    None if bytes[k] == b'>' => break,
+                    None => {}
+                }
+                k += 1;
+            }
+            if k >= bytes.len() {
+                break;
+            }
+            if name == "br" || BLOCK.contains(&name.as_str()) {
+                out.push('\n');
+                chars += 1;
+            } else if matches!(name.as_str(), "td" | "th") {
+                out.push(' ');
+                chars += 1;
+            }
+            i = k + 1;
+            continue;
+        }
+        if bytes[i] == b'&' {
+            let window_end = (i + 13).min(html.len());
+            if let Some(semi) = html[i..window_end].find(';') {
+                let entity = &html[i + 1..i + semi];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                        .and_then(char::from_u32),
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    chars += 1;
+                    i += semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = html[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&html[i..i + ch_len]);
+        chars += 1;
+        i += ch_len;
+    }
+    // Collapse blank-line runs left by stripped layout markup.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() && lines.last().map(|l: &&str| l.is_empty()).unwrap_or(true) {
+            continue;
+        }
+        lines.push(line);
+    }
+    lines.join("\n").trim().to_string()
 }
 
 /// Remove blocks that never carry readable mail content: comments, `<head>`, `<style>`,
@@ -338,6 +533,9 @@ pub fn render_email_markdown(email: &Email) -> String {
     if let Some(uid_validity) = email.uid_validity {
         out.push_str(&format!("uid_validity: {uid_validity}\n"));
     }
+    if let Some(account_key) = &email.account_key {
+        out.push_str(&format!("account_key: {}\n", yaml_string(account_key)));
+    }
     if let Some(imap_folder) = &email.imap_folder {
         out.push_str(&format!("imap_folder: {}\n", yaml_string(imap_folder)));
     }
@@ -402,6 +600,35 @@ mod tests {
         assert!(md.contains("Hello"));
         assert!(md.contains("wide"));
         assert!(md.contains("https://example.com"));
+    }
+
+    #[test]
+    fn nested_table_poison_mail_degrades_fast() {
+        for depth in [20usize, 2000] {
+            let mut html = String::new();
+            for _ in 0..depth {
+                html.push_str("<table><tr><td>");
+            }
+            html.push_str("深處內容 &amp; 文字");
+            for _ in 0..depth {
+                html.push_str("</td></tr></table>");
+            }
+            let start = std::time::Instant::now();
+            let md = html_to_markdown(&html);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "depth {depth}");
+            assert!(md.contains("深處內容 & 文字"), "depth {depth}: {md}");
+        }
+        // Oversized flat HTML also degrades instead of feeding html2md.
+        let big = "<p>段落</p>".repeat(200_000);
+        assert!(html_to_markdown(&big).contains("段落"));
+    }
+
+    #[test]
+    fn normal_table_mail_still_converts_to_markdown_table() {
+        let html = "<table><tr><th>項目</th><th>金額</th></tr><tr><td>午餐</td><td>120</td></tr></table><p>謝謝</p>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("項目") && md.contains("午餐") && md.contains("謝謝"), "{md}");
+        assert!(md.contains('|'), "table structure lost: {md}");
     }
 
     #[test]

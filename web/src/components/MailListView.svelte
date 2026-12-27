@@ -241,6 +241,9 @@
   $effect(() => {
     if (selectAllEl) {
       selectAllEl.indeterminate = checkedLoadedCount > 0 && checkedLoadedCount < loadedCount
+      // Keep the DOM property in lockstep with the model even when a
+      // native toggle raced a refresh (same desync class as row boxes).
+      selectAllEl.checked = allChecked
     }
   })
 
@@ -368,6 +371,37 @@
     event.stopPropagation()
   }
 
+  /**
+   * Checkbox click: let the native toggle happen (preventDefault here
+   * used to leave the box visually empty while the batch bar already
+   * counted the row as selected — Svelte only rewrites the `checked`
+   * property when the bound value changes, and the prevented native
+   * toggle never happened). The selection model in App is the source
+   * of truth, so after it updates, re-sync the DOM property and
+   * aria-checked from the row's `checked` class. That covers the
+   * cases where the model value does not change (Shift+range keeping
+   * an already-checked row checked, busy rejection) and the native
+   * toggle would otherwise leave the box showing the opposite state.
+   */
+  function checkboxClick(thread: ThreadSummary, index: number, event: MouseEvent) {
+    event.stopPropagation()
+    const el = event.currentTarget as HTMLInputElement
+    onCheckboxClick(thread, index, event)
+    requestAnimationFrame(() => {
+      const row = el.closest('[data-thread-id]')
+      if (!row || !el.isConnected) return
+      const modelChecked = row.classList.contains('checked')
+      el.checked = modelChecked
+      el.setAttribute('aria-checked', String(modelChecked))
+    })
+  }
+
+  function senderTitle(thread: ThreadSummary): string {
+    const text = senderText(thread)
+    const email = thread.from.email
+    return email && !text.includes(email) ? `${text} <${email}>` : text
+  }
+
   /** Dragging a selected row drags the whole selection; dragging an
    *  unselected row drags just it (selection itself is left alone). */
   function rowDragStart(event: DragEvent, thread: ThreadSummary) {
@@ -463,6 +497,7 @@
           disabled={loadedCount === 0 || busy}
           bind:this={selectAllEl}
           checked={allChecked}
+          aria-checked={allChecked}
           onchange={() => {
             // Always delegate: App toggles (union all loaded, or drop
             // only the loaded rows when already all-checked) so checked
@@ -662,10 +697,8 @@
                     type="checkbox"
                     disabled={busy}
                     checked={checked}
-                    onclick={(e) => {
-                      e.preventDefault()
-                      onCheckboxClick(thread, item.index, e)
-                    }}
+                    aria-checked={checked}
+                    onclick={(e) => checkboxClick(thread, item.index, e)}
                     aria-label={`選取「${thread.subject}」（Ctrl 點選複選、Shift 點選範圍）`}
                   />
                 </span>
@@ -677,7 +710,7 @@
 
                 <div class="row-main">
                   <div class="row-line1">
-                    <span class="row-sender truncate">{senderText(thread)}</span>
+                    <span class="row-sender truncate" title={senderTitle(thread)}>{senderText(thread)}</span>
                     {#if thread.messageCount > 1}
                       <span class="thread-count" title={`這個對話共有 ${thread.messageCount} 封郵件`}>
                         <MessageSquare size={10} strokeWidth={2.4} />
@@ -715,7 +748,7 @@
                       </span>
                     {/if}
                   </div>
-                  <div class="row-subject truncate">
+                  <div class="row-subject truncate" title={thread.subject}>
                     {#each highlightParts(thread.subject, query) as part, i (i)}
                       {#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}
                     {/each}
@@ -839,10 +872,8 @@
                             type="checkbox"
                             disabled={busy}
                             checked={checked}
-                            onclick={(e) => {
-                              e.preventDefault()
-                              onCheckboxClick(thread, item.index, e)
-                            }}
+                            aria-checked={checked}
+                            onclick={(e) => checkboxClick(thread, item.index, e)}
                             aria-label={`選取「${thread.subject}」（Ctrl 點選複選、Shift 點選範圍）`}
                           />
                         </span>
@@ -888,10 +919,10 @@
                     <div class="card-body">
                       <div class="card-meta">
                         <Avatar name={contactName(thread.from)} email={thread.from.email} size={24} />
-                        <span class="card-sender truncate">{senderText(thread)}</span>
+                        <span class="card-sender truncate" title={senderTitle(thread)}>{senderText(thread)}</span>
                         <span class="card-time">{formatListTime(thread.latestDate)}</span>
                       </div>
-                      <h3 class="card-subject">
+                      <h3 class="card-subject" title={thread.subject}>
                         {#each highlightParts(thread.subject, query) as part, i (i)}
                           {#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}
                         {/each}

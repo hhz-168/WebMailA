@@ -343,6 +343,54 @@
     }
   }
 
+  /**
+   * Roving tabindex for the folder/label lists: one Tab stop (the
+   * active item), ArrowUp/Down/Home/End move focus within the list,
+   * ArrowRight/Left expand/collapse tree nodes. Without this, Tab
+   * walked every folder, label and per-label action button.
+   */
+  function navKeydown(event: KeyboardEvent) {
+    if (isImeComposing(event)) return
+    const target = event.target as HTMLElement | null
+    const current = target?.closest?.('[data-roving]') as HTMLElement | null
+    if (!current) return
+    const nav = current.closest('nav')
+    if (!nav) return
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      const toggle = current
+        .closest('.tree-row')
+        ?.querySelector<HTMLButtonElement>('.tree-toggle')
+      if (toggle) {
+        const expanded = toggle.getAttribute('aria-expanded') === 'true'
+        if ((event.key === 'ArrowRight') !== expanded) {
+          event.preventDefault()
+          event.stopPropagation()
+          toggle.click()
+        }
+      }
+      return
+    }
+    const delta =
+      event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    if (!delta && event.key !== 'Home' && event.key !== 'End') return
+    const items = [...nav.querySelectorAll<HTMLElement>('[data-roving]')].filter(
+      (el) => el.offsetParent !== null || el === document.activeElement
+    )
+    const idx = items.indexOf(current)
+    if (idx === -1) return
+    const next =
+      event.key === 'Home'
+        ? items[0]
+        : event.key === 'End'
+          ? items[items.length - 1]
+          : items[Math.min(items.length - 1, Math.max(0, idx + delta))]
+    if (next && next !== current) {
+      event.preventDefault()
+      event.stopPropagation()
+      next.focus()
+    }
+  }
+
   async function deleteFromEditor() {
     if (!editor || editor.mode !== 'edit' || editorBusy) return
     editorBusy = true
@@ -376,7 +424,7 @@
     </button>
   </div>
 
-  <nav class="sidebar-scroll scroll-dark scroll-area" aria-label="資料夾">
+  <nav class="sidebar-scroll scroll-dark scroll-area" aria-label="資料夾" onkeydown={navKeydown}>
     <div class="side-section-label">信箱</div>
     <ul class="nav-list">
       {#each folderRows as row (row.id)}
@@ -386,6 +434,8 @@
           <button
             class="nav-item"
             class:active
+            data-roving
+            tabindex={active ? 0 : -1}
             class:drop-target={dropKey === `special:${row.id}`}
             onclick={() => pickFolder(row.id)}
             oncontextmenu={(e) => {
@@ -463,6 +513,8 @@
               <button
                 class="nav-item"
                 class:active
+                data-roving
+                tabindex={active ? 0 : -1}
                 class:drop-target={dropKey === `rail:${folder.id}`}
                 onclick={() => pickFolder(folder.id)}
                 oncontextmenu={(e) => {
@@ -599,6 +651,7 @@
                 {#if row.hasChildren}
                   <button
                     type="button"
+                    tabindex="-1"
                     class="tree-toggle"
                     class:expanded={row.expanded}
                     onclick={() => toggleTreeNode(node.path)}
@@ -614,6 +667,8 @@
                 <button
                   type="button"
                   class="tree-item"
+                  data-roving
+                  tabindex={active ? 0 : -1}
                   onclick={() => {
                     if (node.selectable && node.folderId) pickFolder(node.folderId)
                     else if (row.hasChildren) toggleTreeNode(node.path)
@@ -723,6 +778,8 @@
           <button
             class="nav-item label-item"
             class:active
+            data-roving
+            tabindex={active ? 0 : -1}
             onclick={() => pickLabel(label.id)}
             oncontextmenu={(e) => {
               e.preventDefault()
@@ -746,6 +803,7 @@
             <button
               type="button"
               class="label-row-btn"
+              tabindex="-1"
               title={`編輯標籤「${label.name}」（改名/改色/刪除）`}
               aria-label={`編輯標籤 ${label.name}`}
               onclick={(e) => openEditLabel(label, e.currentTarget as HTMLElement)}
@@ -755,6 +813,7 @@
             <button
               type="button"
               class="label-row-btn danger"
+              tabindex="-1"
               title={`刪除標籤「${label.name}」（只移除標記，不刪郵件）`}
               aria-label={`刪除標籤 ${label.name}`}
               onclick={() => void onDeleteLabel(label)}

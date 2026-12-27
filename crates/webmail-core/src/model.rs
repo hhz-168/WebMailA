@@ -25,8 +25,11 @@ pub const LABELS: &[(&str, &str, &str)] = &[
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelDef {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub color: String,
 }
 
@@ -54,8 +57,16 @@ pub struct LabelDeleteResult {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Contact {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub email: String,
+}
+
+impl Default for Contact {
+    fn default() -> Self {
+        Self { name: String::new(), email: String::new() }
+    }
 }
 
 impl Contact {
@@ -84,12 +95,18 @@ impl Contact {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub mime: String,
+    #[serde(default)]
     pub size: u64,
     /// doc | sheet | slide | pdf | image | text | csv | archive | other
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub office: bool,
 }
 
@@ -114,6 +131,7 @@ pub struct UploadInfo {
 pub struct CalendarAttendee {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub email: String,
     /// NEEDS-ACTION | ACCEPTED | TENTATIVE | DECLINED | DELEGATED (upper-case, as sent)
     #[serde(default)]
@@ -128,6 +146,7 @@ pub struct CalendarAttendee {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarInvite {
+    #[serde(default)]
     pub uid: String,
     /// REQUEST | CANCEL | REPLY | PUBLISH (upper-case; empty when unknown)
     #[serde(default)]
@@ -178,6 +197,7 @@ pub struct CalendarInvite {
 #[serde(rename_all = "camelCase")]
 pub struct AuthMethodResult {
     /// pass | fail | softfail | neutral | none | temperror | permerror | ...
+    #[serde(default)]
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
@@ -220,6 +240,7 @@ fn default_auth_source() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ImapLocation {
     /// Server folder name exactly as returned by LIST (wire form).
+    #[serde(default)]
     pub folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
@@ -233,8 +254,10 @@ pub struct ImapLocation {
 #[serde(rename_all = "camelCase")]
 pub struct ServerFolderDef {
     /// Server folder name (wire form, used for SELECT/MOVE).
+    #[serde(default)]
     pub name: String,
     /// Human-readable name (modified UTF-7 decoded).
+    #[serde(default)]
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delimiter: Option<String>,
@@ -244,6 +267,7 @@ pub struct ServerFolderDef {
     pub special_use: Option<String>,
     /// Local view id this folder maps to: inbox/sent/drafts/archive/junk/
     /// trash, or `imap:<server name>` for custom folders.
+    #[serde(default)]
     pub local_id: String,
     /// False for \Noselect hierarchy nodes (expandable, not a mailbox).
     /// Defaults true so indexes written before this field still load.
@@ -438,6 +462,9 @@ pub fn validate_folder_segment(name: &str, delimiter: &str) -> Result<String, St
     if name.contains('"') || name.contains('\\') {
         return Err("資料夾名稱不能包含引號或反斜線".to_string());
     }
+    if name == "." || name == ".." {
+        return Err("資料夾名稱不能是「.」或「..」".to_string());
+    }
     if name.eq_ignore_ascii_case("INBOX") {
         return Err("INBOX 是系統保留名稱，不能使用".to_string());
     }
@@ -515,9 +542,15 @@ pub fn is_custom_folder_id(id: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Email {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub thread_id: String,
+    /// Missing folder in a damaged/legacy index must not brick the whole
+    /// vault; the message lands in the inbox view.
+    #[serde(default = "default_folder")]
     pub folder: String,
+    #[serde(default)]
     pub from: Contact,
     #[serde(default)]
     pub to: Vec<Contact>,
@@ -525,9 +558,11 @@ pub struct Email {
     pub cc: Vec<Contact>,
     #[serde(default)]
     pub bcc: Vec<Contact>,
+    #[serde(default)]
     pub subject: String,
     #[serde(default)]
     pub snippet: String,
+    #[serde(default = "default_date")]
     pub date: DateTime<Utc>,
     #[serde(default)]
     pub read: bool,
@@ -561,6 +596,11 @@ pub struct Email {
     /// Every known server location of this message (multi-folder sync).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imap_locations: Vec<ImapLocation>,
+    /// Account identity (see `AccountSettings::account_key`) this message
+    /// was synced from; `None` for local/demo mail and pre-account-key
+    /// indexes (backfilled once at open when settings are configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     /// The message disappeared from every synced server folder (moved to an
     /// unsynced folder or permanently deleted elsewhere). The local copy is
     /// kept — it may be the only one left — and flagged instead of deleted.
@@ -586,11 +626,31 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn default_folder() -> String {
+    "inbox".to_string()
+}
+
+fn default_date() -> DateTime<Utc> {
+    Utc::now()
+}
+
 fn default_category() -> String {
     "primary".to_string()
 }
 
 impl Email {
+    /// True when this message was synced from a different account than
+    /// `current_account_key`, or is legacy synced mail whose account
+    /// cannot be confirmed (no stamp, but server locations exist).
+    /// Local/demo mail (no stamp, no locations) belongs to no account
+    /// and is never "foreign", so local-only actions keep working.
+    pub fn belongs_to_other_account(&self, current_account_key: &str) -> bool {
+        match &self.account_key {
+            Some(key) => key != current_account_key,
+            None => !self.imap_locations.is_empty(),
+        }
+    }
+
     pub fn is_editable_folder(&self) -> bool {
         self.folder == "drafts"
     }
@@ -901,6 +961,33 @@ mod tests {
         // Encoding variants of the same folder still match.
         assert!(folder_names_equal("&XAhoSA-", "專案"));
         assert!(!folder_names_equal("&XAhoSA-", "專案2"));
+    }
+
+    #[test]
+    fn folder_segment_rejects_dot_names_and_email_defaults() {
+        assert!(validate_folder_segment(".", "/").is_err());
+        assert!(validate_folder_segment("..", "/").is_err());
+        assert!(validate_folder_segment(" . ", "/").is_err());
+        assert_eq!(validate_folder_segment("專案", "/").unwrap(), "專案");
+        // A damaged index entry missing folder/from/subject/date still loads.
+        let email: Email = serde_json::from_str(r#"{"id":"m-1"}"#).unwrap();
+        assert_eq!(email.folder, "inbox");
+        assert!(email.account_key.is_none());
+        let email: Email =
+            serde_json::from_str(r#"{"id":"m-1","accountKey":"a|b"}"#).unwrap();
+        assert_eq!(email.account_key.as_deref(), Some("a|b"));
+        // Foreign-account detection: stamped-other and legacy synced
+        // (locations but no stamp) are foreign; local/demo and
+        // stamped-current are not.
+        assert!(email.belongs_to_other_account("c|d"));
+        assert!(!email.belongs_to_other_account("a|b"));
+        let local: Email = serde_json::from_str(r#"{"id":"m-2"}"#).unwrap();
+        assert!(!local.belongs_to_other_account("a|b"));
+        let legacy: Email = serde_json::from_str(
+            r#"{"id":"m-3","imapLocations":[{"folder":"INBOX","uid":1,"uidValidity":7}]}"#,
+        )
+        .unwrap();
+        assert!(legacy.belongs_to_other_account("a|b"));
     }
 
     #[test]

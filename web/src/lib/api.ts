@@ -20,6 +20,7 @@ import type {
   ThreadSummary,
   UploadInfo
 } from './types'
+import { broadcastMutation, mutationKindFor } from './crossTab'
 
 let apiBase = ''
 let tauri = false
@@ -135,8 +136,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(message, res.status)
   }
-  if (res.status === 204) return undefined as T
-  return (await res.json()) as T
+  const data = res.status === 204 ? (undefined as T) : ((await res.json()) as T)
+  // Tell other tabs the mailbox changed so they refresh instead of
+  // showing (and operating on) a stale copy. Only on success: a
+  // failed mutation changed nothing.
+  const kind = mutationKindFor(init?.method, path)
+  if (kind) broadcastMutation(kind)
+  return data
 }
 
 export function attachmentUrl(emailId: string, attachmentId: string, download = false): string {

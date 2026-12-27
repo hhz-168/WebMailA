@@ -5,6 +5,7 @@
   import type { AppInfo, Contact } from '@/lib/types'
   import { MOD_KEY } from '@/lib/format'
   import { isImeComposing } from '@/lib/ime'
+  import { searchQueryWarnings } from '@/lib/searchQuery'
 
   interface Props {
     account: Contact
@@ -33,6 +34,31 @@
     inputEl?.focus()
     inputEl?.select()
   }
+
+  // Operator warnings (is:banana, from: with no value…) appear only
+  // after a typing pause or Enter, so mid-typing states like "from:"
+  // on the way to "from:maya" do not nag. The backend ignores those
+  // tokens and widens the result set; this is the explanation.
+  let settledQuery = $state('')
+  $effect(() => {
+    const next = searchQuery
+    const timer = setTimeout(() => (settledQuery = next), 700)
+    return () => clearTimeout(timer)
+  })
+  const warnings = $derived(
+    settledQuery === searchQuery ? searchQueryWarnings(settledQuery) : []
+  )
+
+  // The full placeholder truncates mid-word on phone widths; swap in
+  // a short one instead of letting it clip.
+  let narrow = $state(false)
+  $effect(() => {
+    const mq = window.matchMedia('(max-width: 720px)')
+    narrow = mq.matches
+    const onChange = (e: MediaQueryListEvent) => (narrow = e.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  })
 </script>
 
 <header class="topbar">
@@ -61,9 +87,11 @@
             e.preventDefault()
             if (searchQuery) searchQuery = ''
             else inputEl?.blur()
+          } else if (e.key === 'Enter' && !isImeComposing(e)) {
+            settledQuery = searchQuery
           }
         }}
-        placeholder="搜尋所有郵件、寄件人、標籤…  試試 is:unread from:maya"
+        placeholder={narrow ? '搜尋郵件…' : '搜尋所有郵件、寄件人、標籤…  試試 is:unread from:maya'}
         aria-label="搜尋郵件"
         autocomplete="off"
         spellcheck="false"
@@ -91,6 +119,12 @@
         <span>{MOD_KEY === '⌘' ? 'K' : 'Ctrl K'}</span>
       </button>
     </label>
+    {#if warnings.length > 0}
+      <div class="search-warning" role="status" aria-live="polite">
+        <CircleAlert size={13} strokeWidth={2.2} />
+        <span>{warnings.join('；')}</span>
+      </div>
+    {/if}
   </div>
 
   <div class="topbar-right">
@@ -208,10 +242,38 @@
   }
 
   .search-shell {
+    position: relative;
     flex: 1;
     display: flex;
     justify-content: center;
     min-width: 0;
+  }
+
+  .search-warning {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 40;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    width: max-content;
+    max-width: min(560px, calc(100vw - 24px));
+    padding: 8px 11px;
+    border-radius: 11px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: #9d3547;
+    background: #fdf3f4;
+    border: 1px solid rgba(180, 72, 90, 0.28);
+    box-shadow: 0 14px 34px -14px rgba(80, 20, 30, 0.4);
+  }
+
+  .search-warning :global(svg) {
+    flex: none;
+    margin-top: 2px;
   }
 
   .search-box {

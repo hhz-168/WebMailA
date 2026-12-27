@@ -72,6 +72,29 @@ pub struct IncomingMessage {
     pub calendar: Option<CalendarInvite>,
     /// DKIM/SPF/DMARC evidence from Authentication-Results / DKIM-Signature.
     pub auth: Option<AuthResults>,
+    /// Account identity stamped at sync time (see
+    /// `AccountSettings::account_key`); `None` when parsed standalone.
+    pub account_key: Option<String>,
+    /// Non-fatal import warnings (oversized attachment skipped etc.).
+    /// The message still imports and the sync cursor still advances.
+    pub warnings: Vec<String>,
+}
+
+/// Import caps for poison mail: one message must not bloat the index,
+/// the vault, or memory beyond these bounds.
+pub(crate) const MAX_SUBJECT_CHARS: usize = 1000;
+pub(crate) const MAX_RECIPIENTS_PER_FIELD: usize = 200;
+pub(crate) const MAX_ATTACHMENTS_PER_MESSAGE: usize = 100;
+pub(crate) const MAX_ATTACHMENT_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MAX_RAW_BYTES_FOR_ATTACHMENTS: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_BODY_CHARS: usize = 1_000_000;
+
+pub(crate) fn truncate_chars(value: String, max: usize) -> String {
+    if value.chars().count() <= max {
+        value
+    } else {
+        value.chars().take(max).collect()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -318,32 +341,40 @@ fn incremental_fetch_range(last_uid: u32) -> Option<String> {
 
 /// Highest UID the saved sync state may advance to after one fetch batch.
 ///
-/// A message that failed to parse must not be skipped forever: when any
-/// fetched UID failed, advancement stops below the lowest failed UID
-/// (successes above it are re-fetched next sync and deduped), and a
-/// failure with unknown UID blocks advancement entirely. `base` is the
-/// previous `last_uid` for incremental fetches and 0 for a
-/// latest-`limit` fetch, where the same rule makes the next sync
-/// incremental from just below the failure instead of past it.
+/// Two failure kinds are treated differently:
+/// * Parse failures (`parse_failed_uids`) are deterministic for the same
+///   bytes: re-fetching the poison message every sync would wedge the
+///   folder forever (every later sync re-downloads it and the cursor
+///   never moves). The caller records the failure in the sync report
+///   and the cursor advances past it; the message is skipped, not
+///   imported.
+/// * Other failures (`blocking_failed_uids`, e.g. the server returned a
+///   FETCH with no body) may be transient: advancement stops below the
+///   lowest such UID so the next sync retries it (successes above it
+///   are re-fetched and deduped). A failure with unknown UID blocks
+///   advancement entirely, since there is no UID to advance past.
+///
+/// `base` is the previous `last_uid` for incremental fetches and 0 for a
+/// latest-`limit` fetch.
 fn advance_last_uid(
     base: u32,
     success_uids: &[u32],
-    failed_uids: &[u32],
+    parse_failed_uids: &[u32],
+    blocking_failed_uids: &[u32],
     unknown_uid_failure: bool,
 ) -> u32 {
     if unknown_uid_failure {
         return base;
     }
-    match failed_uids.iter().min() {
-        None => success_uids.iter().copied().max().unwrap_or(base).max(base),
-        Some(lowest_failed) => success_uids
-            .iter()
-            .copied()
-            .filter(|uid| uid < lowest_failed)
-            .max()
-            .unwrap_or(base)
-            .max(base),
-    }
+    let cap = blocking_failed_uids.iter().min().copied();
+    success_uids
+        .iter()
+        .chain(parse_failed_uids.iter())
+        .copied()
+        .filter(|uid| cap.map(|cap| *uid < cap).unwrap_or(true))
+        .max()
+        .unwrap_or(base)
+        .max(base)
 }
 
 /// Whether folder reconciliation may run after a sync.
@@ -610,14 +641,7 @@ fn parse_sync_state(raw: &[u8]) -> Option<SyncState> {
 /// different login) must not reuse UID cursors, or incremental sync
 /// would skip mail and reconciliation would strip locations.
 fn sync_account_key(settings: &AccountSettings) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        settings.email.trim().to_ascii_lowercase(),
-        settings.login_username().to_ascii_lowercase(),
-        settings.imap_host.trim().to_ascii_lowercase(),
-        settings.imap_port,
-        settings.imap_security
-    )
+    settings.account_key()
 }
 
 fn load_sync_state(store: &Store, account: &str) -> SyncState {
@@ -734,7 +758,7 @@ pub fn sync_folders(
     // treating server flags as authoritative below, so offline edits are
     // not reverted by the reconcile. Failures keep the ops queued and
     // skip the flag reconcile this run (import still proceeds).
-    let flush = push_flag_ops_on_session(store, &mut session);
+    let flush = push_flag_ops_on_session(store, &mut session, &account);
     let flush_failed = !flush.errors.is_empty();
 
     let mut reports: Vec<FolderSyncReport> = Vec::new();
@@ -808,7 +832,7 @@ pub fn sync_folders(
             let include_labels = label_sync_supported != Some(false);
             match store.queue_flag_migration(&entries, include_labels) {
                 Ok(_) => {
-                    let migration_flush = push_flag_ops_on_session(store, &mut session);
+                    let migration_flush = push_flag_ops_on_session(store, &mut session, &account);
                     if migration_flush.errors.is_empty() {
                         migration_ok = true;
                         // Only folders whose flags were actually read
@@ -1052,7 +1076,11 @@ fn sync_one_folder(
 
     let base_uid = fetch_from.unwrap_or(0);
     let mut success_uids: Vec<u32> = Vec::new();
-    let mut failed_uids: Vec<u32> = Vec::new();
+    // Parse failures: skipped permanently (cursor advances past them).
+    let mut parse_failed_uids: Vec<u32> = Vec::new();
+    // Transient failures (e.g. FETCH without a body): cursor must not
+    // pass them, so the next sync retries.
+    let mut blocking_failed_uids: Vec<u32> = Vec::new();
     let mut unknown_uid_failure = false;
     let mut fetched_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if exists > 0 {
@@ -1104,9 +1132,9 @@ fn sync_one_folder(
                             None => {
                                 report
                                     .errors
-                                    .push("伺服器回傳的郵件缺少內容，已略過".to_string());
+                                    .push("伺服器回傳的郵件缺少內容，本次略過，下次同步會重試".to_string());
                                 match uid {
-                                    Some(uid) => failed_uids.push(uid),
+                                    Some(uid) => blocking_failed_uids.push(uid),
                                     None => unknown_uid_failure = true,
                                 }
                                 continue;
@@ -1136,8 +1164,14 @@ fn sync_one_folder(
                             uid,
                             uid_validity,
                         ) {
-                            Some(msg) => {
+                            Some(mut msg) => {
                                 report.fetched += 1;
+                                if !state.account.is_empty() {
+                                    msg.account_key = Some(state.account.clone());
+                                }
+                                for warning in &msg.warnings {
+                                    report.errors.push(warning.clone());
+                                }
                                 match uid {
                                     Some(uid) => success_uids.push(uid),
                                     // Imported without a UID: advancing
@@ -1147,12 +1181,23 @@ fn sync_one_folder(
                                 incoming.push(msg);
                             }
                             None => {
-                                report
-                                    .errors
-                                    .push("無法解析一封郵件內容，已略過".to_string());
+                                // Poison message: parsing the same bytes
+                                // will fail again next sync, so record it
+                                // explicitly and let the cursor advance
+                                // past it instead of wedging the folder.
                                 match uid {
-                                    Some(uid) => failed_uids.push(uid),
-                                    None => unknown_uid_failure = true,
+                                    Some(uid) => {
+                                        report.errors.push(format!(
+                                            "無法解析一封郵件內容（資料夾「{folder}」UID {uid}），已略過並推進同步游標；這封郵件不會匯入本機，如需查看請用其他郵件程式開啟伺服器上的原件"
+                                        ));
+                                        parse_failed_uids.push(uid);
+                                    }
+                                    None => {
+                                        report.errors.push(
+                                            "無法解析一封郵件內容（伺服器未回傳 UID），已略過；同步游標本次不推進".to_string(),
+                                        );
+                                        unknown_uid_failure = true;
+                                    }
                                 }
                             }
                         }
@@ -1195,7 +1240,8 @@ fn sync_one_folder(
     // current-validity location and old locations may be dropped.
     let full_coverage = exists == 0
         || (fetch_from.is_none()
-        && failed_uids.is_empty()
+        && blocking_failed_uids.is_empty()
+        && parse_failed_uids.is_empty()
         && !unknown_uid_failure
         && present_uids
             .as_ref()
@@ -1218,7 +1264,8 @@ fn sync_one_folder(
     let last_uid = advance_last_uid(
         base_uid,
         &success_uids,
-        &failed_uids,
+        &parse_failed_uids,
+        &blocking_failed_uids,
         unknown_uid_failure,
     );
     report.last_uid = last_uid;
@@ -1260,7 +1307,7 @@ pub fn push_flag_ops(store: &Store, settings: &AccountSettings) -> Result<FlagPu
         return Ok(FlagPushReport::default());
     }
     let mut session = connect_imap(settings)?;
-    let report = push_flag_ops_on_session(store, &mut session);
+    let report = push_flag_ops_on_session(store, &mut session, &settings.account_key());
     let _ = session.logout();
     Ok(report)
 }
@@ -1277,6 +1324,7 @@ pub fn push_flag_ops(store: &Store, settings: &AccountSettings) -> Result<FlagPu
 fn push_flag_ops_on_session(
     store: &Store,
     session: &mut imap::Session<imap::Connection>,
+    current_account_key: &str,
 ) -> FlagPushReport {
     let mut report = FlagPushReport::default();
     let ops = store.pending_flag_ops();
@@ -1320,6 +1368,19 @@ fn push_flag_ops_on_session(
             continue;
         };
         if email.imap_locations.is_empty() || email.remote_deleted {
+            done.insert(op.email_id.clone(), (op.add.clone(), op.remove.clone()));
+            continue;
+        }
+        // Mail from a previous account: its folder/UID locations belong
+        // to the old server, so STOREing them here could flag an
+        // unrelated message on the current account. Drop the op (the
+        // queue is cleared on account switch anyway, so it could never
+        // be replayed against the original account) and say so.
+        if email.belongs_to_other_account(current_account_key) {
+            report.errors.push(format!(
+                "「{}」屬於其他帳號（切換帳號前的郵件），旗標同步已捨棄，未變更目前帳號的伺服器；切回原帳號後再操作",
+                email.subject
+            ));
             done.insert(op.email_id.clone(), (op.add.clone(), op.remove.clone()));
             continue;
         }
@@ -2346,14 +2407,22 @@ pub fn parse_fetched_message(
 ) -> Option<IncomingMessage> {
     let parsed = MessageParser::default().parse(raw)?;
 
-    let message_id = parsed.message_id().map(normalize_message_id).filter(|s| !s.is_empty());
+    let mut warnings: Vec<String> = Vec::new();
+    let message_id = parsed
+        .message_id()
+        .map(normalize_message_id)
+        .map(|s| truncate_chars(s, 1000))
+        .filter(|s| !s.is_empty());
     let dedupe_key = message_id.clone().unwrap_or_else(|| {
         let mut hasher = Sha256::new();
         hasher.update(raw);
         format!("raw-{}", hex::encode(&hasher.finalize()[..16]))
     });
 
-    let subject = parsed.subject().map(|s| s.trim().to_string()).unwrap_or_default();
+    let subject = truncate_chars(
+        parsed.subject().map(|s| s.trim().to_string()).unwrap_or_default(),
+        MAX_SUBJECT_CHARS,
+    );
     let from_list = parsed.from().map(contacts_from_list).unwrap_or_default();
     let from = from_list
         .first()
@@ -2371,11 +2440,25 @@ pub fn parse_fetched_message(
 
     let references = parsed
         .references()
-        .map(|list| list.iter().map(normalize_message_id).filter(|s| !s.is_empty()).collect())
+        .map(|list| {
+            list.iter()
+                .take(100)
+                .map(normalize_message_id)
+                .map(|s| truncate_chars(s, 1000))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     let in_reply_to = parsed
         .in_reply_to()
-        .map(|list| list.iter().map(normalize_message_id).filter(|s| !s.is_empty()).collect())
+        .map(|list| {
+            list.iter()
+                .take(100)
+                .map(normalize_message_id)
+                .map(|s| truncate_chars(s, 1000))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
     // Prefer HTML (converted to Markdown) for rich formatting, falling back to plain text.
@@ -2387,7 +2470,7 @@ pub fn parse_fetched_message(
         .text_bodies()
         .map(|c| c.into_owned())
         .find(|s| !s.trim().is_empty() && !s.contains("BEGIN:VCALENDAR"));
-    let body_md = match (html_text, plain_text) {
+    let body_md = truncate_chars(match (html_text, plain_text) {
         (Some(html), Some(plain)) => {
             let converted = html_to_markdown(&html);
             if converted.trim().is_empty() {
@@ -2399,7 +2482,7 @@ pub fn parse_fetched_message(
         (Some(html), None) => html_to_markdown(&html),
         (None, Some(plain)) => plain.trim().to_string(),
         (None, None) => String::new(),
-    };
+    }, MAX_BODY_CHARS);
 
     // Calendar invite: a text/calendar part (method parameter) or an .ics
     // attachment. Search every part; the .ics bytes are also kept as a
@@ -2417,6 +2500,9 @@ pub fn parse_fetched_message(
             || mime.eq_ignore_ascii_case("application/ics")
             || name.ends_with(".ics")
         {
+            if part.decoded().len() > 1024 * 1024 {
+                continue;
+            }
             let bytes = part.decoded().to_vec();
             if bytes.is_empty() {
                 continue;
@@ -2433,7 +2519,21 @@ pub fn parse_fetched_message(
     let auth = parse_auth_results(raw);
 
     let mut attachments = Vec::new();
+    let mut attachment_total: usize = 0;
+    let raw_too_large = raw.len() > MAX_RAW_BYTES_FOR_ATTACHMENTS;
+    if raw_too_large {
+        warnings.push(format!(
+            "郵件原始大小 {} bytes 超過上限，附件已略過（郵件本文仍匯入）",
+            raw.len()
+        ));
+    }
     for (idx, part) in parsed.attachments().enumerate() {
+        if attachments.len() >= MAX_ATTACHMENTS_PER_MESSAGE {
+            warnings.push(format!(
+                "附件數量超過 {MAX_ATTACHMENTS_PER_MESSAGE} 個上限，其餘附件已略過"
+            ));
+            break;
+        }
         let mime = part
             .content_type()
             .map(|ct| {
@@ -2442,6 +2542,10 @@ pub fn parse_fetched_message(
                 format!("{base}/{sub}")
             })
             .unwrap_or_else(|| "application/octet-stream".to_string());
+        let mime = truncate_chars(
+            mime.chars().filter(|c| !c.is_control()).collect::<String>().to_ascii_lowercase(),
+            200,
+        );
         let name = part
             .attachment_name()
             .map(|s| s.trim().to_string())
@@ -2449,9 +2553,26 @@ pub fn parse_fetched_message(
         if name.is_none() && matches!(part.kind(), PartKind::Text | PartKind::Html) {
             continue;
         }
-        let name = name.unwrap_or_else(|| format!("attachment-{}.{}", idx + 1, extension_for_mime(&mime)));
+        // Incoming names get the same sanitization as uploads (path
+        // separators, Windows reserved names, control chars, length).
+        let raw_name = name.unwrap_or_else(|| {
+            format!("attachment-{}.{}", idx + 1, extension_for_mime(&mime))
+        });
+        let name = crate::store::upload_file_name(Some(&raw_name), extension_for_mime(&mime));
+        if raw_too_large {
+            continue;
+        }
+        let decoded_len = part.decoded().len();
+        if attachment_total.saturating_add(decoded_len) > MAX_ATTACHMENT_TOTAL_BYTES {
+            warnings.push(format!(
+                "附件「{name}」使單封附件總量超過 {}MB 上限，已略過該附件",
+                MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
         // Zero-byte attachments are real attachments; keep them.
         let bytes = part.decoded().to_vec();
+        attachment_total += bytes.len();
         attachments.push(IncomingAttachment { name, mime, bytes });
     }
 
@@ -2460,7 +2581,11 @@ pub fn parse_fetched_message(
             a.mime.eq_ignore_ascii_case("text/calendar")
                 || a.name.to_ascii_lowercase().ends_with(".ics")
         });
-        if !already {
+        if !already
+            && attachments.len() < MAX_ATTACHMENTS_PER_MESSAGE
+            && attachment_total.saturating_add(bytes.len()) <= MAX_ATTACHMENT_TOTAL_BYTES
+            && !raw_too_large
+        {
             attachments.push(IncomingAttachment {
                 name: "invite.ics".to_string(),
                 mime: "text/calendar".to_string(),
@@ -2483,7 +2608,11 @@ pub fn parse_fetched_message(
         date,
         read: seen,
         starred: flagged,
-        keywords,
+        keywords: keywords
+            .into_iter()
+            .take(200)
+            .map(|k| truncate_chars(k, 255))
+            .collect(),
         body_md,
         attachments,
         imap_uid,
@@ -2492,22 +2621,31 @@ pub fn parse_fetched_message(
         raw_size: raw.len() as u64,
         calendar,
         auth,
+        account_key: None,
+        warnings,
     })
 }
 
 fn contacts_from_list(list: AddressList<'_>) -> Vec<Contact> {
     let mut out: Vec<Contact> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for mailbox in list.mailboxes() {
+        if out.len() >= MAX_RECIPIENTS_PER_FIELD {
+            break;
+        }
         let Some(email) = mailbox.address().map(|s| s.trim().to_string()) else {
             continue;
         };
-        if email.is_empty() || !email.contains('@') {
+        if email.is_empty() || !email.contains('@') || email.chars().count() > 320 {
             continue;
         }
-        if out.iter().any(|c| c.email.eq_ignore_ascii_case(&email)) {
+        if !seen.insert(email.to_ascii_lowercase()) {
             continue;
         }
-        let name = mailbox.name().map(|s| s.trim().to_string()).unwrap_or_default();
+        let name = truncate_chars(
+            mailbox.name().map(|s| s.trim().to_string()).unwrap_or_default(),
+            200,
+        );
         out.push(Contact::new(name, email));
     }
     out
@@ -3534,21 +3672,27 @@ JVBERi0xLjQ=\r\n\
     }
 
     #[test]
-    fn last_uid_never_advances_past_parse_failure() {
+    fn last_uid_advances_past_parse_failure_but_not_transient_failure() {
         // All succeed: advance to the highest.
-        assert_eq!(advance_last_uid(10, &[11, 12, 15], &[], false), 15);
-        // Failure at 12: successes above it do not count.
-        assert_eq!(advance_last_uid(10, &[11, 13, 15], &[12], false), 11);
-        // Failure is the first new UID: stay at base.
-        assert_eq!(advance_last_uid(10, &[13], &[11], false), 10);
-        // Non-incremental batch (base 0) with a failure: next sync is
-        // incremental from just below the failure.
-        assert_eq!(advance_last_uid(0, &[90, 92], &[91], false), 90);
-        assert_eq!(advance_last_uid(0, &[92], &[91], false), 0);
+        assert_eq!(advance_last_uid(10, &[11, 12, 15], &[], &[], false), 15);
+        // Poison message at 12: cursor advances past it (the failure is
+        // recorded in the sync report by the caller), so the folder is
+        // not wedged re-fetching it forever.
+        assert_eq!(advance_last_uid(10, &[11, 13, 15], &[12], &[], false), 15);
+        // Poison message is the only / highest new UID: still advance.
+        assert_eq!(advance_last_uid(10, &[13], &[11], &[], false), 13);
+        assert_eq!(advance_last_uid(10, &[11], &[12], &[], false), 12);
+        assert_eq!(advance_last_uid(0, &[], &[91], &[], false), 91);
+        // Transient failure (no body) at 12: successes above it do not
+        // count; the next sync retries from below it.
+        assert_eq!(advance_last_uid(10, &[11, 13, 15], &[], &[12], false), 11);
+        assert_eq!(advance_last_uid(10, &[13], &[], &[11], false), 10);
+        // Parse failure below a transient failure still counts.
+        assert_eq!(advance_last_uid(10, &[11], &[12], &[13], false), 12);
         // Unknown-UID failure blocks advancement entirely.
-        assert_eq!(advance_last_uid(10, &[11, 12], &[], true), 10);
+        assert_eq!(advance_last_uid(10, &[11, 12], &[13], &[], true), 10);
         // Nothing fetched: unchanged.
-        assert_eq!(advance_last_uid(10, &[], &[], false), 10);
+        assert_eq!(advance_last_uid(10, &[], &[], &[], false), 10);
     }
 
     #[test]
@@ -3754,7 +3898,7 @@ JVBERi0xLjQ=\r\n\
             labels: vec![], attachments: vec![], category: "primary".into(),
             cover: None, message_id: Some("x@example.com".into()),
             imap_uid: None, uid_validity: None, imap_folder: None,
-            imap_locations: vec![], remote_deleted: false,
+            imap_locations: vec![], account_key: None, remote_deleted: false,
             raw_sha256: None, raw_size: None, calendar: None, auth: None,
             body_md: "hi".into(),
         };
@@ -3775,6 +3919,36 @@ JVBERi0xLjQ=\r\n\
         assert!(!advance_sync_state_past_move(&mut state, &loc, u32::MAX));
     }
 
+
+    #[test]
+    fn parse_caps_subject_recipients_attachments_and_sanitizes_names() {
+        let mut raw = String::new();
+        raw.push_str("From: Alice <alice@example.com>\r\n");
+        let tos: Vec<String> = (0..500).map(|i| format!("user{i}@example.com")).collect();
+        raw.push_str(&format!("To: {}\r\n", tos.join(", ")));
+        raw.push_str(&format!("Subject: {}\r\n", "題".repeat(5000)));
+        raw.push_str("MIME-Version: 1.0\r\n");
+        raw.push_str("Content-Type: multipart/mixed; boundary=BB\r\n\r\n");
+        raw.push_str("--BB\r\nContent-Type: text/plain\r\n\r\nhello\r\n");
+        raw.push_str("--BB\r\nContent-Type: application/octet-stream\r\n");
+        raw.push_str("Content-Disposition: attachment; filename=\"../../evil\\name.txt\"\r\n\r\nDATA\r\n");
+        for i in 0..150 {
+            raw.push_str(&format!(
+                "--BB\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"f{i}.txt\"\r\n\r\nx\r\n"
+            ));
+        }
+        raw.push_str("--BB--\r\n");
+        let msg = parse_fetched_message(
+            raw.as_bytes(), "INBOX", "inbox", false, false, vec![], None, Some(1), Some(1),
+        )
+        .unwrap();
+        assert_eq!(msg.subject.chars().count(), MAX_SUBJECT_CHARS);
+        assert!(msg.to.len() <= MAX_RECIPIENTS_PER_FIELD, "{}", msg.to.len());
+        assert_eq!(msg.attachments.len(), MAX_ATTACHMENTS_PER_MESSAGE);
+        assert!(!msg.warnings.is_empty());
+        let first = &msg.attachments[0].name;
+        assert!(!first.contains('/') && !first.contains('\\') && !first.contains(".."), "{first}");
+    }
 
     #[test]
     fn sync_account_key_includes_server_identity() {

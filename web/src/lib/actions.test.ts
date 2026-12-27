@@ -14,7 +14,10 @@ import {
   singleSelection,
   targetCapabilities,
   threadQuickActions,
-  toggleChecked
+  toggleActionFor,
+  toggleChecked,
+  toggleFamilyOf,
+  canQueueToggle
 } from './actions'
 import type { ThreadSummary } from './types'
 
@@ -414,5 +417,48 @@ describe('bulkOutcome', () => {
     expect(bulkOutcome('addLabel', 3, 1, 0, 0)).toBe('success')
     expect(bulkOutcome('removeLabel', 3, 0, 0, 0)).toBe('failed')
     expect(bulkOutcome('addLabel', 3, 1, 0, 1)).toBe('partial')
+  })
+})
+
+describe('archive reason for self-sent threads', () => {
+  it('explains the sent copy inside a multi-message thread', () => {
+    const caps = targetCapabilities([thread({ latestFolder: 'sent', messageCount: 2 })])
+    expect(caps.canArchive).toBe(false)
+    expect(caps.archiveReason).toContain('已寄出的副本')
+    expect(caps.archiveReason).toContain('寄給自己')
+  })
+
+  it('keeps the short reason for a single sent mail', () => {
+    const caps = targetCapabilities([thread({ latestFolder: 'sent', messageCount: 1 })])
+    expect(caps.archiveReason).toBe('已寄出的郵件不能封存')
+  })
+})
+
+describe('toggle queue logic', () => {
+  it('maps toggle actions to families and leaves moves alone', () => {
+    expect(toggleFamilyOf('star')).toBe('star')
+    expect(toggleFamilyOf('unstar')).toBe('star')
+    expect(toggleFamilyOf('markRead')).toBe('read')
+    expect(toggleFamilyOf('markUnread')).toBe('read')
+    expect(toggleFamilyOf('important')).toBe('important')
+    expect(toggleFamilyOf('archive')).toBeNull()
+    expect(toggleFamilyOf('delete')).toBeNull()
+    expect(toggleFamilyOf('addLabel')).toBeNull()
+  })
+
+  it('recomputes direction from current state so s-s toggles back', () => {
+    const base = { starred: false, unread: true, important: false }
+    expect(toggleActionFor('star', base)).toBe('star')
+    expect(toggleActionFor('star', { ...base, starred: true })).toBe('unstar')
+    expect(toggleActionFor('read', base)).toBe('markRead')
+    expect(toggleActionFor('read', { ...base, unread: false })).toBe('markUnread')
+    expect(toggleActionFor('important', base)).toBe('important')
+    expect(toggleActionFor('important', { ...base, important: true })).toBe('unimportant')
+  })
+
+  it('caps the queue', () => {
+    expect(canQueueToggle(0)).toBe(true)
+    expect(canQueueToggle(3)).toBe(true)
+    expect(canQueueToggle(4)).toBe(false)
   })
 })

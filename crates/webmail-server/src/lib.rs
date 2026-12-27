@@ -1,5 +1,6 @@
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Path, Query, Request, State};
+use axum::http::request::Parts;
 use axum::middleware::{self, Next};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -18,7 +19,7 @@ use webmail_core::mailio;
 use webmail_core::media::render_media;
 use webmail_core::mailio::{RawEml, RawEmlError};
 use webmail_core::model::{
-    Attachment, Bootstrap, FolderCreateRequest, FolderDeleteRequest, FolderOpResult,
+    Attachment, Bootstrap, Email, FolderCreateRequest, FolderDeleteRequest, FolderOpResult,
     FolderRenameRequest, LabelInfo, LabelRequest, MoveToFolderRequest, ThreadDetail,
 };
 use webmail_core::office::{OfficeError, OnlyOfficeConfig};
@@ -33,6 +34,10 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub http: reqwest::Client,
     pub sync: Arc<SyncCoordinator>,
+    /// Serializes RSVP replies so a double-click (or two tabs) cannot
+    /// send two METHOD:REPLY mails for the same invite; the second
+    /// request observes the recorded RSVP state and becomes a no-op.
+    pub rsvp_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -41,7 +46,7 @@ impl AppState {
             .timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { store, http, sync: Arc::new(SyncCoordinator::new()) }
+        Self { store, http, sync: Arc::new(SyncCoordinator::new()), rsvp_lock: Arc::new(tokio::sync::Mutex::new(())) }
     }
 }
 
@@ -365,6 +370,137 @@ fn api_router() -> Router<AppState> {
         .route("/office/callback", post(office_callback))
 }
 
+// ---------------------------------------------------------------------------
+// API extractors with uniform Chinese JSON errors
+//
+// Axum's built-in Json/Query/Path rejections are English plain text
+// (400 syntax / 422 data / 413 too large / 415 content type). The UI
+// surfaces `error` from JSON, so every extractor rejection is mapped to
+// the same `{ "error": "..." }` shape as handler errors, keeping the
+// original status code. Unknown query parameters are still ignored by
+// the query structs that do not deny them; structs with
+// `deny_unknown_fields` (e.g. ThreadQuery, shared with bulk-query JSON)
+// reject them as a Chinese 400 instead.
+// ---------------------------------------------------------------------------
+
+/// Convert an axum extractor rejection into Chinese JSON, preserving
+/// its status code (400/413/415/422).
+async fn rejection_response(rejection: impl IntoResponse) -> Response {
+    let resp = rejection.into_response();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 8192)
+        .await
+        .unwrap_or_default();
+    let detail = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            format!("請求內容過大，已拒絕（{detail}）")
+        }
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            format!("不支援的內容類型（{detail}），請使用 application/json")
+        }
+        StatusCode::UNPROCESSABLE_ENTITY => {
+            format!("請求資料格式錯誤：{detail}")
+        }
+        _ => format!("請求參數錯誤：{detail}"),
+    };
+    error_json(status, message)
+}
+
+struct ApiJson<T>(T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(ApiJson(value)),
+            Err(rejection) => Err(rejection_response(rejection).await),
+        }
+    }
+}
+
+struct ApiQuery<T>(T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(ApiQuery(value)),
+            Err(rejection) => Err(rejection_response(rejection).await),
+        }
+    }
+}
+
+struct ApiPath<T>(T);
+
+impl<T, S> FromRequestParts<S> for ApiPath<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(ApiPath(value)),
+            Err(rejection) => Err(rejection_response(rejection).await),
+        }
+    }
+}
+
+/// Per-request id cap for bulk / move-to-folder. The core allows 100k
+/// (bulk-query over a whole folder), but an explicit id list this large
+/// is a client bug or abuse; reject it up front with a clear message
+/// instead of doing the work.
+const MAX_IDS_PER_REQUEST: usize = 10_000;
+
+fn ids_limit_error(count: usize) -> Option<Response> {
+    if count > MAX_IDS_PER_REQUEST {
+        Some(error_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "一次最多操作 {MAX_IDS_PER_REQUEST} 封郵件，請分批操作（本次送出 {count} 封）"
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Error line for mail that belongs to a previous account. Such mail
+/// must never be mutated local-only (the user would believe the server
+/// copy changed too) nor written back to the current account's server.
+fn foreign_account_error(email: &Email) -> String {
+    format!(
+        "「{}」未變更：此信屬於其他帳號（切換帳號前的郵件），未變更；切回原帳號後再操作",
+        email.subject
+    )
+}
+
+/// True when the stored settings still name the same account as the
+/// snapshot an operation started with. Checked again after taking the
+/// exclusive sync lock, so an account switch while waiting for the
+/// lock cannot make the operation run against the old account.
+fn settings_account_unchanged(
+    store: &Store,
+    snapshot: &webmail_core::settings::AccountSettings,
+) -> bool {
+    store.settings().account_key() == snapshot.account_key()
+}
+
+const ACCOUNT_CHANGED_MESSAGE: &str =
+    "帳號設定已變更（可能已切換帳號），本次操作未執行，請重新整理後再試";
+
 fn error_json(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
@@ -375,6 +511,7 @@ fn store_error_response(err: StoreError) -> Response {
             error_json(StatusCode::NOT_FOUND, err.to_string())
         }
         StoreError::Invalid(_) => error_json(StatusCode::BAD_REQUEST, err.to_string()),
+        StoreError::Conflict(_) => error_json(StatusCode::CONFLICT, err.to_string()),
         StoreError::Office(office_err) => match office_err {
             OfficeError::Disabled => error_json(StatusCode::SERVICE_UNAVAILABLE, office_err.to_string()),
             OfficeError::Unsupported | OfficeError::InvalidToken => error_json(StatusCode::BAD_REQUEST, office_err.to_string()),
@@ -412,7 +549,7 @@ async fn bootstrap(State(state): State<AppState>) -> Json<Bootstrap> {
 /// With `limit`/`cursor`/`offset` present, returns a ThreadPage
 /// ({threads,total,nextCursor,hasMore}) for the virtualized list;
 /// without them, the legacy bare array of all summaries.
-async fn create_label(State(state): State<AppState>, Json(req): Json<LabelRequest>) -> Response {
+async fn create_label(State(state): State<AppState>, ApiJson(req): ApiJson<LabelRequest>) -> Response {
     match state.store.create_label(req) {
         Ok(info) => (StatusCode::CREATED, Json::<LabelInfo>(info)).into_response(),
         Err(err) => store_error_response(err),
@@ -433,13 +570,31 @@ async fn flush_flag_ops(state: &AppState) -> Option<String> {
     let store = state.store.clone();
     let coordinator = state.sync.clone();
     match tokio::task::spawn_blocking(move || {
-        coordinator.run_exclusive_blocking(|| mailio::push_flag_ops(&store, &settings))
+        coordinator.run_exclusive_blocking(|| {
+            // Re-read settings inside the lock: the snapshot above may
+            // name the previous account if the user switched while this
+            // flush waited. Queued ops belong to the current account
+            // (the queue is cleared on account switch, and foreign-mail
+            // ops are dropped by the push itself), so pushing with the
+            // fresh settings is the safe choice; never push with the
+            // stale snapshot.
+            let fresh = store.settings();
+            if !fresh.imap_configured() || fresh.password.is_empty() {
+                return Ok(mailio::FlagPushReport::default());
+            }
+            let _ = &settings;
+            mailio::push_flag_ops(&store, &fresh)
+        })
     })
     .await
     {
         Ok(Ok(report)) => {
             if report.errors.is_empty() {
                 None
+            } else if report.errors[0].contains("已捨棄") {
+                // Dropped on purpose (e.g. previous-account mail): it
+                // will NOT be retried, so do not claim otherwise.
+                Some(report.errors[0].clone())
             } else {
                 Some(format!(
                     "本機已更新，但同步到伺服器失敗，將於下次同步重試：{}",
@@ -456,8 +611,8 @@ async fn flush_flag_ops(state: &AppState) -> Option<String> {
 
 async fn update_label(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<LabelRequest>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(req): ApiJson<LabelRequest>,
 ) -> Response {
     match state.store.update_label(&id, req) {
         Ok(mut info) => {
@@ -468,7 +623,7 @@ async fn update_label(
     }
 }
 
-async fn delete_label(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn delete_label(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
     match state.store.delete_label(&id) {
         Ok(mut result) => {
             result.sync_error = flush_flag_ops(&state).await;
@@ -478,7 +633,7 @@ async fn delete_label(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
-async fn list_threads(State(state): State<AppState>, Query(query): Query<ThreadQuery>) -> Response {
+async fn list_threads(State(state): State<AppState>, ApiQuery(query): ApiQuery<ThreadQuery>) -> Response {
     if query.limit.is_some() || query.cursor.is_some() || query.offset.is_some() {
         match state.store.list_threads_page(&query) {
             Ok(page) => Json(page).into_response(),
@@ -489,7 +644,10 @@ async fn list_threads(State(state): State<AppState>, Query(query): Query<ThreadQ
     }
 }
 
-async fn bulk_query(State(state): State<AppState>, Json(req): Json<BulkQueryRequest>) -> Response {
+/// Whole-filter mark-read/star. Mail from a previous account matched
+/// by the query is excluded by the core and reported in `errors`
+/// (never mutated local-only).
+async fn bulk_query(State(state): State<AppState>, ApiJson(req): ApiJson<BulkQueryRequest>) -> Response {
     match state.store.bulk_query(req) {
         Ok(mut result) => {
             if let Some(message) = flush_flag_ops(&state).await {
@@ -501,10 +659,159 @@ async fn bulk_query(State(state): State<AppState>, Json(req): Json<BulkQueryRequ
     }
 }
 
-async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn get_thread(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
     match state.store.get_thread(&id) {
         Ok(detail) => Json::<ThreadDetail>(detail).into_response(),
         Err(err) => store_error_response(err),
+    }
+}
+
+/// Outcome of one server-side move batch, decided inside the exclusive
+/// sync lock from freshly read state.
+struct ServerMoveBatch {
+    outcomes: Vec<mailio::ServerMoveOutcome>,
+    /// Already in the target folder (e.g. a concurrent request moved it
+    /// first): idempotent success, no server command was issued.
+    already_in_target: Vec<String>,
+    /// Per-message refusals decided on the fresh read inside the lock
+    /// (previous-account mail, ids that vanished while waiting).
+    errors: Vec<String>,
+}
+
+/// Run server moves for `ids` under the exclusive sync lock.
+///
+/// Everything that could have changed while waiting for the lock is
+/// re-read inside it: the settings (an account switch aborts the batch
+/// instead of operating on the old account), the messages themselves
+/// (foreign-account mail is refused; mail already in the target folder
+/// is an idempotent success, which is what makes concurrent duplicate
+/// moves safe), and the server folder definitions.
+async fn execute_server_moves(
+    state: &AppState,
+    settings: webmail_core::settings::AccountSettings,
+    ids: Vec<String>,
+    target: String,
+    target_folder: Option<String>,
+    delete_semantics: bool,
+) -> Result<ServerMoveBatch, String> {
+    let store = state.store.clone();
+    let coordinator = state.sync.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        coordinator.run_exclusive_blocking(|| {
+            if !settings_account_unchanged(&store, &settings) {
+                return Err(ACCOUNT_CHANGED_MESSAGE.to_string());
+            }
+            let current_key = settings.account_key();
+            let defs = store.server_folders();
+            // Re-resolve the exact target folder by local id in case it
+            // was renamed while this batch waited for the lock.
+            let target_folder = target_folder.as_ref().map(|fallback| {
+                defs.iter()
+                    .find(|d| d.local_id == target)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| fallback.clone())
+            });
+            let mut batch = ServerMoveBatch {
+                outcomes: Vec::new(),
+                already_in_target: Vec::new(),
+                errors: Vec::new(),
+            };
+            let mut items: Vec<mailio::ServerMoveItem> = Vec::new();
+            let fresh_emails = store.emails_by_ids(&ids);
+            let fresh_ids: std::collections::HashSet<&str> =
+                fresh_emails.iter().map(|e| e.id.as_str()).collect();
+            for id in &ids {
+                if !fresh_ids.contains(id.as_str()) {
+                    batch.errors.push(format!("not_found: {id}"));
+                }
+            }
+            for email in fresh_emails {
+                if email.belongs_to_other_account(&current_key) {
+                    batch.errors.push(foreign_account_error(&email));
+                    continue;
+                }
+                // Delete outside trash/junk/drafts means "move to trash"
+                // (same semantics as the local bulk action).
+                let item_target = if delete_semantics
+                    && target == "delete"
+                    && !matches!(email.folder.as_str(), "trash" | "junk" | "drafts")
+                {
+                    "trash".to_string()
+                } else {
+                    target.clone()
+                };
+                let already = item_target != "delete"
+                    && (email.folder == item_target
+                        || target_folder.as_ref().is_some_and(|folder| {
+                            email.imap_locations.iter().any(|loc| {
+                                webmail_core::model::folder_names_equal(&loc.folder, folder)
+                            })
+                        }));
+                if already {
+                    batch.already_in_target.push(email.id.clone());
+                    continue;
+                }
+                items.push(mailio::ServerMoveItem {
+                    email,
+                    target: item_target,
+                    target_folder: target_folder.clone(),
+                });
+            }
+            if !items.is_empty() {
+                batch.outcomes = mailio::apply_server_moves(&settings, &defs, &items)?;
+            }
+            Ok(batch)
+        })
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("伺服器搬移工作失敗：{err}")),
+    }
+}
+
+/// Mirror successful server moves/deletes into the local vault.
+fn apply_move_outcomes(
+    state: &AppState,
+    settings: &webmail_core::settings::AccountSettings,
+    batch: ServerMoveBatch,
+    result: &mut webmail_core::model::BulkResult,
+) {
+    result.errors.extend(batch.errors);
+    result.updated += batch.already_in_target.len();
+    result.server_moved += batch.already_in_target.len();
+    for outcome in batch.outcomes {
+        if let Some(message) = outcome.error {
+            result.errors.push(message);
+            continue;
+        }
+        result.server_moved += 1;
+        if outcome.target == "delete" {
+            match state.store.remove_emails(&[outcome.email_id.clone()]) {
+                Ok(removed) => {
+                    result.updated += removed.len();
+                    result.deleted.extend(removed);
+                }
+                Err(err) => result.errors.push(err.to_string()),
+            }
+        } else {
+            let note = outcome.new_location.clone();
+            let max_before = outcome.target_max_uid_before;
+            match state.store.apply_remote_move(
+                &outcome.email_id,
+                &outcome.target,
+                &outcome.source_folder,
+                outcome.new_location,
+            ) {
+                Ok(()) => {
+                    result.updated += 1;
+                    if let Some(loc) = &note {
+                        mailio::note_moved_location(&state.store, settings, loc, max_before);
+                    }
+                }
+                Err(err) => result.errors.push(err.to_string()),
+            }
+        }
     }
 }
 
@@ -512,7 +819,14 @@ async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Re
 /// IMAP server FIRST (UID MOVE / permanent delete); only successes are
 /// mirrored locally, failures are reported per message and leave the
 /// local copy untouched. Local/demo mail keeps the local-only behavior.
-async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Response {
+/// Mail from a previous account is never mutated at all (including
+/// permanent delete, which would destroy the only local copy while the
+/// user believes the server copy is gone too); it is reported in
+/// `errors` and not counted in `updated`.
+async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>) -> Response {
+    if let Some(resp) = ids_limit_error(req.ids.len()) {
+        return resp;
+    }
     let move_target = match req.action.as_str() {
         "archive" => Some("archive"),
         "trash" => Some("trash"),
@@ -522,14 +836,35 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
         _ => None,
     };
     let settings = state.store.settings();
+    let current_key = settings.account_key();
+    let emails = state.store.emails_by_ids(&req.ids);
+    let mut foreign_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut foreign_errors: Vec<String> = Vec::new();
+    for email in &emails {
+        if email.belongs_to_other_account(&current_key) {
+            foreign_ids.insert(email.id.clone());
+            foreign_errors.push(foreign_account_error(email));
+        }
+    }
+    let allowed_ids: Vec<String> = req
+        .ids
+        .iter()
+        .filter(|id| !foreign_ids.contains(*id))
+        .cloned()
+        .collect();
     let server_sync = move_target.is_some()
         && settings.imap_configured()
         && !settings.password.is_empty();
     if !server_sync {
-        return match state.store.bulk(req) {
+        return match state.store.bulk(BulkRequest {
+            ids: allowed_ids,
+            action: req.action.clone(),
+            label: req.label.clone(),
+        }) {
             Ok(mut result) => {
+                result.errors.extend(foreign_errors);
                 // Read/star/label changes write back to the server
-                // (\\Seen/\\Flagged/keywords); failures stay queued.
+                // (\Seen/\Flagged/keywords); failures stay queued.
                 if let Some(message) = flush_flag_ops(&state).await {
                     result.errors.push(message);
                 }
@@ -539,117 +874,46 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
         };
     }
     let target = move_target.unwrap();
-    let emails = state.store.emails_by_ids(&req.ids);
-    let (synced, local_ids): (Vec<_>, Vec<String>) = {
-        let mut synced = Vec::new();
-        let mut local = Vec::new();
-        for email in emails {
-            if email.imap_locations.is_empty() {
-                local.push(email.id.clone());
-            } else {
-                synced.push(email);
-            }
+    let mut synced_ids: Vec<String> = Vec::new();
+    let mut local_ids: Vec<String> = Vec::new();
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for email in &emails {
+        if foreign_ids.contains(&email.id) {
+            continue;
         }
-        (synced, local)
-    };
+        known.insert(email.id.clone());
+        if email.imap_locations.is_empty() {
+            local_ids.push(email.id.clone());
+        } else {
+            synced_ids.push(email.id.clone());
+        }
+    }
     // Ids not found locally are reported as not_found by the local path.
-    let known: std::collections::HashSet<String> = synced
-        .iter()
-        .map(|e| e.id.clone())
-        .chain(local_ids.iter().cloned())
-        .collect();
-    let mut local_ids = local_ids;
-    for id in &req.ids {
+    for id in &allowed_ids {
         if !known.contains(id) {
             local_ids.push(id.clone());
         }
     }
 
     let mut result = webmail_core::model::BulkResult {
-        updated: 0,
-        deleted: Vec::new(),
-        server_moved: 0,
-        errors: Vec::new(),
-        added_to_sync: false,
-        target_path: None,
+        errors: foreign_errors,
+        ..Default::default()
     };
-    if !synced.is_empty() {
-        let items: Vec<mailio::ServerMoveItem> = synced
-            .iter()
-            .map(|email| {
-                // Delete outside trash/junk/drafts means "move to trash"
-                // (same semantics as the local bulk action).
-                let item_target = if target == "delete"
-                    && !matches!(email.folder.as_str(), "trash" | "junk" | "drafts")
-                {
-                    "trash".to_string()
-                } else {
-                    target.to_string()
-                };
-                mailio::ServerMoveItem {
-                    email: email.clone(),
-                    target: item_target,
-                    target_folder: None,
-                }
-            })
-            .collect();
-        let defs = state.store.server_folders();
-        let task_settings = settings.clone();
-        let coordinator = state.sync.clone();
-        let outcomes = tokio::task::spawn_blocking(move || {
-            coordinator.run_exclusive_blocking(|| {
-                mailio::apply_server_moves(&task_settings, &defs, &items)
-            })
-        })
-        .await;
-        match outcomes {
-            Ok(Ok(outcomes)) => {
-                for outcome in outcomes {
-                    if let Some(message) = outcome.error {
-                        result.errors.push(message);
-                        continue;
-                    }
-                    result.server_moved += 1;
-                    if outcome.target == "delete" {
-                        match state.store.remove_emails(&[outcome.email_id.clone()]) {
-                            Ok(removed) => {
-                                result.updated += removed.len();
-                                result.deleted.extend(removed);
-                            }
-                            Err(err) => result.errors.push(err.to_string()),
-                        }
-                    } else {
-                        let note = outcome.new_location.clone();
-                        let max_before = outcome.target_max_uid_before;
-                        match state.store.apply_remote_move(
-                            &outcome.email_id,
-                            &outcome.target,
-                            &outcome.source_folder,
-                            outcome.new_location,
-                        ) {
-                            Ok(()) => {
-                                result.updated += 1;
-                                if let Some(loc) = &note {
-                                    mailio::note_moved_location(
-                                        &state.store,
-                                        &settings,
-                                        loc,
-                                        max_before,
-                                    );
-                                }
-                            }
-                            Err(err) => result.errors.push(err.to_string()),
-                        }
-                    }
-                }
-            }
-            Ok(Err(message)) => {
-                // Whole-server failure: nothing was mirrored locally.
-                result.errors.push(message);
-            }
-            Err(err) => {
-                result.errors.push(format!("伺服器移動工作失敗：{err}"));
-            }
+    if !synced_ids.is_empty() {
+        match execute_server_moves(
+            &state,
+            settings.clone(),
+            synced_ids,
+            target.to_string(),
+            None,
+            target == "delete",
+        )
+        .await
+        {
+            Ok(batch) => apply_move_outcomes(&state, &settings, batch, &mut result),
+            // Whole-batch failure (incl. account changed): nothing was
+            // mirrored locally.
+            Err(message) => result.errors.push(message),
         }
     }
     if !local_ids.is_empty() {
@@ -669,7 +933,7 @@ async fn bulk(State(state): State<AppState>, Json(req): Json<BulkRequest>) -> Re
     Json(result).into_response()
 }
 
-async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) -> Response {
+async fn send_mail(State(state): State<AppState>, ApiJson(req): ApiJson<SendRequest>) -> Response {
     let prepared = match state.store.prepare_send(req) {
         Ok(prepared) => prepared,
         Err(err) => return store_error_response(err),
@@ -687,6 +951,10 @@ async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) 
     } else {
         Vec::new()
     };
+    if smtp_configured && !settings_account_unchanged(&state.store, &settings) {
+        state.store.discard_prepared_send(&prepared);
+        return error_json(StatusCode::CONFLICT, ACCOUNT_CHANGED_MESSAGE);
+    }
     let delivered = if smtp_configured {
         let email = prepared.email.clone();
         let in_reply_to = prepared.in_reply_to.clone();
@@ -722,7 +990,7 @@ async fn send_mail(State(state): State<AppState>, Json(req): Json<SendRequest>) 
     }
 }
 
-async fn save_draft(State(state): State<AppState>, Json(req): Json<DraftRequest>) -> Response {
+async fn save_draft(State(state): State<AppState>, ApiJson(req): ApiJson<DraftRequest>) -> Response {
     match state.store.save_draft(req) {
         Ok(email) => Json(email).into_response(),
         Err(err) => store_error_response(err),
@@ -744,7 +1012,12 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
                 }
                 let bytes = match field.bytes().await {
                     Ok(bytes) => bytes,
-                    Err(err) => return error_json(StatusCode::BAD_REQUEST, format!("讀取上傳內容失敗：{err}")),
+                    Err(err) => {
+                        return error_json(
+                            err.status(),
+                            format!("讀取上傳內容失敗（可能超過大小上限）：{err}"),
+                        )
+                    }
                 };
                 if bytes.is_empty() {
                     continue;
@@ -755,7 +1028,9 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
                 };
             }
             Ok(None) => break,
-            Err(err) => return error_json(StatusCode::BAD_REQUEST, format!("上傳格式錯誤：{err}")),
+            Err(err) => {
+                return error_json(err.status(), format!("上傳格式錯誤（可能超過大小上限）：{err}"))
+            }
         }
     }
     error_json(StatusCode::BAD_REQUEST, "沒有收到上傳的檔案")
@@ -763,8 +1038,8 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
 
 async fn upload_preview(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-    Query(params): Query<AttachmentParams>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(params): ApiQuery<AttachmentParams>,
 ) -> Response {
     match state.store.upload(&id) {
         Ok((info, path)) => {
@@ -790,7 +1065,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
     Json(state.store.public_settings())
 }
 
-async fn update_settings(State(state): State<AppState>, Json(req): Json<SettingsUpdate>) -> Response {
+async fn update_settings(State(state): State<AppState>, ApiJson(req): ApiJson<SettingsUpdate>) -> Response {
     match state.store.update_settings(&req) {
         Ok(settings) => {
             // Let the IDLE watcher reconnect with the new settings right away.
@@ -825,7 +1100,7 @@ impl ProtocolCheck {
     }
 }
 
-async fn test_settings(State(state): State<AppState>, Json(req): Json<SettingsUpdate>) -> Response {
+async fn test_settings(State(state): State<AppState>, ApiJson(req): ApiJson<SettingsUpdate>) -> Response {
     let settings = match state.store.merge_settings_update(&req) {
         Ok(settings) => settings,
         Err(err) => return store_error_response(err),
@@ -873,13 +1148,20 @@ async fn sync_mailbox(State(state): State<AppState>) -> Response {
     if settings.password.is_empty() {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫");
     }
+    // The snapshot above only drives the early 400s. The actual sync
+    // re-reads settings after taking the exclusive lock, so switching
+    // accounts while this request waits cannot sync the old account.
+    let _ = &settings;
     let store = state.store.clone();
     let coordinator = state.sync.clone();
     let result =
-        tokio::task::spawn_blocking(move || coordinator.run_sync_blocking(&store, &settings)).await;
+        tokio::task::spawn_blocking(move || coordinator.run_sync_current_blocking(&store)).await;
     match result {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(message)) => error_json(StatusCode::BAD_GATEWAY, message),
+        Ok(Err(message)) => match message.strip_prefix("未設定：") {
+            Some(detail) => error_json(StatusCode::BAD_REQUEST, detail.to_string()),
+            None => error_json(StatusCode::BAD_GATEWAY, message),
+        },
         Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("同步工作失敗：{err}")),
     }
 }
@@ -899,7 +1181,7 @@ async fn imap_folders_saved(State(state): State<AppState>) -> Response {
 /// A persistence failure is reported, not swallowed.
 async fn imap_folders_for_settings(
     State(state): State<AppState>,
-    Json(req): Json<SettingsUpdate>,
+    ApiJson(req): ApiJson<SettingsUpdate>,
 ) -> Response {
     let settings = match state.store.merge_settings_update(&req) {
         Ok(settings) => settings,
@@ -986,7 +1268,7 @@ fn folder_op_error(message: String) -> Response {
 
 async fn create_imap_folder(
     State(state): State<AppState>,
-    Json(req): Json<FolderCreateRequest>,
+    ApiJson(req): ApiJson<FolderCreateRequest>,
 ) -> Response {
     let settings = match require_imap_settings(&state) {
         Ok(settings) => settings,
@@ -996,18 +1278,25 @@ async fn create_imap_folder(
     let coordinator = state.sync.clone();
     let result = tokio::task::spawn_blocking(move || {
         let created = coordinator.run_exclusive_blocking(|| {
+            if !settings_account_unchanged(&store, &settings) {
+                return Err(ACCOUNT_CHANGED_MESSAGE.to_string());
+            }
             mailio::create_server_folder(&store, &settings, req.parent_path.as_deref(), &req.name)
         })?;
         // First sync of the new (empty) folder so defs/state/IDLE agree.
-        let fresh = store.settings();
+        // The folder belongs to the account that created it; if the
+        // account changed in between, the coordinator refuses.
+        let expected_key = settings.account_key();
         if let Some(def) = store
             .server_folders()
             .into_iter()
             .find(|d| webmail_core::model::folder_names_equal(&d.display_name, &created.path))
         {
-            if let Err(message) =
-                coordinator.run_sync_folders_blocking(&store, &fresh, &[def.name])
-            {
+            if let Err(message) = coordinator.run_sync_folders_if_current_blocking(
+                &store,
+                &expected_key,
+                &[def.name],
+            ) {
                 let mut created = created;
                 created.message = format!("{}（首次同步失敗：{message}）", created.message);
                 return Ok(created);
@@ -1031,7 +1320,7 @@ async fn create_imap_folder(
 
 async fn rename_imap_folder(
     State(state): State<AppState>,
-    Json(req): Json<FolderRenameRequest>,
+    ApiJson(req): ApiJson<FolderRenameRequest>,
 ) -> Response {
     let settings = match require_imap_settings(&state) {
         Ok(settings) => settings,
@@ -1041,6 +1330,9 @@ async fn rename_imap_folder(
     let coordinator = state.sync.clone();
     let result = tokio::task::spawn_blocking(move || {
         coordinator.run_exclusive_blocking(|| {
+            if !settings_account_unchanged(&store, &settings) {
+                return Err(ACCOUNT_CHANGED_MESSAGE.to_string());
+            }
             mailio::rename_server_folder(&store, &settings, &req.path, &req.new_path)
         })
     })
@@ -1060,7 +1352,7 @@ async fn rename_imap_folder(
 
 async fn delete_imap_folder(
     State(state): State<AppState>,
-    Json(req): Json<FolderDeleteRequest>,
+    ApiJson(req): ApiJson<FolderDeleteRequest>,
 ) -> Response {
     let settings = match require_imap_settings(&state) {
         Ok(settings) => settings,
@@ -1070,6 +1362,9 @@ async fn delete_imap_folder(
     let coordinator = state.sync.clone();
     let result = tokio::task::spawn_blocking(move || {
         coordinator.run_exclusive_blocking(|| {
+            if !settings_account_unchanged(&store, &settings) {
+                return Err(ACCOUNT_CHANGED_MESSAGE.to_string());
+            }
             mailio::delete_server_folder(&store, &settings, &req.path)
         })
     })
@@ -1094,10 +1389,13 @@ async fn delete_imap_folder(
 /// successful move so the mail stays visible and reconciled.
 async fn move_to_folder(
     State(state): State<AppState>,
-    Json(req): Json<MoveToFolderRequest>,
+    ApiJson(req): ApiJson<MoveToFolderRequest>,
 ) -> Response {
     if req.ids.is_empty() {
         return error_json(StatusCode::BAD_REQUEST, "沒有選取要搬移的郵件");
+    }
+    if let Some(resp) = ids_limit_error(req.ids.len()) {
+        return resp;
     }
     let settings = state.store.settings();
     let defs = state.store.server_folders();
@@ -1189,6 +1487,13 @@ async fn move_to_folder(
         .filter(|id| !found_ids.contains(id.as_str()))
         .map(|id| format!("not_found: {id}"))
         .collect();
+    // Previous-account mail is refused outright (never moved local-only,
+    // never MOVEed on the current account's server).
+    let current_key = settings.account_key();
+    let (foreign, emails): (Vec<_>, Vec<_>) = emails
+        .into_iter()
+        .partition(|e| e.belongs_to_other_account(&current_key));
+    let foreign_errors: Vec<String> = foreign.iter().map(foreign_account_error).collect();
     let (synced, local): (Vec<_>, Vec<_>) = emails
         .into_iter()
         .partition(|e| !e.imap_locations.is_empty() && !e.remote_deleted);
@@ -1201,6 +1506,21 @@ async fn move_to_folder(
         target_path: Some(target_display.clone()),
     };
     result.errors.extend(missing);
+    result.errors.extend(foreign_errors);
+    // Already in the target folder: idempotent success without touching
+    // the server (a concurrent request may have moved it first). The
+    // batch helper re-checks this on fresh state inside the lock for
+    // mail that moves while this request waits.
+    let (already, synced): (Vec<_>, Vec<_>) = synced.into_iter().partition(|e| {
+        e.folder == target_local_id
+            || target_def.as_ref().is_some_and(|def| {
+                e.imap_locations
+                    .iter()
+                    .any(|loc| webmail_core::model::folder_names_equal(&loc.folder, &def.name))
+            })
+    });
+    result.updated += already.len();
+    result.server_moved += already.len();
     // Local-only mail: only local views make sense (no APPEND upload).
     let local_action = match target_local_id.as_str() {
         "inbox" => Some("inbox"),
@@ -1249,61 +1569,25 @@ async fn move_to_folder(
                 .push("尚未設定 IMAP 伺服器或密碼，無法在伺服器上搬移郵件".to_string());
             return Json(result).into_response();
         }
-        let items: Vec<mailio::ServerMoveItem> = synced
-            .iter()
-            .map(|email| mailio::ServerMoveItem {
-                email: email.clone(),
-                target: target_local_id.clone(),
-                // Exact folder when known; a missing special folder
-                // (Archive) falls back to resolve/create by local id.
-                // Exact discovered folder only; a missing special folder
-                // (e.g. Archive not yet discovered) is resolved/created
-                // by local id in the mail layer. Caller-supplied paths
-                // are never encoded into a MOVE target.
-                target_folder: target_def.as_ref().map(|d| d.name.clone()),
-            })
-            .collect();
-        let coordinator = state.sync.clone();
-        let task_settings = settings.clone();
-        let outcomes = tokio::task::spawn_blocking(move || {
-            coordinator.run_exclusive_blocking(|| {
-                mailio::apply_server_moves(&task_settings, &defs, &items)
-            })
-        })
-        .await;
-        match outcomes {
-            Ok(Ok(outcomes)) => {
-                for outcome in outcomes {
-                    if let Some(message) = outcome.error {
-                        result.errors.push(message);
-                        continue;
-                    }
-                    result.server_moved += 1;
-                    let note = outcome.new_location.clone();
-                    let max_before = outcome.target_max_uid_before;
-                    match state.store.apply_remote_move(
-                        &outcome.email_id,
-                        &outcome.target,
-                        &outcome.source_folder,
-                        outcome.new_location,
-                    ) {
-                        Ok(()) => {
-                            result.updated += 1;
-                            if let Some(loc) = &note {
-                                mailio::note_moved_location(
-                                    &state.store,
-                                    &settings,
-                                    loc,
-                                    max_before,
-                                );
-                            }
-                        }
-                        Err(err) => result.errors.push(err.to_string()),
-                    }
-                }
-            }
-            Ok(Err(message)) => result.errors.push(message),
-            Err(err) => result.errors.push(format!("伺服器搬移工作失敗：{err}")),
+        // Exact discovered folder only; a missing special folder (e.g.
+        // Archive not yet discovered) is resolved/created by local id
+        // in the mail layer. Caller-supplied paths are never encoded
+        // into a MOVE target. The batch re-reads settings/messages
+        // inside the exclusive lock (account switch aborts; already in
+        // the target folder is an idempotent success).
+        let synced_ids: Vec<String> = synced.iter().map(|e| e.id.clone()).collect();
+        match execute_server_moves(
+            &state,
+            settings.clone(),
+            synced_ids,
+            target_local_id.clone(),
+            target_def.as_ref().map(|d| d.name.clone()),
+            false,
+        )
+        .await
+        {
+            Ok(batch) => apply_move_outcomes(&state, &settings, batch, &mut result),
+            Err(message) => result.errors.push(message),
         }
     }
     // Auto-add an unsynced target after a successful move, then sync it so
@@ -1321,10 +1605,14 @@ async fn move_to_folder(
                         state.sync.notify_settings_changed();
                         let store = state.store.clone();
                         let coordinator = state.sync.clone();
-                        let fresh = state.store.settings();
+                        let expected_key = settings.account_key();
                         let folder = def.name.clone();
                         let sync_result = tokio::task::spawn_blocking(move || {
-                            coordinator.run_sync_folders_blocking(&store, &fresh, &[folder])
+                            coordinator.run_sync_folders_if_current_blocking(
+                                &store,
+                                &expected_key,
+                                &[folder],
+                            )
                         })
                         .await;
                         match sync_result {
@@ -1358,7 +1646,7 @@ async fn sync_status(State(state): State<AppState>) -> Json<webmail_core::idle::
     Json(enriched_sync_status(&state))
 }
 
-async fn email_markdown(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn email_markdown(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
     match state.store.email_markdown(&id) {
         Ok(md) => Response::builder()
             .status(StatusCode::OK)
@@ -1386,8 +1674,29 @@ fn raw_eml_error_response(err: RawEmlError) -> Response {
 async fn refetch_raw_eml(state: &AppState, email_id: &str) -> Result<RawEml, Response> {
     let email = state.store.email_by_id(email_id).map_err(store_error_response)?;
     let settings = state.store.settings();
+    // Previous-account mail: the original lives on the old server, not
+    // the current one. Say so explicitly (404, like a missing original)
+    // instead of searching the current account, where a same-Message-ID
+    // copy would be a different message.
+    if email.belongs_to_other_account(&settings.account_key()) {
+        return Err(error_json(
+            StatusCode::NOT_FOUND,
+            format!(
+                "{}；原始郵件不在目前帳號的伺服器上，無法下載或轉寄原文",
+                foreign_account_error(&email)
+            ),
+        ));
+    }
     let task_email = email.clone();
-    let raw = tokio::task::spawn_blocking(move || mailio::fetch_raw_eml(&settings, &task_email))
+    let store = state.store.clone();
+    let raw = tokio::task::spawn_blocking(move || {
+        // Account switched while this fetch waited: do not fetch from
+        // (or backfill metadata from) the previous account.
+        if !settings_account_unchanged(&store, &settings) {
+            return Err(RawEmlError::Invalid(ACCOUNT_CHANGED_MESSAGE.to_string()));
+        }
+        mailio::fetch_raw_eml(&settings, &task_email)
+    })
         .await
         .map_err(|err| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("重抓原始郵件工作失敗：{err}")))?
         .map_err(raw_eml_error_response)?;
@@ -1429,7 +1738,7 @@ fn ascii_eml_filename(filename: &str) -> String {
     }
 }
 
-async fn email_eml(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn email_eml(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
     let raw = match refetch_raw_eml(&state, &id).await {
         Ok(raw) => raw,
         Err(resp) => return resp,
@@ -1465,14 +1774,23 @@ struct ForwardOriginalRequest {
 
 async fn forward_original(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ForwardOriginalRequest>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(req): ApiJson<ForwardOriginalRequest>,
 ) -> Response {
     let source = match state.store.email_by_id(&id) {
         Ok(email) => email,
         Err(err) => return store_error_response(err),
     };
     let settings = state.store.settings();
+    if source.belongs_to_other_account(&settings.account_key()) {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            format!(
+                "{}；原始郵件不在目前帳號的伺服器上，無法轉寄原文",
+                foreign_account_error(&source)
+            ),
+        );
+    }
     if !settings.smtp_configured() {
         return error_json(
             StatusCode::BAD_REQUEST,
@@ -1532,16 +1850,41 @@ struct RsvpRequest {
 
 /// Reply to a calendar invite: sends a METHOD:REPLY text/calendar part to
 /// the organizer, saves the sent copy, and records the local RSVP state.
+///
+/// Idempotent and serialized: requests hold `rsvp_lock` for the whole
+/// check-send-record sequence, so a double-click cannot send twice;
+/// repeating the same response after it was recorded returns success
+/// without re-sending (even if SMTP has since been unconfigured).
+/// Changing one's mind (a different response) sends a new reply.
+/// Previous-account invites are refused (409) unless the reply is the
+/// already-recorded one, which changes nothing.
 async fn rsvp(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<RsvpRequest>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(req): ApiJson<RsvpRequest>,
 ) -> Response {
+    let _rsvp_guard = state.rsvp_lock.lock().await;
     let source = match state.store.email_by_id(&id) {
         Ok(email) => email,
         Err(err) => return store_error_response(err),
     };
+    if source
+        .calendar
+        .as_ref()
+        .and_then(|invite| invite.rsvp.as_deref())
+        == Some(req.response.as_str())
+    {
+        let mut value = serde_json::to_value(&source).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("delivered".to_string(), Value::Bool(true));
+            obj.insert("alreadyReplied".to_string(), Value::Bool(true));
+        }
+        return (StatusCode::OK, Json(value)).into_response();
+    }
     let settings = state.store.settings();
+    if source.belongs_to_other_account(&settings.account_key()) {
+        return error_json(StatusCode::CONFLICT, foreign_account_error(&source));
+    }
     if !settings.smtp_configured() {
         return error_json(
             StatusCode::BAD_REQUEST,
@@ -1561,6 +1904,9 @@ async fn rsvp(
     let invite = source.calendar.clone().expect("prepare_rsvp checked invite");
     let me = state.store.account_contact();
     let ics = webmail_core::calendar::build_rsvp_ics(&invite, &me, partstat);
+    if !settings_account_unchanged(&state.store, &settings) {
+        return error_json(StatusCode::CONFLICT, ACCOUNT_CHANGED_MESSAGE);
+    }
     let email = prepared.email.clone();
     let in_reply_to = prepared.in_reply_to.clone();
     let task_settings = settings.clone();
@@ -1603,7 +1949,7 @@ struct MediaParams {
     h: Option<u32>,
 }
 
-async fn media(Path(key): Path<String>, Query(params): Query<MediaParams>) -> Response {
+async fn media(ApiPath(key): ApiPath<String>, ApiQuery(params): ApiQuery<MediaParams>) -> Response {
     let base = key.split('.').next().unwrap_or(&key);
     let svg = render_media(
         base,
@@ -1627,8 +1973,8 @@ struct AttachmentParams {
 
 async fn attachment(
     State(state): State<AppState>,
-    Path((email_id, attachment_id)): Path<(String, String)>,
-    Query(params): Query<AttachmentParams>,
+    ApiPath((email_id, attachment_id)): ApiPath<(String, String)>,
+    ApiQuery(params): ApiQuery<AttachmentParams>,
 ) -> Response {
     match state.store.attachment(&email_id, &attachment_id) {
         Ok((_, att, path)) => {
@@ -1715,7 +2061,7 @@ struct EditorQuery {
     mode: Option<String>,
 }
 
-async fn office_editor(State(state): State<AppState>, Query(query): Query<EditorQuery>) -> Response {
+async fn office_editor(State(state): State<AppState>, ApiQuery(query): ApiQuery<EditorQuery>) -> Response {
     let mode = query.mode.as_deref().filter(|m| *m == "edit" || *m == "view");
     let result = if let Some(upload_id) = query.upload_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         state.store.create_upload_editor_session(upload_id, mode)
@@ -1762,6 +2108,19 @@ async fn office_editor(State(state): State<AppState>, Query(query): Query<Editor
             let body = office_page::error_page("無法建立 OnlyOffice 工作階段", &msg, None, "WebMailA · OnlyOffice");
             (StatusCode::INTERNAL_SERVER_ERROR, Html(body)).into_response()
         }
+        // Missing/invalid parameters are a client error, not a 500.
+        Err(StoreError::Invalid(msg)) => {
+            let body = office_page::error_page("缺少必要參數", &msg, None, "WebMailA · OnlyOffice");
+            (StatusCode::BAD_REQUEST, Html(body)).into_response()
+        }
+        Err(StoreError::Office(OfficeError::InvalidToken)) => {
+            let body = office_page::error_page("連結無效或已過期", "請回到信箱重新開啟附件。", None, "WebMailA · OnlyOffice");
+            (StatusCode::BAD_REQUEST, Html(body)).into_response()
+        }
+        Err(StoreError::Conflict(msg)) => {
+            let body = office_page::error_page("狀態衝突", &msg, None, "WebMailA · OnlyOffice");
+            (StatusCode::CONFLICT, Html(body)).into_response()
+        }
         Err(err) => {
             let body = office_page::error_page("無法開啟 OnlyOffice", &err.to_string(), None, "WebMailA · OnlyOffice");
             (StatusCode::INTERNAL_SERVER_ERROR, Html(body)).into_response()
@@ -1774,7 +2133,7 @@ struct TokenQuery {
     token: String,
 }
 
-async fn office_download(State(state): State<AppState>, Query(query): Query<TokenQuery>) -> Response {
+async fn office_download(State(state): State<AppState>, ApiQuery(query): ApiQuery<TokenQuery>) -> Response {
     match state.store.office_download(&query.token) {
         Ok((att, bytes)) => attachment_response(&att.name, &att.mime, bytes, "attachment"),
         Err(err) => store_error_response(err),
@@ -1783,6 +2142,8 @@ async fn office_download(State(state): State<AppState>, Query(query): Query<Toke
 
 async fn office_callback(
     State(state): State<AppState>,
+    // Deliberately NOT ApiQuery/ApiJson: this is the OnlyOffice
+    // Document Server protocol endpoint ({error: 0|1}), not the UI API.
     Query(query): Query<TokenQuery>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2473,9 +2834,447 @@ mod tests {
     }
 
 
+    /// Seed a vault, then rewrite index/settings so it contains:
+    /// foreign-account mail, local/demo mail, an already-answered local
+    /// invite, and current-account synced mail already in Archive.
+    /// Current account: current@example.com on 127.0.0.1:1 (unreachable;
+    /// nothing in these tests may need a real IMAP connection).
+    fn foreign_mail_state() -> (tempfile::TempDir, AppState, ForeignIds) {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _store = Store::open(dir.path(), None, true).unwrap();
+        }
+        let index_path = dir.path().join("index.json");
+        let mut index: Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let emails = index["emails"].as_array_mut().unwrap();
+        let inbox: Vec<usize> = emails
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["folder"] == "inbox")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(inbox.len() >= 4, "seed needs at least 4 inbox mails");
+        let (foreign_i, local_i, invite_i, archived_i) =
+            (inbox[0], inbox[1], inbox[2], inbox[3]);
+        let id_of = |emails: &[Value], i: usize| emails[i]["id"].as_str().unwrap().to_string();
+        let ids = ForeignIds {
+            foreign: id_of(emails, foreign_i),
+            local: id_of(emails, local_i),
+            invite: id_of(emails, invite_i),
+            archived: id_of(emails, archived_i),
+        };
+        let calendar = |rsvp: Option<&str>| {
+            json!({
+                "uid": "evt-foreign-test",
+                "method": "REQUEST",
+                "summary": "會議",
+                "dtstart": "2026-12-25T10:00:00",
+                "organizer": {"name": "Org", "email": "org@example.com"},
+                "attendees": [],
+                "status": "CONFIRMED",
+                "rsvp": rsvp,
+            })
+        };
+        // Foreign-account synced mail with an unanswered invite.
+        emails[foreign_i]["accountKey"] =
+            json!("old@example.com|old@example.com|imap.old.example|993|tls");
+        emails[foreign_i]["imapLocations"] =
+            json!([{"folder": "INBOX", "uid": 42, "uidValidity": 7}]);
+        emails[foreign_i]["imapUid"] = json!(42);
+        emails[foreign_i]["uidValidity"] = json!(7);
+        emails[foreign_i]["imapFolder"] = json!("INBOX");
+        emails[foreign_i]["read"] = json!(false);
+        emails[foreign_i]["starred"] = json!(false);
+        emails[foreign_i]["labels"] = json!([]);
+        emails[foreign_i]["calendar"] = calendar(None);
+        // Local/demo mail.
+        emails[local_i]["accountKey"] = Value::Null;
+        emails[local_i]["imapLocations"] = json!([]);
+        emails[local_i]["messageId"] = Value::Null;
+        emails[local_i]["read"] = json!(false);
+        emails[local_i]["folder"] = json!("inbox");
+        // Local invite already answered "accepted".
+        emails[invite_i]["accountKey"] = Value::Null;
+        emails[invite_i]["imapLocations"] = json!([]);
+        emails[invite_i]["messageId"] = Value::Null;
+        emails[invite_i]["folder"] = json!("inbox");
+        emails[invite_i]["calendar"] = calendar(Some("accepted"));
+        // Current-account synced mail already in Archive.
+        emails[archived_i]["accountKey"] =
+            json!("current@example.com|current@example.com|127.0.0.1|1|none");
+        emails[archived_i]["imapLocations"] =
+            json!([{"folder": "Archive", "uid": 9, "uidValidity": 7}]);
+        emails[archived_i]["folder"] = json!("archive");
+        emails[archived_i]["read"] = json!(true);
+        std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({
+                "name": "Current", "email": "current@example.com",
+                "username": "current@example.com", "password": "secret",
+                "imapHost": "127.0.0.1", "imapPort": 1,
+                "imapSecurity": "none", "imapFolder": "INBOX",
+                "imapFolders": ["INBOX"], "syncLimit": 10,
+                "autoSync": false,
+                "smtpHost": "", "smtpPort": 465, "smtpSecurity": "tls"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = Arc::new(Store::open(dir.path(), None, true).unwrap());
+        (dir, AppState::new(store), ids)
+    }
+
+    struct ForeignIds {
+        foreign: String,
+        local: String,
+        invite: String,
+        archived: String,
+    }
+
+    async fn post_json(app: &Router, uri: &str, body: Value) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn store_error_conflict_maps_to_409() {
+        let resp = store_error_response(StoreError::Conflict("草稿已被寄出".into()));
+        assert_eq!(resp.status(), 409);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("草稿已被寄出"));
+    }
+
+    #[tokio::test]
+    async fn foreign_account_mail_is_never_mutated() {
+        let (_dir, state, ids) = foreign_mail_state();
+        let app = build_router(state.store.clone(), None);
+
+        // markRead mixed with local mail: only the local one changes.
+        let resp = post_json(
+            &app,
+            "/api/emails/bulk",
+            json!({"ids": [ids.foreign, ids.local], "action": "markRead"}),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let result = body_json(resp).await;
+        assert_eq!(result["updated"], 1, "{result}");
+        assert!(
+            result["errors"].as_array().unwrap().iter().any(|e| e
+                .as_str()
+                .unwrap()
+                .contains("此信屬於其他帳號（切換帳號前的郵件），未變更；切回原帳號後再操作")),
+            "{result}"
+        );
+        assert!(!state.store.email_by_id(&ids.foreign).unwrap().read);
+        assert!(state.store.email_by_id(&ids.local).unwrap().read);
+
+        // Star / archive / delete / label on foreign mail alone: no-op
+        // with an explicit error, never counted as updated. Delete must
+        // not destroy the only local copy.
+        let label_id = state.store.bootstrap().labels[0].id.clone();
+        for body in [
+            json!({"ids": [ids.foreign], "action": "star"}),
+            json!({"ids": [ids.foreign], "action": "archive"}),
+            json!({"ids": [ids.foreign], "action": "delete"}),
+            json!({"ids": [ids.foreign], "action": "addLabel", "label": label_id}),
+        ] {
+            let resp = post_json(&app, "/api/emails/bulk", body.clone()).await;
+            assert_eq!(resp.status(), 200, "{body}");
+            let result = body_json(resp).await;
+            assert_eq!(result["updated"], 0, "{body} -> {result}");
+            assert!(
+                result["errors"].as_array().unwrap().iter().any(|e| e
+                    .as_str()
+                    .unwrap()
+                    .contains("其他帳號")),
+                "{body} -> {result}"
+            );
+        }
+        let foreign = state.store.email_by_id(&ids.foreign).unwrap();
+        assert_eq!(foreign.folder, "inbox");
+        assert!(!foreign.starred);
+        assert!(foreign.labels.is_empty());
+
+        // Move-to-folder refuses foreign mail too.
+        let resp = post_json(
+            &app,
+            "/api/emails/move-to-folder",
+            json!({"ids": [ids.foreign], "targetPath": null, "targetLocalId": "archive"}),
+        )
+        .await;
+        let result = body_json(resp).await;
+        assert_eq!(result["updated"], 0, "{result}");
+        assert!(result["errors"].as_array().unwrap().iter().any(|e| e
+            .as_str()
+            .unwrap()
+            .contains("其他帳號")));
+        assert_eq!(state.store.email_by_id(&ids.foreign).unwrap().folder, "inbox");
+
+        // Original .eml / forward-original: explicit 404.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/emails/{}/eml", ids.foreign))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("其他帳號"));
+        let resp = post_json(
+            &app,
+            &format!("/api/emails/{}/forward-original", ids.foreign),
+            json!({"to": ["someone@example.com"]}),
+        )
+        .await;
+        assert_eq!(resp.status(), 404);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("其他帳號"));
+
+        // RSVP on a foreign invite: 409, nothing recorded.
+        let resp = post_json(
+            &app,
+            &format!("/api/emails/{}/rsvp", ids.foreign),
+            json!({"response": "accepted"}),
+        )
+        .await;
+        assert_eq!(resp.status(), 409);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("其他帳號"));
+        assert!(state
+            .store
+            .email_by_id(&ids.foreign)
+            .unwrap()
+            .calendar
+            .unwrap()
+            .rsvp
+            .is_none());
+
+        // Bulk-query over the inbox excludes foreign mail and reports it.
+        let resp = post_json(
+            &app,
+            "/api/emails/bulk-query",
+            json!({"query": {"folder": "inbox"}, "action": "markRead"}),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let result = body_json(resp).await;
+        assert!(
+            result["errors"].as_array().unwrap().iter().any(|e| e
+                .as_str()
+                .unwrap()
+                .contains("其他帳號")),
+            "{result}"
+        );
+        assert!(!state.store.email_by_id(&ids.foreign).unwrap().read);
+    }
+
+    #[tokio::test]
+    async fn move_already_in_target_is_idempotent_success() {
+        let (_dir, state, ids) = foreign_mail_state();
+        let app = build_router(state.store.clone(), None);
+        // Synced current-account mail already in Archive: moving to
+        // Archive again succeeds without any IMAP connection (the
+        // configured server is unreachable in this fixture).
+        for _ in 0..2 {
+            let resp = post_json(
+                &app,
+                "/api/emails/move-to-folder",
+                json!({"ids": [ids.archived], "targetPath": null, "targetLocalId": "archive"}),
+            )
+            .await;
+            assert_eq!(resp.status(), 200);
+            let result = body_json(resp).await;
+            assert_eq!(result["updated"], 1, "{result}");
+            assert!(result.get("errors").is_none(), "{result}");
+            let resp = post_json(
+                &app,
+                "/api/emails/bulk",
+                json!({"ids": [ids.archived], "action": "archive"}),
+            )
+            .await;
+            let result = body_json(resp).await;
+            assert_eq!(result["updated"], 1, "{result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rsvp_same_response_is_idempotent_and_serialized() {
+        let (_dir, state, ids) = foreign_mail_state();
+        let app = build_router(state.store.clone(), None);
+        // Already accepted; repeating it succeeds without SMTP (SMTP is
+        // unconfigured in this fixture, so a re-send would fail).
+        let rsvp_uri = format!("/api/emails/{}/rsvp", ids.invite);
+        let (first, second) = tokio::join!(
+            post_json(&app, &rsvp_uri, json!({"response": "accepted"})),
+            post_json(&app, &rsvp_uri, json!({"response": "accepted"})),
+        );
+        for resp in [first, second] {
+            assert_eq!(resp.status(), 200);
+            let value = body_json(resp).await;
+            assert_eq!(value["alreadyReplied"], true, "{value}");
+            assert_eq!(value["delivered"], true, "{value}");
+        }
+        // Changing one's mind goes through the send path (and fails here
+        // only because SMTP is unconfigured); the recorded reply stands.
+        let resp = post_json(
+            &app,
+            &format!("/api/emails/{}/rsvp", ids.invite),
+            json!({"response": "declined"}),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            state.store.email_by_id(&ids.invite).unwrap().calendar.unwrap().rsvp.as_deref(),
+            Some("accepted")
+        );
+    }
+
+    #[tokio::test]
+    async fn extractor_errors_are_chinese_json_with_status_preserved() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        let post_raw = |uri: &'static str, body: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // JSON syntax error -> 400
+        let resp = post_raw("/api/emails/bulk", "{".to_string()).await;
+        assert_eq!(resp.status(), 400);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("請求參數錯誤"));
+        // Unknown field -> 422
+        let resp = post_raw(
+            "/api/emails/bulk",
+            json!({"ids": [], "action": "markRead", "bogus": 1}).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), 422);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("請求資料格式錯誤"));
+        // Wrong type -> 422
+        let resp = post_raw(
+            "/api/emails/bulk",
+            json!({"ids": "x", "action": "markRead"}).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), 422);
+        // Query type error -> 400
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/threads?limit=abc").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("請求參數錯誤"));
+        // Unknown query param on a deny-unknown-fields struct -> Chinese
+        // 400; on a lenient struct it is ignored as before.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/threads?bogus=1").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert!(body_json(resp).await["error"].is_string());
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/media/kyoto?w=10&bogus=1").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        // Oversized JSON body -> 413
+        let big = format!(
+            "{{\"ids\":[\"{}\"],\"action\":\"markRead\"}}",
+            "a".repeat(2 * 1024 * 1024 + 1024)
+        );
+        let resp = post_raw("/api/emails/bulk", big).await;
+        assert_eq!(resp.status(), 413);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("過大"));
+        // Ids cap -> 400 with the limit spelled out (bulk and move).
+        let many: Vec<String> = (0..=MAX_IDS_PER_REQUEST).map(|i| format!("m-{i}")).collect();
+        let resp = post_json(&app, "/api/emails/bulk", json!({"ids": many, "action": "markRead"})).await;
+        assert_eq!(resp.status(), 400);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("10000"));
+        let many: Vec<String> = (0..=MAX_IDS_PER_REQUEST).map(|i| format!("m-{i}")).collect();
+        let resp = post_json(
+            &app,
+            "/api/emails/move-to-folder",
+            json!({"ids": many, "targetPath": null, "targetLocalId": "archive"}),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("10000"));
+        // Office editor without parameters -> 400, not 500.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/office/editor").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert!(body_text(resp).await.contains("缺少"));
+    }
+
+    #[tokio::test]
+    async fn server_moves_abort_when_account_changed_before_lock() {
+        let (_dir, state, ids) = foreign_mail_state();
+        // Snapshot naming a different account than the stored settings:
+        // the batch must refuse inside the lock instead of operating
+        // with the stale snapshot.
+        let mut stale = state.store.settings();
+        stale.email = "someone-else@example.com".to_string();
+        stale.username = "someone-else@example.com".to_string();
+        let err = execute_server_moves(
+            &state,
+            stale,
+            vec![ids.archived.clone()],
+            "inbox".to_string(),
+            None,
+            false,
+        )
+        .await
+        .err()
+        .expect("account change must abort the batch");
+        assert!(err.contains("帳號設定已變更"), "{err}");
+        assert_eq!(state.store.email_by_id(&ids.archived).unwrap().folder, "archive");
+        // Manual sync validation happens on fresh settings inside the
+        // lock and is reported as a configuration error.
+        let (_dir2, state2) = test_state();
+        let err = state2
+            .sync
+            .run_sync_current_blocking(&state2.store)
+            .err()
+            .expect("unconfigured sync must fail");
+        assert!(err.starts_with("未設定："), "{err}");
+    }
+
     #[tokio::test]
     async fn embedded_server_starts_idle_supervisor() {
         let dir = tempfile::tempdir().unwrap();
+        // Seed the vault first: settings without an index.json is
+        // refused (it would otherwise bury a real account in demo mail).
+        {
+            let _store = Store::open(dir.path(), None, true).unwrap();
+        }
         // Configured but unreachable IMAP: supervisor should still come
         // up and report enabled/connecting-or-backoff via health.
         std::fs::write(

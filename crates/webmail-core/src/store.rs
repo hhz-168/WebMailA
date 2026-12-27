@@ -19,6 +19,18 @@ use uuid::Uuid;
 
 const INDEX_VERSION: u32 = 1;
 
+fn default_index_version() -> u32 {
+    INDEX_VERSION
+}
+
+/// Bulk id list cap (bulk-query over a whole folder stays well under it).
+const MAX_BULK_IDS: usize = 100_000;
+/// Compose attachment caps (draft save / send).
+const MAX_COMPOSE_ATTACHMENTS: usize = 100;
+const MAX_COMPOSE_ATTACHMENT_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+/// Recipients per field cap for compose.
+const MAX_COMPOSE_RECIPIENTS: usize = 200;
+
 /// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
 /// then rename over the target (atomic on POSIX and Windows via
 /// MoveFileEx-replace semantics in std). A crash mid-write therefore leaves
@@ -117,6 +129,10 @@ pub enum StoreError {
     ThreadNotFound,
     #[error("輸入無效：{0}")]
     Invalid(String),
+    /// State conflict (HTTP 409 semantics): e.g. a draft that was already
+    /// claimed/consumed by another send.
+    #[error("狀態衝突：{0}")]
+    Conflict(String),
     #[error("OnlyOffice：{0}")]
     Office(#[from] OfficeError),
     #[error("檔案錯誤：{0}")]
@@ -126,7 +142,7 @@ pub enum StoreError {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ThreadQuery {
     pub folder: Option<String>,
     pub label: Option<String>,
@@ -162,10 +178,15 @@ pub struct BulkRequest {
     pub label: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PersistedState {
+    #[serde(default = "default_index_version")]
     version: u32,
+    #[serde(default = "Utc::now")]
     seeded_at: DateTime<Utc>,
+    /// Missing `emails` in a damaged index loads as an empty mailbox
+    /// instead of bricking the whole vault.
+    #[serde(default)]
     emails: Vec<Email>,
     /// User label definitions. `None` = legacy index from before custom
     /// labels (migrate from presets + ids found on mail); `Some(vec![])`
@@ -409,6 +430,20 @@ pub struct PreparedSend {
 }
 
 pub struct Store {
+    /// Exclusive data-directory lock (held for the Store's lifetime).
+    /// A second process/instance (web server + Tauri on the same data
+    /// dir) fails to open instead of silently losing each other's
+    /// updates. Released by the OS on drop/process exit, so no stale
+    /// lockfile cleanup is ever needed.
+    _data_lock: fs::File,
+    /// Draft ids claimed by an in-flight prepare_send. Claiming is atomic
+    /// (check+insert under this mutex): a second prepare/finalize for the
+    /// same draft conflicts instead of double-sending. Released by
+    /// discard_prepared_send (SMTP failure) or finalize_send success.
+    claimed_drafts: std::sync::Mutex<HashSet<String>>,
+    /// Bumped whenever settings are persisted; lets the IDLE supervisor
+    /// skip recomputing the watch key every second.
+    settings_version: AtomicU64,
     data_dir: PathBuf,
     vault_dir: PathBuf,
     index_path: PathBuf,
@@ -506,6 +541,33 @@ impl Store {
     /// Open (or create + seed) the Markdown mail vault inside `data_dir`.
     pub fn open(data_dir: impl AsRef<Path>, onlyoffice: Option<OnlyOfficeConfig>, demo: bool) -> Result<Self, StoreError> {
         let data_dir = data_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&data_dir)?;
+        // Exclusive lock before touching anything: two instances on one
+        // data dir used to interleave index writes and silently lose
+        // updates. `try_lock` is std (flock / LockFileEx) and the OS
+        // releases it when the holder drops or dies.
+        let lock_path = data_dir.join(".webmaila.lock");
+        let mut lock_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(StoreError::Invalid(format!(
+                    "data 目錄 {} 已被另一個 WebMailA 實例使用（web 服務與桌面版不能共用同一 data 目錄）；請先關閉另一個實例，或改用不同的 data 目錄",
+                    data_dir.display()
+                )));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(StoreError::Io(err)),
+        }
+        {
+            use std::io::Seek as _;
+            let _ = lock_file.set_len(0);
+            let _ = lock_file.seek(std::io::SeekFrom::Start(0));
+            let _ = writeln!(lock_file, "{}", std::process::id());
+        }
         let vault_dir = data_dir.join("vault");
         for folder in ["inbox", "sent", "drafts", "archive", "junk", "trash"] {
             fs::create_dir_all(vault_dir.join("mail").join(folder))?;
@@ -516,6 +578,9 @@ impl Store {
         let loaded_settings = load_settings_file(&settings_path)?;
 
         let store = Self {
+            _data_lock: lock_file,
+            claimed_drafts: std::sync::Mutex::new(HashSet::new()),
+            settings_version: AtomicU64::new(0),
             data_dir,
             vault_dir,
             index_path,
@@ -534,7 +599,16 @@ impl Store {
             *store.state.write().unwrap() = persisted;
             store.migrate_labels()?;
             store.migrate_locations()?;
+            store.migrate_account_key()?;
             store.heal_markdown_files()?;
+        } else if store.settings_path.exists()
+            || store.data_dir.join("sync-state.json").exists()
+        {
+            // Settings/sync state exist but the index is gone: this was a
+            // real account, seeding demo mail would bury it.
+            return Err(StoreError::Invalid(
+                "找不到 index.json，但 settings.json 或 sync-state.json 已存在；為避免示範資料覆寫真實帳號，已停止啟動。請還原 index.json（或其 .bak），或確認要重置後手動清空 data 目錄".to_string(),
+            ));
         } else if fs::read_dir(store.vault_dir.join("mail"))
             .map(|entries| {
                 entries.flatten().any(|entry| {
@@ -623,6 +697,43 @@ impl Store {
         Ok(())
     }
 
+    /// One-time backfill: mail synced before `account_key` existed gets
+    /// stamped with the currently configured account (only when settings
+    /// are configured and the message looks synced), so a later account
+    /// switch can tell whose mail this is. Persisted once; later opens
+    /// find nothing to do.
+    fn migrate_account_key(&self) -> Result<(), StoreError> {
+        let settings = self.settings.read().unwrap().clone();
+        if !settings.imap_configured() {
+            return Ok(());
+        }
+        let key = settings.account_key();
+        let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let mut changed: Vec<Email> = Vec::new();
+        for email in state.emails.iter_mut() {
+            if email.account_key.is_none()
+                && (!email.imap_locations.is_empty() || email.message_id.is_some())
+            {
+                email.account_key = Some(key.clone());
+                changed.push(email.clone());
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let result = (|| -> Result<(), StoreError> {
+            for email in &changed {
+                self.write_md(email)?;
+            }
+            self.persist_locked(&state)
+        })();
+        if result.is_err() {
+            *state = snapshot;
+        }
+        result
+    }
+
     fn label_info(state: &PersistedState, def: &LabelDef) -> LabelInfo {
         let mut all_threads: HashSet<&str> = HashSet::new();
         let mut unread_threads: HashSet<&str> = HashSet::new();
@@ -648,6 +759,8 @@ impl Store {
 
     pub fn create_label(&self, req: LabelRequest) -> Result<LabelInfo, StoreError> {
         let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let result = (|| -> Result<_, StoreError> {
         let existing = label_defs(&state).to_vec();
         let (name, color) = validate_label(&req.name, &req.color, &existing, None)?;
         let def = LabelDef { id: new_id("lbl"), name, color };
@@ -655,6 +768,13 @@ impl Store {
         let info = Self::label_info(&state, &def);
         self.persist_locked(&state)?;
         Ok(info)
+        })();
+        if result.is_err() {
+            // Persist/write failed: memory must not diverge from disk,
+            // or a later unrelated persist would resurrect this change.
+            *state = snapshot;
+        }
+        result
     }
 
     /// Rename / recolor. Emails reference the stable id, so no mail file is
@@ -663,6 +783,8 @@ impl Store {
     /// old-keyword -> new-keyword rewrite (batched by UID set at flush).
     pub fn update_label(&self, id: &str, req: LabelRequest) -> Result<LabelInfo, StoreError> {
         let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let result = (|| -> Result<_, StoreError> {
         let existing = label_defs(&state).to_vec();
         let old = existing
             .iter()
@@ -699,12 +821,21 @@ impl Store {
         let info = Self::label_info(&state, &def);
         self.persist_locked(&state)?;
         Ok(info)
+        })();
+        if result.is_err() {
+            // Persist/write failed: memory must not diverge from disk,
+            // or a later unrelated persist would resurrect this change.
+            *state = snapshot;
+        }
+        result
     }
 
     /// Delete a label definition and strip it from every message. Mail is
     /// never deleted; affected counts let the UI explain the impact.
     pub fn delete_label(&self, id: &str) -> Result<LabelDeleteResult, StoreError> {
         let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let result = (|| -> Result<_, StoreError> {
         let deleted_def = label_defs(&state).iter().find(|l| l.id == id).cloned();
         let defs = state.labels.get_or_insert_with(Vec::new);
         let before = defs.len();
@@ -745,6 +876,13 @@ impl Store {
             affected_threads: affected_threads.len(),
             sync_error: None,
         })
+        })();
+        if result.is_err() {
+            // Persist/write failed: memory must not diverge from disk,
+            // or a later unrelated persist would resurrect this change.
+            *state = snapshot;
+        }
+        result
     }
 
     /// Make sure every catalogued email still has its `.md` file on disk.
@@ -784,6 +922,11 @@ impl Store {
     // ------------------------------------------------------------------
     pub fn settings(&self) -> AccountSettings {
         self.settings.read().unwrap().clone()
+    }
+
+    /// Monotonic counter bumped on every persisted settings change.
+    pub fn settings_version(&self) -> u64 {
+        self.settings_version.load(AtomicOrdering::Relaxed)
     }
 
     pub fn public_settings(&self) -> PublicSettings {
@@ -843,6 +986,7 @@ impl Store {
         }
         *self.settings.write().unwrap() = next.clone();
         self.version.fetch_add(1, AtomicOrdering::Relaxed);
+        self.settings_version.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -1430,7 +1574,7 @@ impl Store {
         }
         if ParsedSearch::parse(req.query.q.as_deref().unwrap_or("")).unknown_operator {
             return Err(StoreError::Invalid(
-                "搜尋條件含有不支援的 is:/has: 運算子，已取消批次操作".into(),
+                "搜尋條件含有不支援或空值的運算子，已取消批次操作".into(),
             ));
         }
         let query = &req.query;
@@ -1439,14 +1583,33 @@ impl Store {
         let category_filter = query.category.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all");
         let view = query.view.as_deref().unwrap_or("all");
         let search = ParsedSearch::parse(query.q.as_deref().unwrap_or(""));
-        let ids: Vec<String> = {
+        // Mail synced from a previous account must not be mutated
+        // local-only (its flag write-back would target the wrong
+        // server); exclude it and say so instead of silently changing
+        // only the local copy.
+        let current_key = self.settings().account_key();
+        let (ids, foreign_count): (Vec<String>, usize) = {
             let state = self.state.read().unwrap();
-            state.emails.iter()
-                .filter(|e| email_matches_query(e, label_defs(&state), folder, label_filter, category_filter, view, &search))
-                .map(|e| e.id.clone())
-                .collect()
+            let mut ids = Vec::new();
+            let mut foreign = 0usize;
+            for email in state.emails.iter().filter(|e| {
+                email_matches_query(e, label_defs(&state), folder, label_filter, category_filter, view, &search)
+            }) {
+                if email.belongs_to_other_account(&current_key) {
+                    foreign += 1;
+                } else {
+                    ids.push(email.id.clone());
+                }
+            }
+            (ids, foreign)
         };
-        self.bulk(BulkRequest { ids, action: req.action, label: None })
+        let mut result = self.bulk(BulkRequest { ids, action: req.action, label: None })?;
+        if foreign_count > 0 {
+            result.errors.push(format!(
+                "有 {foreign_count} 封郵件未變更：此信屬於其他帳號（切換帳號前的郵件），未變更；切回原帳號後再操作"
+            ));
+        }
+        Ok(result)
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadDetail, StoreError> {
@@ -1614,10 +1777,16 @@ impl Store {
                 "這封邀請已被較新的版本取代，請回覆最新一封邀請".to_string(),
             ));
         }
-        let organizer = invite
-            .organizer
-            .clone()
-            .unwrap_or_else(|| source.from.clone());
+        if invite.uid.trim().is_empty() {
+            return Err(StoreError::Invalid(
+                "這封邀請缺少 UID，無法回覆".to_string(),
+            ));
+        }
+        let Some(organizer) = invite.organizer.clone() else {
+            return Err(StoreError::Invalid(
+                "這封邀請缺少組織者（ORGANIZER），無法回覆".to_string(),
+            ));
+        };
         if !crate::settings::is_valid_email_address(organizer.email.trim()) {
             return Err(StoreError::Invalid(format!(
                 "邀請組織者的電子郵件地址無效：{}",
@@ -1682,6 +1851,7 @@ impl Store {
             uid_validity: None,
             imap_folder: None,
             imap_locations: vec![],
+            account_key: None,
             remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
@@ -1713,8 +1883,15 @@ impl Store {
         if !BULK_ACTIONS.contains(&req.action.as_str()) {
             return Err(StoreError::Invalid(format!("不支援的操作：{}", req.action)));
         }
+        if req.ids.len() > MAX_BULK_IDS {
+            return Err(StoreError::Invalid(format!(
+                "批次操作一次最多 {MAX_BULK_IDS} 封"
+            )));
+        }
         let ids: HashSet<&str> = req.ids.iter().map(|s| s.as_str()).collect();
         let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let result = (|| -> Result<_, StoreError> {
         let mut updated = 0usize;
         let mut deleted: Vec<String> = Vec::new();
         let mut to_delete: HashSet<String> = HashSet::new();
@@ -1912,6 +2089,13 @@ impl Store {
         // `updated` counts every message the action changed, permanently
         // deleted ones included (`deleted` lists their ids separately).
         Ok(BulkResult { updated, deleted, errors, ..Default::default() })
+        })();
+        if result.is_err() {
+            // Persist/write failed: memory must not diverge from disk,
+            // or a later unrelated persist would resurrect this change.
+            *state = snapshot;
+        }
+        result
     }
 
     // ------------------------------------------------------------------
@@ -2016,7 +2200,13 @@ impl Store {
             }
         }
 
+        if ids.len() > MAX_COMPOSE_ATTACHMENTS {
+            return Err(StoreError::Invalid(format!(
+                "附件最多 {MAX_COMPOSE_ATTACHMENTS} 個"
+            )));
+        }
         let mut attachments = Vec::new();
+        let mut attachment_total: u64 = 0;
         let mut rewritten = body.to_string();
         for id in &ids {
             let existing_att = existing.and_then(|e| e.attachments.iter().find(|a| &a.id == id).cloned());
@@ -2048,6 +2238,13 @@ impl Store {
                     Err(err) => return Err(err),
                 }
             };
+            attachment_total = attachment_total.saturating_add(attachment.size);
+            if attachment_total > MAX_COMPOSE_ATTACHMENT_TOTAL_BYTES {
+                return Err(StoreError::Invalid(format!(
+                    "附件總量超過 {}MB 上限",
+                    MAX_COMPOSE_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+                )));
+            }
             let target = self.attachment_path_by_name(target_email_id, &attachment.id, &attachment.name);
             if source_path != target {
                 if !source_path.exists() {
@@ -2097,6 +2294,8 @@ impl Store {
 
     pub fn save_draft(&self, req: DraftRequest) -> Result<Email, StoreError> {
         let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let result = (|| -> Result<_, StoreError> {
         let existing_idx = req
             .id
             .as_deref()
@@ -2149,6 +2348,7 @@ impl Store {
             uid_validity: None,
             imap_folder: None,
             imap_locations: vec![],
+            account_key: None,
             remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
@@ -2175,6 +2375,13 @@ impl Store {
         self.write_md(&email)?;
         self.persist_locked(&state)?;
         Ok(email)
+        })();
+        if result.is_err() {
+            // Persist/write failed: memory must not diverge from disk,
+            // or a later unrelated persist would resurrect this change.
+            *state = snapshot;
+        }
+        result
     }
 
     pub fn send(&self, req: SendRequest) -> Result<Email, StoreError> {
@@ -2185,6 +2392,59 @@ impl Store {
     /// Resolve a compose request into a complete outgoing email without touching the vault.
     /// The API handler delivers it through SMTP first, then commits it to the Sent folder.
     pub fn prepare_send(&self, req: SendRequest) -> Result<PreparedSend, StoreError> {
+        // Atomically claim the draft: a concurrent/second send of the same
+        // draft conflicts (409) instead of double-sending. The draft stays
+        // in the vault while claimed, so an SMTP failure followed by
+        // discard_prepared_send restores it untouched.
+        let claimed = match req.draft_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(draft_id) => {
+                // Claim first, then verify existence: checking first would
+                // race a finalize that consumes + releases the draft
+                // between the check and the claim.
+                {
+                    let mut claimed =
+                        self.claimed_drafts.lock().unwrap_or_else(|e| e.into_inner());
+                    if !claimed.insert(draft_id.to_string()) {
+                        return Err(StoreError::Conflict(
+                            "這封草稿正在寄送中，不能重複寄送".to_string(),
+                        ));
+                    }
+                }
+                let exists = self
+                    .state
+                    .read()
+                    .unwrap()
+                    .emails
+                    .iter()
+                    .any(|e| e.id == draft_id && e.folder == "drafts");
+                if !exists {
+                    self.claimed_drafts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(draft_id);
+                    return Err(StoreError::Conflict(
+                        "這封草稿已被寄出或刪除，不能重複寄送".to_string(),
+                    ));
+                }
+                Some(draft_id.to_string())
+            }
+            None => None,
+        };
+        match self.prepare_send_inner(req) {
+            Ok(prepared) => Ok(prepared),
+            Err(err) => {
+                if let Some(draft_id) = claimed {
+                    self.claimed_drafts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&draft_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn prepare_send_inner(&self, req: SendRequest) -> Result<PreparedSend, StoreError> {
         let state = self.state.read().unwrap();
 
         let draft_idx = req
@@ -2303,6 +2563,7 @@ impl Store {
             uid_validity: None,
             imap_folder: None,
             imap_locations: vec![],
+            account_key: None,
             remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
@@ -2379,6 +2640,7 @@ impl Store {
             uid_validity: None,
             imap_folder: None,
             imap_locations: vec![],
+            account_key: None,
             remote_deleted: false,
             raw_sha256: None,
             raw_size: None,
@@ -2391,27 +2653,86 @@ impl Store {
 
     /// Persist a prepared outgoing message into the Sent folder and remove its draft.
     pub fn finalize_send(&self, prepared: PreparedSend) -> Result<Email, StoreError> {
-        let mut state = self.state.write().unwrap();
-        let mut removed_draft: Option<Email> = None;
+        // A draft-backed send must hold the claim from prepare_send and the
+        // draft must still exist; otherwise it was already consumed.
         if let Some(draft_id) = &prepared.draft_id {
-            if let Some(idx) = state.emails.iter().position(|e| e.id == *draft_id && e.folder == "drafts") {
-                removed_draft = Some(state.emails.remove(idx));
+            let claimed = self
+                .claimed_drafts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(draft_id);
+            let exists = self
+                .state
+                .read()
+                .unwrap()
+                .emails
+                .iter()
+                .any(|e| e.id == *draft_id && e.folder == "drafts");
+            if !claimed || !exists {
+                return Err(StoreError::Conflict(
+                    "這封草稿已被寄出或刪除，不能重複寄送".to_string(),
+                ));
             }
         }
-        let email = prepared.email;
-        state.emails.push(email.clone());
-        self.write_md(&email)?;
-        self.persist_locked(&state)?;
-        // Draft files go only after the sent copy is durable in the index.
-        if let Some(old) = &removed_draft {
-            self.remove_email_files(old);
+        let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let draft_id = prepared.draft_id.clone();
+        let result = (|| -> Result<Email, StoreError> {
+            let mut removed_draft: Option<Email> = None;
+            if let Some(draft_id) = &prepared.draft_id {
+                // Re-check under the state lock: a replayed finalize that
+                // raced the original must not push a second sent copy.
+                if !state
+                    .emails
+                    .iter()
+                    .any(|e| e.id == *draft_id && e.folder == "drafts")
+                {
+                    return Err(StoreError::Conflict(
+                        "這封草稿已被寄出或刪除，不能重複寄送".to_string(),
+                    ));
+                }
+                if let Some(idx) = state
+                    .emails
+                    .iter()
+                    .position(|e| e.id == *draft_id && e.folder == "drafts")
+                {
+                    removed_draft = Some(state.emails.remove(idx));
+                }
+            }
+            let email = prepared.email.clone();
+            state.emails.push(email.clone());
+            self.write_md(&email)?;
+            self.persist_locked(&state)?;
+            // Draft files go only after the sent copy is durable in the index.
+            if let Some(old) = &removed_draft {
+                self.remove_email_files(old);
+            }
+            Ok(email)
+        })();
+        if result.is_err() {
+            // Roll back memory; the claim is kept so the caller can retry
+            // finalize or discard (which releases the draft for re-send).
+            *state = snapshot;
+        } else if let Some(draft_id) = draft_id {
+            self.claimed_drafts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&draft_id);
         }
-        Ok(email)
+        result
     }
 
     /// Roll back staged attachment copies when an outbound SMTP delivery fails before
     /// the sent message is committed to the catalog.
     pub fn discard_prepared_send(&self, prepared: &PreparedSend) {
+        // SMTP failed before commit: release the draft claim. The draft
+        // itself was never removed, so it is simply sendable again.
+        if let Some(draft_id) = &prepared.draft_id {
+            self.claimed_drafts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(draft_id);
+        }
         let dir = self.vault_dir.join("attachments").join(if is_safe_path_id(&prepared.email.id) {
             prepared.email.id.clone()
         } else {
@@ -3182,6 +3503,10 @@ impl Store {
                     self.move_email(existing, &msg.local_folder)?;
                     touched = true;
                 }
+                if existing.account_key.is_none() && msg.account_key.is_some() {
+                    existing.account_key = msg.account_key.clone();
+                    touched = true;
+                }
                 if existing.calendar.is_none() && msg.calendar.is_some() {
                     existing.calendar = msg.calendar.clone();
                     touched = true;
@@ -3253,6 +3578,14 @@ impl Store {
                 uid_validity: msg.uid_validity,
                 imap_folder: Some(msg.folder.clone()),
                 imap_locations: vec![ImapLocation { folder: msg.folder.clone(), uid: msg.imap_uid, uid_validity: msg.uid_validity }],
+                account_key: msg.account_key.clone().or_else(|| {
+                    let settings = self.settings.read().unwrap();
+                    if settings.imap_configured() {
+                        Some(settings.account_key())
+                    } else {
+                        None
+                    }
+                }),
                 remote_deleted: false,
                 raw_sha256: Some(msg.raw_sha256.clone()),
                 raw_size: Some(msg.raw_size),
@@ -3549,7 +3882,7 @@ fn windows_reserved_stem(stem: &str) -> bool {
             && upper.as_bytes()[3] != b'0')
 }
 
-fn upload_file_name(name: Option<&str>, fallback_ext: &str) -> String {
+pub(crate) fn upload_file_name(name: Option<&str>, fallback_ext: &str) -> String {
     let raw = name.unwrap_or("").trim();
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let cleaned: String = base
@@ -3834,11 +4167,11 @@ fn folder_matches(email: &Email, folder: &str) -> bool {
 
 struct ParsedSearch {
     terms: Vec<String>,
-    from: Option<String>,
-    to: Option<String>,
-    subject: Option<String>,
-    label: Option<String>,
-    category: Option<String>,
+    from: Vec<String>,
+    to: Vec<String>,
+    subject: Vec<String>,
+    label: Vec<String>,
+    category: Vec<String>,
     unread: bool,
     read: bool,
     starred: bool,
@@ -3886,11 +4219,11 @@ impl ParsedSearch {
     fn parse(raw: &str) -> Self {
         let mut parsed = ParsedSearch {
             terms: Vec::new(),
-            from: None,
-            to: None,
-            subject: None,
-            label: None,
-            category: None,
+            from: Vec::new(),
+            to: Vec::new(),
+            subject: Vec::new(),
+            label: Vec::new(),
+            category: Vec::new(),
             unread: false,
             read: false,
             starred: false,
@@ -3911,38 +4244,51 @@ impl ParsedSearch {
             } else if lower == "has:attachment" || lower == "has:附件" {
                 parsed.attachment = true;
             } else if let Some(v) = lower.strip_prefix("from:") {
-                if !v.is_empty() {
-                    parsed.from = Some(v.to_string());
+                // Empty value / repeated operator: empty must never widen
+                // the set (bulk safety), repeats are ANDed.
+                if v.is_empty() {
+                    parsed.unknown_operator = true;
+                } else {
+                    parsed.from.push(v.to_string());
                 }
             } else if let Some(v) = lower.strip_prefix("to:") {
-                if !v.is_empty() {
-                    parsed.to = Some(v.to_string());
+                if v.is_empty() {
+                    parsed.unknown_operator = true;
+                } else {
+                    parsed.to.push(v.to_string());
                 }
             } else if let Some(v) = lower.strip_prefix("subject:") {
-                if !v.is_empty() {
-                    parsed.subject = Some(v.to_string());
+                if v.is_empty() {
+                    parsed.unknown_operator = true;
+                } else {
+                    parsed.subject.push(v.to_string());
                 }
             } else if let Some(v) = lower
                 .strip_prefix("label:")
                 .or_else(|| lower.strip_prefix("tag:"))
                 .or_else(|| lower.strip_prefix("標籤:"))
             {
-                if !v.is_empty() {
-                    parsed.label = Some(v.to_string());
+                if v.is_empty() {
+                    parsed.unknown_operator = true;
+                } else {
+                    parsed.label.push(v.to_string());
                 }
             } else if let Some(v) = lower.strip_prefix("category:") {
-                if !v.is_empty() {
+                if v.is_empty() {
+                    parsed.unknown_operator = true;
+                } else {
                     let mapped = match v {
                         "主要" => "primary",
                         "通知" => "updates",
                         "社交" => "social",
                         other => other,
                     };
-                    parsed.category = Some(mapped.to_string());
+                    parsed.category.push(mapped.to_string());
                 }
-            } else if lower.starts_with("is:") || lower.starts_with("has:") {
-                // Unknown operator: ignored for listing, but recorded so
-                // bulk mutations can refuse a silently widened set.
+            } else if is_operator_token(&lower) {
+                // Unknown/empty is:/has:/foo: operator: recorded so bulk
+                // mutations refuse, and listing matches nothing instead of
+                // silently widening to the whole folder.
                 parsed.unknown_operator = true;
             } else if !lower.is_empty() {
                 parsed.terms.push(lower);
@@ -3953,19 +4299,23 @@ impl ParsedSearch {
 
     fn is_empty(&self) -> bool {
         self.terms.is_empty()
-            && self.from.is_none()
-            && self.to.is_none()
-            && self.subject.is_none()
-            && self.label.is_none()
-            && self.category.is_none()
+            && self.from.is_empty()
+            && self.to.is_empty()
+            && self.subject.is_empty()
+            && self.label.is_empty()
+            && self.category.is_empty()
             && !self.unread
             && !self.read
             && !self.starred
             && !self.important
             && !self.attachment
+            && !self.unknown_operator
     }
 
     fn matches(&self, email: &Email, defs: &[LabelDef]) -> bool {
+        if self.unknown_operator {
+            return false;
+        }
         if self.is_empty() {
             return true;
         }
@@ -3984,37 +4334,40 @@ impl ParsedSearch {
         if self.attachment && email.attachments.is_empty() {
             return false;
         }
-        if let Some(from) = &self.from {
+        for from in &self.from {
             if !contains_ci(&email.from.name, from) && !contains_ci(&email.from.email, from) {
                 return false;
             }
         }
-        if let Some(to) = &self.to {
-            let hit = email.to.iter().chain(email.cc.iter())
+        for to in &self.to {
+            let hit = email
+                .to
+                .iter()
+                .chain(email.cc.iter())
                 .any(|c| contains_ci(&c.name, to) || contains_ci(&c.email, to));
             if !hit {
                 return false;
             }
         }
-        if let Some(subject) = &self.subject {
+        for subject in &self.subject {
             if !contains_ci(&email.subject, subject) {
                 return false;
             }
         }
-        if let Some(category) = &self.category {
+        for category in &self.category {
             if email.category.to_lowercase() != *category {
                 return false;
             }
         }
-        if let Some(label) = &self.label {
-            // Match by id or by display name, so tag:專案 works for custom
-            // labels whose id is opaque.
+        for label in &self.label {
+            // Exact match (case-insensitive) by id or display name, so
+            // tag:專案 does not also match 專案甲/專案乙.
             let hit = email.labels.iter().any(|l| {
-                l.to_lowercase().contains(label)
+                l.eq_ignore_ascii_case(label)
                     || defs
                         .iter()
                         .find(|d| &d.id == l)
-                        .map(|d| d.name.to_lowercase().contains(label))
+                        .map(|d| d.name.to_lowercase() == *label)
                         .unwrap_or(false)
             });
             if !hit {
@@ -4022,8 +4375,6 @@ impl ParsedSearch {
             }
         }
         if !self.terms.is_empty() {
-            // Allocation-free scan: building + lowercasing a haystack string
-            // per message made search over tens of thousands of mails slow.
             let term_hit = |term: &str| {
                 contains_ci(&email.subject, term)
                     || contains_ci(&email.snippet, term)
@@ -4050,6 +4401,22 @@ impl ParsedSearch {
     }
 }
 
+/// `word:value` with an ASCII operator word (from:/is:/before:/in:…).
+/// Plain terms containing a colon (times, URLs) are not operators.
+fn is_operator_token(lower: &str) -> bool {
+    match lower.split_once(':') {
+        Some((prefix, _)) => {
+            !lower.contains("://")
+                && !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '-' || c == '_')
+                && prefix.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
 /// Split `Name <email>` / `email` / bare text into (name, email).
 fn split_recipient(raw: &str) -> (String, String) {
     let s = raw.trim();
@@ -4067,19 +4434,23 @@ fn split_recipient(raw: &str) -> (String, String) {
     }
 }
 
-fn lookup_name(email: &str, emails: &[Email]) -> Option<String> {
-    let needle = email.to_lowercase();
+/// email (lowercase) -> display name, built once per recipient parse.
+/// The old per-recipient linear scan over the whole mailbox was
+/// O(recipients x emails).
+fn name_lookup(emails: &[Email]) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
     for e in emails {
         for c in std::iter::once(&e.from).chain(e.to.iter()).chain(e.cc.iter()) {
-            if c.email.to_lowercase() == needle && !c.name.trim().is_empty() {
-                return Some(c.name.clone());
+            if !c.email.is_empty() && !c.name.trim().is_empty() {
+                map.entry(c.email.to_lowercase())
+                    .or_insert_with(|| c.name.clone());
             }
         }
     }
-    None
+    map
 }
 
-fn contact_from_raw(raw: &str, emails: &[Email], strict: bool) -> Option<Contact> {
+fn contact_from_raw(raw: &str, names: &HashMap<String, String>, strict: bool) -> Option<Contact> {
     // Reject trailing junk after `Name <a@b>` (e.g. an injected second
     // header/address) instead of silently ignoring it.
     if strict {
@@ -4109,7 +4480,7 @@ fn contact_from_raw(raw: &str, emails: &[Email], strict: bool) -> Option<Contact
         };
     }
     let final_name = if name.is_empty() {
-        strip_header_controls(&lookup_name(&email, emails).unwrap_or_default())
+        strip_header_controls(names.get(&email.to_lowercase()).map(|s| s.as_str()).unwrap_or_default())
     } else {
         name
     };
@@ -4125,14 +4496,21 @@ fn parse_recipients_strict(
     emails: &[Email],
     field_label: &str,
 ) -> Result<Vec<Contact>, StoreError> {
+    if list.iter().filter(|r| !r.trim().is_empty()).count() > MAX_COMPOSE_RECIPIENTS {
+        return Err(StoreError::Invalid(format!(
+            "{field_label}最多 {MAX_COMPOSE_RECIPIENTS} 人"
+        )));
+    }
+    let names = name_lookup(emails);
     let mut out: Vec<Contact> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for raw in list {
         if raw.trim().is_empty() {
             continue;
         }
-        match contact_from_raw(raw, emails, true) {
+        match contact_from_raw(raw, &names, true) {
             Some(c) => {
-                if !out.iter().any(|x| x.email.eq_ignore_ascii_case(&c.email)) {
+                if seen.insert(c.email.to_ascii_lowercase()) {
                     out.push(c);
                 }
             }
@@ -4148,13 +4526,15 @@ fn parse_recipients_strict(
 }
 
 fn parse_recipients_lenient(list: &[String], emails: &[Email]) -> Vec<Contact> {
+    let names = name_lookup(emails);
     let mut out: Vec<Contact> = Vec::new();
-    for raw in list {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for raw in list.iter().take(MAX_COMPOSE_RECIPIENTS) {
         if raw.trim().is_empty() {
             continue;
         }
-        if let Some(c) = contact_from_raw(raw, emails, false) {
-            if !out.iter().any(|x| x.email.eq_ignore_ascii_case(&c.email) && x.name == c.name) {
+        if let Some(c) = contact_from_raw(raw, &names, false) {
+            if seen.insert((c.email.to_ascii_lowercase(), c.name.clone())) {
                 out.push(c);
             }
         }
@@ -4203,6 +4583,7 @@ mod tests {
         // Reopen reads the persisted catalog without reseeding.
         let seeded_at = state.seeded_at;
         drop(state);
+        drop(store);
         let reopened = Store::open(dir.path(), None, true).unwrap();
         assert_eq!(reopened.bootstrap().folders.iter().find(|f| f.id == "inbox").unwrap().total, inbox.total);
         assert_eq!(reopened.state.read().unwrap().seeded_at, seeded_at);
@@ -4497,6 +4878,7 @@ mod tests {
         assert_eq!(del.deleted.len(), ids.len());
         assert!(store.get_thread("t-q4-review").is_err());
         // Index was persisted.
+        drop(store);
         let reopened = Store::open(dir.path(), None, true).unwrap();
         assert!(reopened.get_thread("t-q4-review").is_err());
     }
@@ -4894,6 +5276,8 @@ mod tests {
             raw_size: 100,
             calendar: None,
             auth: None,
+            account_key: None,
+            warnings: vec![],
         }
     }
 
@@ -5653,6 +6037,373 @@ mod tests {
                 settings.sync_folders()
             );
         }
+    }
+
+    #[test]
+    fn second_instance_on_same_data_dir_is_refused() {
+        let (dir, store) = test_store();
+        match Store::open(dir.path(), None, true) {
+            Ok(_) => panic!("second instance must be refused"),
+            Err(err) => assert!(err.to_string().contains("另一個"), "{err}"),
+        }
+        drop(store);
+        // After drop the lock is released and reopening works.
+        let reopened = Store::open(dir.path(), None, true).unwrap();
+        assert!(!reopened.bootstrap().folders.is_empty());
+    }
+
+    #[test]
+    fn settings_or_sync_state_without_index_refuses_to_seed() {
+        for file in ["settings.json", "sync-state.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(file), b"{}").unwrap();
+            assert!(Store::open(dir.path(), None, true).is_err(), "{file}");
+            assert!(!dir.path().join("index.json").exists(), "{file} seeded demo");
+        }
+    }
+
+    #[test]
+    fn search_operators_empty_unknown_repeated_and_exact_tag() {
+        let (_dir, store) = test_store();
+        // Unknown fields in the query object are rejected at deserialize.
+        assert!(serde_json::from_str::<ThreadQuery>(r#"{"folder":"inbox","bogus":1}"#).is_err());
+        for q in ["from:", "tag:", "subject:", "is:", "is:bogus", "foo:bar", "in:inbox"] {
+            assert!(
+                store
+                    .bulk_query(BulkQueryRequest {
+                        query: ThreadQuery {
+                            folder: Some("inbox".into()),
+                            q: Some(q.into()),
+                            ..Default::default()
+                        },
+                        action: "markRead".into(),
+                    })
+                    .is_err(),
+                "bulk-query must refuse {q}"
+            );
+            // Listing must not widen either.
+            let hits = store.list_threads(&ThreadQuery {
+                folder: Some("all".into()),
+                q: Some(q.into()),
+                ..Default::default()
+            });
+            assert!(hits.is_empty(), "list widened for {q}");
+        }
+        // Repeated operators are ANDed.
+        let hits = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("from:maya from:northstar".into()),
+            ..Default::default()
+        });
+        assert!(hits.iter().any(|t| t.id == "t-q4-review"));
+        let hits = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("from:maya from:lucas".into()),
+            ..Default::default()
+        });
+        assert!(hits.is_empty());
+        // tag: is exact, not substring.
+        let label = store
+            .create_label(LabelRequest { name: "專案甲".into(), color: "#1E5B48".into() })
+            .unwrap();
+        let inbox = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            ..Default::default()
+        });
+        store
+            .bulk(BulkRequest {
+                ids: inbox[0].email_ids.clone(),
+                action: "addLabel".into(),
+                label: Some(label.id.clone()),
+            })
+            .unwrap();
+        for (q, expect_hit) in [("tag:專案", false), ("tag:專案甲", true), ("TAG:專案甲", true)] {
+            let hits = store.list_threads(&ThreadQuery {
+                folder: Some("all".into()),
+                q: Some(q.into()),
+                ..Default::default()
+            });
+            assert_eq!(hits.iter().any(|t| t.id == inbox[0].id), expect_hit, "{q}");
+        }
+    }
+
+    #[test]
+    fn draft_claim_prevents_double_send_and_discard_restores() {
+        let (_dir, store) = test_store();
+        let draft = store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec!["a@example.com".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "主旨".into(),
+                body_md: "內容".into(),
+                reply_to_thread_id: None,
+                attachment_ids: Some(vec![]),
+            })
+            .unwrap();
+        let req = |draft_id: &str| SendRequest {
+            to: Some(vec!["a@example.com".into()]),
+            cc: Some(vec![]),
+            bcc: Some(vec![]),
+            subject: Some("主旨".into()),
+            body_md: Some("內容".into()),
+            reply_to_thread_id: None,
+            reply_to_email_id: None,
+            draft_id: Some(draft_id.to_string()),
+            attachment_ids: Some(vec![]),
+        };
+        let prepared = store.prepare_send(req(&draft.id)).unwrap();
+        // Concurrent second prepare conflicts.
+        assert!(matches!(
+            store.prepare_send(req(&draft.id)),
+            Err(StoreError::Conflict(_))
+        ));
+        // SMTP failure path: discard releases the claim, draft intact.
+        store.discard_prepared_send(&prepared);
+        assert_eq!(store.email_by_id(&draft.id).unwrap().folder, "drafts");
+        let prepared = store.prepare_send(req(&draft.id)).unwrap();
+        let sent = store.finalize_send(prepared).unwrap();
+        assert!(store.email_by_id(&draft.id).is_err());
+        // Re-sending the consumed draft conflicts at prepare and finalize.
+        assert!(matches!(
+            store.prepare_send(req(&draft.id)),
+            Err(StoreError::Conflict(_))
+        ));
+        let replay = PreparedSend {
+            email: sent.clone(),
+            draft_id: Some(draft.id.clone()),
+            in_reply_to: None,
+        };
+        assert!(matches!(
+            store.finalize_send(replay),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn persist_failure_rolls_back_memory() {
+        let (dir, store) = test_store();
+        let draft = store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec!["a@example.com".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "草稿".into(),
+                body_md: "內容".into(),
+                reply_to_thread_id: None,
+                attachment_ids: Some(vec![]),
+            })
+            .unwrap();
+        let unread_id = store
+            .state
+            .read()
+            .unwrap()
+            .emails
+            .iter()
+            .find(|e| !e.read)
+            .unwrap()
+            .id
+            .clone();
+        // Break persist: index.json becomes a directory, rename fails.
+        fs::remove_file(dir.path().join("index.json")).unwrap();
+        fs::create_dir(dir.path().join("index.json")).unwrap();
+
+        assert!(store
+            .create_label(LabelRequest { name: "不該出現".into(), color: "#1E5B48".into() })
+            .is_err());
+        assert!(!store.bootstrap().labels.iter().any(|l| l.name == "不該出現"));
+
+        assert!(store
+            .bulk(BulkRequest {
+                ids: vec![unread_id.clone()],
+                action: "markRead".into(),
+                label: None,
+            })
+            .is_err());
+        assert!(!store.email_by_id(&unread_id).unwrap().read);
+
+        // Draft delete rolls back too.
+        assert!(store
+            .bulk(BulkRequest {
+                ids: vec![draft.id.clone()],
+                action: "delete".into(),
+                label: None,
+            })
+            .is_err());
+        assert_eq!(store.email_by_id(&draft.id).unwrap().folder, "drafts");
+
+        let failed_draft = store.save_draft(DraftRequest {
+            id: None,
+            to: vec!["b@example.com".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "不該出現的草稿".into(),
+            body_md: "內容".into(),
+            reply_to_thread_id: None,
+            attachment_ids: Some(vec![]),
+        });
+        assert!(failed_draft.is_err());
+        assert!(!store
+            .list_threads(&ThreadQuery {
+                folder: Some("drafts".into()),
+                q: Some("subject:不該出現的草稿".into()),
+                ..Default::default()
+            })
+            .iter()
+            .any(|t| t.subject.contains("不該出現")));
+
+        // finalize_send rolls back: no sent copy, draft survives.
+        let prepared = store
+            .prepare_send(SendRequest {
+                to: Some(vec!["a@example.com".into()]),
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: Some("草稿".into()),
+                body_md: Some("內容".into()),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: Some(draft.id.clone()),
+                attachment_ids: Some(vec![]),
+            })
+            .unwrap();
+        let sent_id = prepared.email.id.clone();
+        assert!(store.finalize_send(prepared).is_err());
+        assert!(store.email_by_id(&sent_id).is_err());
+        assert_eq!(store.email_by_id(&draft.id).unwrap().folder, "drafts");
+
+        // Restore writability: an unrelated successful persist must not
+        // resurrect any of the failed mutations.
+        fs::remove_dir(dir.path().join("index.json")).unwrap();
+        store
+            .create_label(LabelRequest { name: "正常標籤".into(), color: "#1E5B48".into() })
+            .unwrap();
+        let labels = store.bootstrap().labels;
+        assert!(labels.iter().any(|l| l.name == "正常標籤"));
+        assert!(!labels.iter().any(|l| l.name == "不該出現"));
+        assert!(!store.email_by_id(&unread_id).unwrap().read);
+        assert!(store.email_by_id(&sent_id).is_err());
+    }
+
+    #[test]
+    fn account_key_stamped_on_import_and_backfilled_on_open() {
+        let (dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        assert!(store.email_by_id(&id).unwrap().account_key.is_none());
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"email":"ming@example.com","username":"ming@example.com","imapHost":"imap.example.com"}"#,
+        )
+        .unwrap();
+        store.update_settings(&update).unwrap();
+        let expected = store.settings().account_key();
+        drop(store);
+        let store = Store::open(dir.path(), None, true).unwrap();
+        assert_eq!(
+            store.email_by_id(&id).unwrap().account_key.as_deref(),
+            Some(expected.as_str())
+        );
+        // Front matter carries it too.
+        assert!(store.email_markdown(&id).unwrap().contains("account_key:"));
+        // New imports are stamped immediately.
+        let mut msg = incoming("INBOX", "inbox", 11);
+        msg.dedupe_key = "other@example.com".into();
+        msg.message_id = Some("other@example.com".into());
+        store.import_incoming(vec![msg]).unwrap();
+        let other = format!("m-{}", short_hash("other@example.com"));
+        assert_eq!(
+            store.email_by_id(&other).unwrap().account_key.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn bulk_query_excludes_previous_account_mail() {
+        let (_dir, store) = test_store();
+        // Current account configured; one imported message belongs to a
+        // previous account.
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"email":"ming@example.com","username":"ming@example.com","imapHost":"imap.example.com"}"#,
+        )
+        .unwrap();
+        store.update_settings(&update).unwrap();
+        let mut msg = incoming("INBOX", "inbox", 21);
+        msg.dedupe_key = "foreign@example.com".into();
+        msg.message_id = Some("foreign@example.com".into());
+        msg.account_key = Some("old@example.com|old@example.com|imap.old.example|993|tls".into());
+        store.import_incoming(vec![msg]).unwrap();
+        let foreign_id = format!("m-{}", short_hash("foreign@example.com"));
+        assert!(!store.email_by_id(&foreign_id).unwrap().read);
+
+        let result = store
+            .bulk_query(BulkQueryRequest {
+                query: ThreadQuery { folder: Some("inbox".into()), ..Default::default() },
+                action: "markRead".into(),
+            })
+            .unwrap();
+        // Foreign mail is reported and left untouched; demo mail in the
+        // same query is still marked read.
+        assert!(
+            result.errors.iter().any(|e| e.contains("其他帳號")),
+            "{:?}",
+            result.errors
+        );
+        assert!(!store.email_by_id(&foreign_id).unwrap().read);
+        assert!(result.updated > 0);
+    }
+
+    #[test]
+    fn rsvp_requires_uid_and_organizer_and_caps_hold() {
+        let (_dir, store) = test_store();
+        let mut source = store.state.read().unwrap().emails[0].clone();
+        source.calendar = Some(CalendarInvite {
+            uid: String::new(),
+            method: "REQUEST".into(),
+            sequence: 0,
+            summary: "會議".into(),
+            dtstart: "2026-12-25T10:00:00".into(),
+            dtend: None,
+            dtstart_raw: None,
+            dtend_raw: None,
+            timezone: None,
+            all_day: false,
+            location: String::new(),
+            organizer: None,
+            attendees: vec![],
+            description: String::new(),
+            status: String::new(),
+            rrule: None,
+            rsvp: None,
+            superseded: false,
+        });
+        assert!(store.prepare_rsvp(&source, "accepted", "").is_err());
+        source.calendar.as_mut().unwrap().uid = "evt-1".into();
+        assert!(store.prepare_rsvp(&source, "accepted", "").is_err());
+        // Bulk ids / recipients / compose attachments caps.
+        assert!(store
+            .bulk(BulkRequest {
+                ids: vec!["x".into(); MAX_BULK_IDS + 1],
+                action: "markRead".into(),
+                label: None,
+            })
+            .is_err());
+        let many: Vec<String> = (0..=MAX_COMPOSE_RECIPIENTS)
+            .map(|i| format!("user{i}@example.com"))
+            .collect();
+        assert!(parse_recipients_strict(&many, &[], "收件人").is_err());
+        assert!(store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: "x".into(),
+                body_md: "y".into(),
+                reply_to_thread_id: None,
+                attachment_ids: Some(vec!["up-x".into(); MAX_COMPOSE_ATTACHMENTS + 1]),
+            })
+            .is_err());
     }
 
 }

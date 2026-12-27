@@ -22,6 +22,7 @@
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { folderPathsEqual } from '@/lib/folderOps'
+  import { saveWarning } from '@/lib/settingsGuard'
 
   interface Props {
     onClose: () => void
@@ -127,6 +128,12 @@
   let showPassword = $state(false)
   let hasPassword = $state(false)
   let testResult = $state<{ imap: ProtocolCheck; smtp: ProtocolCheck } | null>(null)
+  // Guard state for "test failed, save anyway?": the last failure is
+  // remembered (and marked stale once fields change) instead of being
+  // wiped on the first edit, so saving can warn about it.
+  let testError = $state('')
+  let testStale = $state(false)
+  let testAcknowledged = $state(false)
   let syncResult = $state<SyncReport | null>(null)
   let idleStatus = $state<SyncStatus | null>(null)
   let justSaved = $state(false)
@@ -369,16 +376,40 @@
     form.smtpHost = preset.smtpHost
     form.smtpPort = preset.smtpPort
     form.smtpSecurity = preset.smtpSecurity
-    testResult = null
+    markTestStale()
     errorMessage = ''
     justSaved = false
+  }
+
+  /** Fields changed after a test: keep the result visible but stale. */
+  function markTestStale() {
+    if (testResult || testError) testStale = true
+    testAcknowledged = false
   }
 
   function markDirty() {
     editVersion += 1
     justSaved = false
     errorMessage = ''
-    testResult = null
+    markTestStale()
+  }
+
+  /**
+   * Saving after a failed connection test needs an explicit confirm;
+   * silently persisting a known-broken configuration left users with
+   * a mailbox that neither receives nor sends and no explanation.
+   */
+  function confirmSaveDespiteTestFailure(): boolean {
+    const warning = saveWarning({
+      result: testResult,
+      testError,
+      stale: testStale,
+      acknowledged: testAcknowledged
+    })
+    if (!warning) return true
+    if (!window.confirm(warning)) return false
+    testAcknowledged = true
+    return true
   }
 
   async function handleTest() {
@@ -386,6 +417,9 @@
     testing = true
     errorMessage = ''
     testResult = null
+    testError = ''
+    testStale = false
+    testAcknowledged = false
     justSaved = false
     const version = editVersion
     try {
@@ -394,12 +428,15 @@
       // test, but presets/folder toggles race the same way): a result
       // for the old payload must not pose as current.
       if (version !== editVersion) {
-        errorMessage = '設定在測試期間已變更，請重新測試連線'
+        testError = '設定在測試期間已變更，請重新測試連線'
+        testStale = true
+        errorMessage = testError
         return
       }
       testResult = result
     } catch (err) {
-      errorMessage = (err as Error).message || '連線測試失敗'
+      testError = (err as Error).message || '連線測試失敗'
+      errorMessage = testError
     } finally {
       testing = false
     }
@@ -407,11 +444,13 @@
 
   async function handleSave(options?: { silent?: boolean }): Promise<SettingsPublic | null> {
     if (saving || testing || syncing) return null
+    if (!confirmSaveDespiteTestFailure()) return null
     saving = true
     errorMessage = ''
     try {
       const saved = await api.saveSettings(buildPayload())
       hydrate(saved)
+      testStale = false
       justSaved = true
       await onSaved(saved)
       void refreshIdleStatus()
@@ -429,12 +468,15 @@
 
   async function handleSync() {
     if (busy) return
+    // Sync saves first, so the failed-test guard applies here too.
+    if (!confirmSaveDespiteTestFailure()) return
     syncing = true
     errorMessage = ''
     syncResult = null
     try {
       const saved = await api.saveSettings(buildPayload())
       hydrate(saved)
+      testStale = false
       justSaved = true
       await onSaved(saved)
       const report = await api.sync()
@@ -534,20 +576,6 @@
             </span>
           </div>
         </div>
-
-        {#if errorMessage}
-          <div class="alert-banner" role="alert">
-            <CircleAlert size={16} />
-            <span>{errorMessage}</span>
-          </div>
-        {/if}
-
-        {#if justSaved && !errorMessage}
-          <div class="saved-banner" role="status">
-            <CheckCircle2 size={16} />
-            <span>設定已儲存。可以按「測試連線」確認伺服器，或直接「立即同步收信」。</span>
-          </div>
-        {/if}
 
         <section class="card">
           <div class="card-head">
@@ -824,62 +852,83 @@
           </p>
         </section>
 
-        {#if testRows.length > 0}
-          <section class="result-card" aria-live="polite">
-            <h3>連線測試結果</h3>
-            <div class="result-list">
-              {#each testRows as row (row.key)}
-                {@const Icon = row.icon}
-                <div class="result-row" class:ok={row.res.ok} class:skipped={row.res.skipped}>
-                  <span class="result-icon"><Icon size={15} /></span>
-                  <div class="result-text">
-                    <strong>{row.label}</strong>
-                    <span>{row.res.message}</span>
-                  </div>
-                  {#if row.res.ok}
-                    <CheckCircle2 size={18} class="result-mark ok" />
-                  {:else if row.res.skipped}
-                    <span class="skip-tag">略過</span>
-                  {:else}
-                    <CircleAlert size={18} class="result-mark bad" />
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          </section>
-        {/if}
-
-        {#if syncResult}
-          <section class="result-card sync-result" aria-live="polite">
-            <h3>同步結果 · {syncResult.folders?.length ?? 1} 個資料夾</h3>
-            {#if syncResult.folders?.length}
-              <ul class="sync-folder-rows">
-                {#each syncResult.folders as fr (fr.folder)}
-                  <li>
-                    <strong>{fr.folder}</strong>
-                    <span>共 {fr.totalInMailbox} 封 · 新增 {fr.added} · 更新 {fr.updated} · 略過 {fr.skipped}{fr.reconciled ? ` · 校正 ${fr.reconciled}` : ''}</span>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
-            <div class="sync-stats">
-              <div><span>信箱總數</span><strong>{syncResult.totalInMailbox}</strong></div>
-              <div><span>下載解析</span><strong>{syncResult.fetched}</strong></div>
-              <div class="accent"><span>新增郵件</span><strong>+{syncResult.added}</strong></div>
-              <div><span>更新狀態</span><strong>{syncResult.updated}</strong></div>
-              <div><span>已存在略過</span><strong>{syncResult.skipped}</strong></div>
-            </div>
-            {#if syncResult.errors.length > 0}
-              <ul class="sync-errors">
-                {#each syncResult.errors.slice(0, 5) as msg, i (i)}
-                  <li>{msg}</li>
-                {/each}
-              </ul>
-            {/if}
-          </section>
-        {/if}
       {/if}
     </fieldset>
+
+    {#if errorMessage || justSaved || testRows.length > 0 || syncResult}
+      <!-- Results dock: pinned above the footer, outside the scrolling
+           body, so a test/save outcome is never below the fold or
+           hidden behind the sticky footer. -->
+      <div class="settings-dock">
+      {#if errorMessage}
+        <div class="alert-banner" role="alert">
+          <CircleAlert size={16} />
+          <span>{errorMessage}</span>
+        </div>
+      {/if}
+
+      {#if justSaved && !errorMessage}
+        <div class="saved-banner" role="status">
+          <CheckCircle2 size={16} />
+          <span>設定已儲存。可以按「測試連線」確認伺服器，或直接「立即同步收信」。</span>
+        </div>
+      {/if}
+      {#if testRows.length > 0}
+        <section class="result-card" class:stale={testStale} aria-live="polite">
+          <h3>連線測試結果{#if testStale}<span class="stale-tag">設定已變更，結果已失效，請重新測試</span>{/if}</h3>
+          <div class="result-list">
+            {#each testRows as row (row.key)}
+              {@const Icon = row.icon}
+              <div class="result-row" class:ok={row.res.ok} class:skipped={row.res.skipped}>
+                <span class="result-icon"><Icon size={15} /></span>
+                <div class="result-text">
+                  <strong>{row.label}</strong>
+                  <span>{row.res.message}</span>
+                </div>
+                {#if row.res.ok}
+                  <CheckCircle2 size={18} class="result-mark ok" />
+                {:else if row.res.skipped}
+                  <span class="skip-tag">略過</span>
+                {:else}
+                  <CircleAlert size={18} class="result-mark bad" />
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if syncResult}
+        <section class="result-card sync-result" aria-live="polite">
+          <h3>同步結果 · {syncResult.folders?.length ?? 1} 個資料夾</h3>
+          {#if syncResult.folders?.length}
+            <ul class="sync-folder-rows">
+              {#each syncResult.folders as fr (fr.folder)}
+                <li>
+                  <strong>{fr.folder}</strong>
+                  <span>共 {fr.totalInMailbox} 封 · 新增 {fr.added} · 更新 {fr.updated} · 略過 {fr.skipped}{fr.reconciled ? ` · 校正 ${fr.reconciled}` : ''}</span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="sync-stats">
+            <div><span>信箱總數</span><strong>{syncResult.totalInMailbox}</strong></div>
+            <div><span>下載解析</span><strong>{syncResult.fetched}</strong></div>
+            <div class="accent"><span>新增郵件</span><strong>+{syncResult.added}</strong></div>
+            <div><span>更新狀態</span><strong>{syncResult.updated}</strong></div>
+            <div><span>已存在略過</span><strong>{syncResult.skipped}</strong></div>
+          </div>
+          {#if syncResult.errors.length > 0}
+            <ul class="sync-errors">
+              {#each syncResult.errors.slice(0, 5) as msg, i (i)}
+                <li>{msg}</li>
+              {/each}
+            </ul>
+          {/if}
+        </section>
+      {/if}
+      </div>
+    {/if}
 
     <footer class="settings-foot">
       <div class="foot-left">
@@ -1061,7 +1110,8 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 16px 18px 6px;
+    padding: 16px 18px 24px;
+    scroll-padding-bottom: 24px;
     display: flex;
     flex-direction: column;
     gap: 13px;
@@ -1682,6 +1732,34 @@
     font-size: 11.5px;
     line-height: 1.6;
     color: #9d3547;
+  }
+
+  .settings-dock {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 40vh;
+    overflow-y: auto;
+    padding: 12px 18px 4px;
+    border-top: 1px solid var(--line);
+    background: rgba(252, 250, 246, 0.96);
+  }
+
+  .result-card.stale {
+    opacity: 0.62;
+  }
+
+  .stale-tag {
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #9d3547;
+    background: rgba(180, 72, 90, 0.1);
+    border: 1px solid rgba(180, 72, 90, 0.2);
+    vertical-align: 1px;
   }
 
   .settings-foot {

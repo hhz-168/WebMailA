@@ -249,6 +249,7 @@ impl SeedCtx {
             uid_validity: None,
             imap_folder: None,
             imap_locations: vec![],
+            account_key: None,
             remote_deleted: false,
             raw_sha256: None,
             raw_size: None,

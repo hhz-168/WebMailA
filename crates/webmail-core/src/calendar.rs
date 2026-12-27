@@ -227,9 +227,19 @@ fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
     (value.to_string(), tzid, false)
 }
 
+fn truncate_chars(value: String, max: usize) -> String {
+    if value.chars().count() <= max {
+        value
+    } else {
+        value.chars().take(max).collect()
+    }
+}
+
 /// Parse the first VEVENT of an iCalendar payload into a structured invite.
-/// `method_hint` comes from the Content-Type `method` parameter and wins over
-/// the METHOD property when both are present.
+/// The ICS `METHOD` property wins over the Content-Type `method` parameter
+/// (`method_hint`): a CANCEL whose MIME part still says REQUEST must be
+/// treated as cancelled, never as a live invite. The hint is only a
+/// fallback when the payload carries no METHOD at all.
 pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<CalendarInvite> {
     let props = parse_properties(text);
     if !props.iter().any(|p| p.name == "BEGIN" && p.value.eq_ignore_ascii_case("VEVENT")) {
@@ -237,7 +247,7 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
     }
     let mut invite = CalendarInvite {
         uid: String::new(),
-        method: method_hint.unwrap_or_default().trim().to_ascii_uppercase(),
+        method: String::new(),
         sequence: 0,
         summary: String::new(),
         dtstart: String::new(),
@@ -265,17 +275,23 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
             "BEGIN" if in_event => sub_depth += 1,
             "END" if sub_depth > 0 => sub_depth -= 1,
             "END" if prop.value.eq_ignore_ascii_case("VEVENT") => break,
-            "METHOD" if invite.method.is_empty() => {
-                invite.method = prop.value.trim().to_ascii_uppercase();
+            "METHOD" => {
+                // ICS METHOD is authoritative over the MIME hint (see above);
+                // first METHOD wins if a payload repeats it.
+                if invite.method.is_empty() {
+                    invite.method = truncate_chars(prop.value.trim().to_ascii_uppercase(), 32);
+                }
             }
             _ if !in_event || sub_depth > 0 => {}
-            "UID" => invite.uid = prop.value.trim().to_string(),
+            "UID" => invite.uid = truncate_chars(prop.value.trim().to_string(), 500),
             "SEQUENCE" => invite.sequence = prop.value.trim().parse().unwrap_or(0),
-            "SUMMARY" => invite.summary = unescape_text(prop.value.trim()),
-            "LOCATION" => invite.location = unescape_text(prop.value.trim()),
-            "DESCRIPTION" => invite.description = unescape_text(prop.value.trim()),
-            "STATUS" => invite.status = prop.value.trim().to_ascii_uppercase(),
-            "RRULE" => invite.rrule = Some(prop.value.trim().to_string()),
+            "SUMMARY" => invite.summary = truncate_chars(unescape_text(prop.value.trim()), 500),
+            "LOCATION" => invite.location = truncate_chars(unescape_text(prop.value.trim()), 500),
+            "DESCRIPTION" => {
+                invite.description = truncate_chars(unescape_text(prop.value.trim()), 10_000)
+            }
+            "STATUS" => invite.status = truncate_chars(prop.value.trim().to_ascii_uppercase(), 32),
+            "RRULE" => invite.rrule = Some(truncate_chars(prop.value.trim().to_string(), 1000)),
             "DTSTART" => {
                 let (iso, tz, all_day) = convert_datetime(prop);
                 invite.dtstart = iso;
@@ -290,35 +306,58 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
             }
             "ORGANIZER" => {
                 let email = mailto_email(&prop.value);
-                if email.contains('@') {
+                if email.contains('@') && email.chars().count() <= 320 {
                     invite.organizer = Some(Contact::new(
-                        prop.param("CN").unwrap_or_default().trim().to_string(),
+                        truncate_chars(prop.param("CN").unwrap_or_default().trim().to_string(), 200),
                         email,
                     ));
                 }
             }
             "ATTENDEE" => {
+                // Cap attendees: a poison invite must not bloat the index.
+                if invite.attendees.len() >= 200 {
+                    continue;
+                }
                 let email = mailto_email(&prop.value);
-                if email.contains('@') {
+                if email.contains('@') && email.chars().count() <= 320 {
                     invite.attendees.push(CalendarAttendee {
-                        name: prop.param("CN").unwrap_or_default().trim().to_string(),
+                        name: truncate_chars(
+                            prop.param("CN").unwrap_or_default().trim().to_string(),
+                            200,
+                        ),
                         email,
-                        partstat: prop
-                            .param("PARTSTAT")
-                            .unwrap_or("NEEDS-ACTION")
-                            .trim()
-                            .to_ascii_uppercase(),
-                        role: prop
-                            .param("ROLE")
-                            .unwrap_or("REQ-PARTICIPANT")
-                            .trim()
-                            .to_ascii_uppercase(),
+                        partstat: truncate_chars(
+                            prop.param("PARTSTAT")
+                                .unwrap_or("NEEDS-ACTION")
+                                .trim()
+                                .to_ascii_uppercase(),
+                            32,
+                        ),
+                        role: truncate_chars(
+                            prop.param("ROLE")
+                                .unwrap_or("REQ-PARTICIPANT")
+                                .trim()
+                                .to_ascii_uppercase(),
+                            32,
+                        ),
                     });
                 }
             }
             _ => {}
         }
     }
+    if invite.method.is_empty() {
+        invite.method = truncate_chars(
+            method_hint.unwrap_or_default().trim().to_ascii_uppercase(),
+            32,
+        );
+    }
+    // Raw DTSTART/DTEND lines are echoed in RSVPs; cap them too.
+    invite.dtstart = truncate_chars(invite.dtstart, 200);
+    invite.dtend = invite.dtend.map(|v| truncate_chars(v, 200));
+    invite.dtstart_raw = invite.dtstart_raw.map(|v| truncate_chars(v, 500));
+    invite.dtend_raw = invite.dtend_raw.map(|v| truncate_chars(v, 500));
+    invite.timezone = invite.timezone.map(|v| truncate_chars(v, 100));
     if invite.uid.is_empty() && invite.summary.is_empty() && invite.dtstart.is_empty() {
         return None;
     }
@@ -486,6 +525,26 @@ END:VCALENDAR\r\n";
             // Verbatim fallback: no fabricated ISO date.
             assert!(!inv.dtstart.contains("2026-"), "{} -> {}", dtstart, inv.dtstart);
         }
+    }
+
+    #[test]
+    fn ics_method_cancel_beats_mime_hint_and_fields_are_capped() {
+        let mut ics = String::from(
+            "BEGIN:VCALENDAR\nMETHOD:CANCEL\nBEGIN:VEVENT\nUID:evt-cancel\nDTSTART:20261225T100000Z\n",
+        );
+        ics.push_str(&format!("SUMMARY:{}\n", "題".repeat(2000)));
+        ics.push_str(&format!("LOCATION:{}\n", "地".repeat(2000)));
+        ics.push_str(&format!("DESCRIPTION:{}\n", "說".repeat(50_000)));
+        for i in 0..500 {
+            ics.push_str(&format!("ATTENDEE:mailto:user{i}@example.com\n"));
+        }
+        ics.push_str("END:VEVENT\nEND:VCALENDAR\n");
+        let inv = parse_calendar_invite(&ics, Some("REQUEST")).unwrap();
+        assert_eq!(inv.method, "CANCEL");
+        assert_eq!(inv.summary.chars().count(), 500);
+        assert_eq!(inv.location.chars().count(), 500);
+        assert_eq!(inv.description.chars().count(), 10_000);
+        assert_eq!(inv.attendees.len(), 200);
     }
 
     #[test]

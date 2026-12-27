@@ -61,11 +61,17 @@ const NO_ARCHIVE = new Set(['archive', 'trash', 'junk', 'drafts', 'sent'])
 const NO_JUNK = new Set(['junk', 'trash', 'drafts', 'sent'])
 const NO_LABEL = new Set(['trash', 'junk', 'drafts'])
 
-function folderReason(folders: string[], verb: string): string {
+function folderReason(folders: string[], verb: string, targets: ThreadSummary[] = []): string {
   if (folders.length === 1) {
     switch (folders[0]) {
       case 'sent':
-        return `已寄出的郵件不能${verb}`
+        // A thread whose latest message is the sent copy — typically
+        // mail you sent to yourself, which lives in both the inbox
+        // and Sent — reads as "inbox mail that refuses to archive"
+        // unless the reason names the sent copy inside the thread.
+        return targets.some((t) => t.messageCount > 1)
+          ? `這個對話包含已寄出的副本（寄給自己的信會同時有收件匣與已寄出兩份），最新一封在「已寄出」，所以不能${verb}；可改用刪除或搬移到其他資料夾`
+          : `已寄出的郵件不能${verb}`
       case 'drafts':
         return `草稿不能${verb}，請先寄出或刪除草稿`
       case 'trash':
@@ -100,9 +106,9 @@ export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities
           ? '還原'
           : '移回收件匣',
     canArchive: none(NO_ARCHIVE),
-    archiveReason: folderReason(folders, '封存'),
+    archiveReason: folderReason(folders, '封存', targets),
     canJunk: none(NO_JUNK),
-    junkReason: folderReason(folders, '回報為垃圾郵件'),
+    junkReason: folderReason(folders, '回報為垃圾郵件', targets),
     canTrash: targets.length > 0 && folders.every((f) => !PERMANENT_DELETE.has(f)),
     canDeletePermanently,
     deleteLabel: allDrafts ? '刪除草稿' : '永久刪除',
@@ -113,7 +119,7 @@ export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities
     canImportant: targets.length > 0 && !allDrafts,
     allImportant: targets.length > 0 && targets.every((t) => t.important),
     canLabel: none(NO_LABEL),
-    labelReason: folderReason(folders, '加上標籤')
+    labelReason: folderReason(folders, '加上標籤', targets)
   }
 }
 
@@ -394,4 +400,53 @@ export function nextSelectionForRowClick(
     case 'range':
       return null
   }
+}
+
+/**
+ * Toggle-style bulk actions (star / read / important). Rapid repeat
+ * presses (s s, u u) used to be dropped by the busy guard while the
+ * first press still consumed the selection, so the second toggle
+ * silently never happened. These now queue: each queued press is
+ * replayed after the in-flight operation, recomputing its direction
+ * from the freshest summary — queueing the literal first action
+ * ('star') twice would star twice instead of toggling back.
+ */
+export type ToggleFamily = 'star' | 'read' | 'important'
+
+export function toggleFamilyOf(action: BulkAction): ToggleFamily | null {
+  switch (action) {
+    case 'star':
+    case 'unstar':
+      return 'star'
+    case 'markRead':
+    case 'markUnread':
+      return 'read'
+    case 'important':
+    case 'unimportant':
+      return 'important'
+    default:
+      return null
+  }
+}
+
+/** Direction a toggle press should take given the current state. */
+export function toggleActionFor(
+  family: ToggleFamily,
+  state: { starred: boolean; unread: boolean; important: boolean }
+): BulkAction {
+  switch (family) {
+    case 'star':
+      return state.starred ? 'unstar' : 'star'
+    case 'read':
+      return state.unread ? 'markRead' : 'markUnread'
+    case 'important':
+      return state.important ? 'unimportant' : 'important'
+  }
+}
+
+/** Cap on queued toggle presses; beyond this, extra presses are noise. */
+export const MAX_QUEUED_TOGGLES = 4
+
+export function canQueueToggle(queueLength: number): boolean {
+  return queueLength < MAX_QUEUED_TOGGLES
 }

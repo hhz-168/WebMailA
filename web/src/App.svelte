@@ -53,7 +53,11 @@
     selectionRange,
     targetCapabilities,
     threadQuickActions,
-    toggleChecked
+    toggleChecked,
+    canQueueToggle,
+    toggleActionFor,
+    toggleFamilyOf,
+    type ToggleFamily
   } from './lib/actions'
   import {
     folderPathExists,
@@ -66,6 +70,8 @@
     subtreeStats
   } from './lib/folderOps'
   import { createSeqGate } from './lib/seqGate'
+  import { subscribeMutations, type MutationKind } from './lib/crossTab'
+  import { isImeComposing } from './lib/ime'
 
   interface ComposeState {
     key: number
@@ -256,6 +262,9 @@
     { keys: 'A', label: '全部回覆' },
     { keys: 'Del', label: '移至垃圾桶／刪除' },
     { keys: 'U', label: '切換已讀／未讀' },
+    { keys: '↑ / ↓', label: '上一封 / 下一封（同 K / J）' },
+    { keys: 'PgUp / PgDn', label: '上／下翻十封' },
+    { keys: 'Home / End', label: '跳到第一封 / 最後一封' },
     { keys: 'G', label: '切換清單／格狀檢視' },
     { keys: '單擊', label: '單選並開啟' },
     { keys: `${MOD_KEY}+點`, label: '加選／取消選取（不開啟）' },
@@ -316,8 +325,106 @@
     // IMAP IDLE push: poll sync status and refresh the list when new mail lands.
     void pollSyncStatus(true)
     const timer = setInterval(() => void pollSyncStatus(), 10000)
-    return () => clearInterval(timer)
+    // Another tab mutated the mailbox (delete/move/label/folder/
+    // settings/send): refresh instead of operating on a stale copy.
+    // Notes are debounced/deduped in crossTab.ts, and this tab never
+    // receives its own broadcasts.
+    const unsubscribe = subscribeMutations((kinds) => void handleRemoteMutation(kinds))
+    return () => {
+      clearInterval(timer)
+      unsubscribe()
+    }
   })
+
+  let remoteRefreshQueued = false
+
+  async function handleRemoteMutation(kinds: MutationKind[]) {
+    if (!boot) return
+    // Do not yank the list/reader from under an in-flight operation in
+    // this tab; retry shortly (bounded by the busy operation itself).
+    if (bulkBusy || folderBusy) {
+      if (!remoteRefreshQueued) {
+        remoteRefreshQueued = true
+        setTimeout(() => {
+          remoteRefreshQueued = false
+          void handleRemoteMutation(kinds)
+        }, 600)
+      }
+      return
+    }
+    const openedId = selectedThreadId
+    const refreshed = await refreshAll({ closeIfMissing: false })
+    if (!refreshed) return
+    reconcileSelectionSummaries()
+    // The folder/label being browsed may have been deleted or renamed
+    // in the other tab; fall back to the inbox instead of an empty,
+    // unlabelled view.
+    if (
+      activeLabel &&
+      boot &&
+      !boot.labels.some((l) => l.id === activeLabel)
+    ) {
+      selectFolder('inbox')
+      pushToast('正在檢視的標籤已在其他分頁被刪除，已回到收件匣', 'info')
+      return
+    }
+    if (
+      activeFolder.startsWith('imap:') &&
+      boot &&
+      !boot.folders.some((f) => f.id === activeFolder)
+    ) {
+      selectFolder('inbox')
+      pushToast('正在檢視的資料夾已在其他分頁被刪除或改名，已回到收件匣', 'info')
+      return
+    }
+    if (openedId && selectedThreadId === openedId) {
+      // Reader invalidation: if the opened thread no longer exists
+      // (deleted in the other tab), close it with an explanation
+      // instead of letting actions target a ghost. If it still
+      // exists, reload its content/counts.
+      const inList = threads.some((t) => t?.id === openedId)
+      if (inList) {
+        await reloadThreadDetail(openedId)
+      } else {
+        try {
+          const detail = await api.getThread(openedId)
+          if (selectedThreadId !== openedId) return
+          // Moved out of the folder being browsed (e.g. archived or
+          // trashed in the other tab): close instead of showing a
+          // thread that is no longer in this view.
+          const plainFolders = ['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash']
+          if (
+            plainFolders.includes(activeFolder) &&
+            !debouncedQuery &&
+            detail.messages.every((m) => m.folder !== activeFolder)
+          ) {
+            closeReader()
+            setChecked(checkedSummaries.filter((t) => t.id !== openedId))
+            pushToast('這封信已在其他分頁被搬移', 'info', '閱讀窗格已關閉，清單已更新')
+            return
+          }
+          threadDetail = detail
+        } catch {
+          if (selectedThreadId === openedId) {
+            closeReader()
+            setChecked(checkedSummaries.filter((t) => t.id !== openedId))
+            pushToast(
+              '這封信已在其他分頁被刪除或搬移',
+              'info',
+              '閱讀窗格已關閉，清單已更新'
+            )
+          }
+        }
+      }
+    }
+    if (kinds.includes('settings') && settingsOpen) {
+      pushToast(
+        '設定已在其他分頁更新',
+        'info',
+        '這個設定視窗仍是開啟時的內容；關閉後重新開啟可看到最新設定'
+      )
+    }
+  }
 
   let lastSeenSyncAt: string | null = null
   let syncBaselineReady = false
@@ -944,6 +1051,37 @@
     })
   }
 
+  interface QueuedToggle {
+    ids: string[]
+    summaryHint: ThreadSummary | null
+    family: ToggleFamily
+    opts?: { consumeSelection?: boolean; toast?: boolean }
+  }
+  const queuedToggles: QueuedToggle[] = []
+
+  /**
+   * Replay queued toggle presses one at a time after the in-flight
+   * operation. Direction is recomputed from the freshest summary, so
+   * s-s stars then unstars; the captured ids are the target even if
+   * the first press consumed the selection.
+   */
+  function drainQueuedToggles() {
+    const next = queuedToggles.shift()
+    if (!next) return
+    const fresh =
+      threads.find((t) => t?.id === next.ids[0]) ??
+      checkedSummaries.find((t) => t.id === next.ids[0]) ??
+      (readerSummary?.id === next.ids[0] ? readerSummary : null) ??
+      baseSummaries.find((t) => t.id === next.ids[0]) ??
+      next.summaryHint
+    if (!fresh) {
+      pushToast('排隊的操作對象已不存在，已略過', 'info')
+      drainQueuedToggles()
+      return
+    }
+    void performBulk(next.ids, fresh, toggleActionFor(next.family, fresh), undefined, next.opts)
+  }
+
   async function performBulk(
     ids: string[],
     summaryHint: ThreadSummary | null,
@@ -956,7 +1094,15 @@
       return
     }
     if (bulkBusy) {
-      pushToast('上一項操作處理中，請稍候', 'info')
+      const family = toggleFamilyOf(action)
+      if (family && canQueueToggle(queuedToggles.length)) {
+        queuedToggles.push({ ids: [...ids], summaryHint, family, opts })
+        pushToast('上一項操作處理中，這次切換已排隊，馬上接著執行', 'info')
+      } else if (family) {
+        pushToast('排隊的操作太多，請稍候再按', 'info')
+      } else {
+        pushToast('上一項操作處理中，請稍候', 'info')
+      }
       return
     }
     const { emailIds, unresolvedIds } = resolveEmailIds(
@@ -971,6 +1117,7 @@
         'error',
         '請重新整理清單後再選取一次'
       )
+      drainQueuedToggles()
       return
     }
     const count = ids.length
@@ -978,7 +1125,10 @@
       const ok = window.confirm(
         `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`
       )
-      if (!ok) return
+      if (!ok) {
+        drainQueuedToggles()
+        return
+      }
     }
     // Decide before the refresh whether the opened thread leaves this view,
     // and which neighbour the reader should advance to.
@@ -1050,6 +1200,7 @@
       pushToast('操作失敗', 'error', (err as Error).message)
     } finally {
       bulkBusy = false
+      drainQueuedToggles()
     }
   }
 
@@ -1820,26 +1971,37 @@
     return false
   }
 
-  // J/K moves are serialized through a pending-delta queue: rapid
-  // presses accumulate instead of racing page loads (two concurrent
-  // moves would both compute the same target from the same selection,
-  // and the slower load could land last).
-  let movePendingDelta = 0
+  // J/K and arrow-key moves are serialized through a pending queue:
+  // rapid presses accumulate instead of racing page loads (two
+  // concurrent moves would both compute the same target from the
+  // same selection, and the slower load could land last). Entries are
+  // relative deltas (J/K/arrows ±1, PageUp/PageDown ±10) or absolute
+  // jumps (Home/End).
+  type MoveStep = { delta: number } | { index: number }
+  let moveQueue: MoveStep[] = []
   let moveRunning = false
 
-  async function moveSelection(delta: number) {
-    movePendingDelta += delta
+  function moveSelection(delta: number) {
+    moveQueue.push({ delta })
+    void runMoveQueue()
+  }
+
+  function jumpSelection(index: number) {
+    moveQueue.push({ index })
+    void runMoveQueue()
+  }
+
+  async function runMoveQueue() {
     if (moveRunning) return
     moveRunning = true
     const key = resetKey
     try {
-      while (movePendingDelta !== 0) {
+      while (moveQueue.length > 0) {
         if (key !== resetKey) {
-          movePendingDelta = 0
+          moveQueue = []
           break
         }
-        const step = movePendingDelta > 0 ? 1 : -1
-        movePendingDelta -= step
+        const step = moveQueue.shift()!
         await moveSelectionOnce(step, key)
       }
     } finally {
@@ -1847,16 +2009,18 @@
     }
   }
 
-  async function moveSelectionOnce(delta: number, key: string) {
+  async function moveSelectionOnce(step: MoveStep, key: string) {
     if (totalThreads === 0) return
     const startSelectedId = selectedThreadId
     const idx = selectedThreadId ? threads.findIndex((t) => t?.id === selectedThreadId) : -1
     const next =
-      idx === -1
-        ? delta > 0
-          ? 0
-          : totalThreads - 1
-        : Math.min(totalThreads - 1, Math.max(0, idx + delta))
+      'index' in step
+        ? Math.min(totalThreads - 1, Math.max(0, step.index))
+        : idx === -1
+          ? step.delta > 0
+            ? 0
+            : totalThreads - 1
+          : Math.min(totalThreads - 1, Math.max(0, idx + step.delta))
     if (!threads[next]) await loadRange(next, next + 1)
     // The view changed or the user clicked elsewhere while loading:
     // this queued step no longer applies.
@@ -1978,6 +2142,9 @@
     // Delete with focus on a label option used to trash the opened mail.
     // Their own capture handlers still own Escape.
     if (document.querySelector('[data-shortcut-shield]')) return
+    // IME composition owns the keyboard: candidate selection uses
+    // arrows/Enter/Esc, none of which may trigger list shortcuts.
+    if (isImeComposing(event)) return
     if (shortcutsOpen) {
       if (event.key === 'Escape' || event.key === '?') {
         event.preventDefault()
@@ -2033,7 +2200,11 @@
     }
     if (mod || event.altKey) return
     if (isTypingTarget(event.target)) return
-    if (event.repeat && !['j', 'J', 'k', 'K'].includes(event.key)) return
+    if (
+      event.repeat &&
+      !['j', 'J', 'k', 'K', 'ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(event.key)
+    )
+      return
 
     switch (event.key) {
       case '/':
@@ -2063,6 +2234,30 @@
       case 'K':
         event.preventDefault()
         void moveSelection(-1)
+        break
+      case 'ArrowDown':
+        event.preventDefault()
+        moveSelection(1)
+        break
+      case 'ArrowUp':
+        event.preventDefault()
+        moveSelection(-1)
+        break
+      case 'PageDown':
+        event.preventDefault()
+        moveSelection(10)
+        break
+      case 'PageUp':
+        event.preventDefault()
+        moveSelection(-10)
+        break
+      case 'Home':
+        event.preventDefault()
+        jumpSelection(0)
+        break
+      case 'End':
+        event.preventDefault()
+        jumpSelection(totalThreads - 1)
         break
       case 'Enter':
         event.preventDefault()

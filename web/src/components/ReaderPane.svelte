@@ -491,7 +491,7 @@
       <ChevronLeft size={19} />
     </button>
     <div class="reader-crumb">
-      <span class="crumb-folder">{folderLabel(latestFolder)}</span>
+      <span class="crumb-folder" title={folderLabel(latestFolder)}>{folderLabel(latestFolder)}</span>
       {#if messages.length > 1}
         <span class="crumb-sep">/</span>
         <span class="crumb-thread">{messages.length} 封對話</span>
@@ -743,7 +743,7 @@
             <span class="subject-eyebrow-date">{latest ? formatFullDate(latest.date) : ''}</span>
           </div>
 
-          <h1 class="thread-subject">{thread.subject}</h1>
+          <h1 class="thread-subject" title={thread.subject}>{thread.subject}</h1>
 
           <div class="subject-meta">
             <div class="subject-people">
@@ -755,7 +755,7 @@
                 {/each}
               </div>
               <div class="subject-people-text">
-                <span class="people-names">{previewNames(participants)}</span>
+                <span class="people-names" title={participants.map((p) => contactLabel(p)).join('、')}>{previewNames(participants)}</span>
                 <span class="people-sub">
                   {messages.length > 1 ? `共 ${messages.length} 封郵件 · ` : ''}最後更新 {latest ? formatRelative(latest.date) : ''}
                 </span>
@@ -831,7 +831,7 @@
                   <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={42} />
                   <div class="msg-from">
                     <div class="msg-from-line">
-                      <span class="msg-sender">{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
+                      <span class="msg-sender" title={contactLabel(msg.from)}>{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
                       {#if isMe(msg.from.email)}<span class="you-chip">你</span>{/if}
                       {#each authBadges(msg.auth) as badge (badge.label)}
                         <span class="auth-badge {badge.tone}" title={badge.title}>
@@ -843,7 +843,7 @@
                       {#if msg.folder === 'drafts'}<span class="draft-pill">草稿</span>{/if}
                     </div>
                     <div class="msg-to-line">
-                      <span class="truncate">寄給 {joinedRecipients(msg.to)}{#if msg.cc.length > 0} · 副本 {joinedRecipients(msg.cc)}{/if}</span>
+                      <span class="truncate" title={`寄給 ${msg.to.map(contactLabel).join('、')}${msg.cc.length > 0 ? ` · 副本 ${msg.cc.map(contactLabel).join('、')}` : ''}`}>寄給 {joinedRecipients(msg.to)}{#if msg.cc.length > 0} · 副本 {joinedRecipients(msg.cc)}{/if}</span>
                       <button type="button" class="details-toggle" onclick={() => toggleDetails(msg.id)} aria-expanded={detailsOpen}>
                         {detailsOpen ? '收起' : '詳細'}
                         {#if detailsOpen}<ChevronUp size={12} />{:else}<ChevronDown size={12} />{/if}
@@ -959,16 +959,16 @@
                       </dl>
                       {#if canRsvp(msg)}
                         <div class="invite-actions">
-                          <button type="button" class="invite-btn accept" class:active={inviteRsvp(msg) === 'accepted'} disabled={rsvpBusyId === msg.id} onclick={() => submitRsvp(msg, 'accepted')}>
+                          <button type="button" class="invite-btn accept" class:active={inviteRsvp(msg) === 'accepted'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'accepted')}>
                             <Check size={14} /> 接受
                           </button>
-                          <button type="button" class="invite-btn" class:active={inviteRsvp(msg) === 'tentative'} disabled={rsvpBusyId === msg.id} onclick={() => submitRsvp(msg, 'tentative')}>
+                          <button type="button" class="invite-btn" class:active={inviteRsvp(msg) === 'tentative'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'tentative')}>
                             <Clock size={14} /> 暫定
                           </button>
-                          <button type="button" class="invite-btn decline" class:active={inviteRsvp(msg) === 'declined'} disabled={rsvpBusyId === msg.id} onclick={() => submitRsvp(msg, 'declined')}>
+                          <button type="button" class="invite-btn decline" class:active={inviteRsvp(msg) === 'declined'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'declined')}>
                             <X size={14} /> 拒絕
                           </button>
-                          {#if rsvpBusyId === msg.id}<span class="invite-busy">寄送回覆中…</span>{/if}
+                          {#if rsvpBusyId === msg.id}<span class="invite-busy" role="status">寄送回覆中…</span>{/if}
                         </div>
                       {/if}
                     </section>
@@ -2356,6 +2356,40 @@
     .crumb-thread,
     .crumb-sep {
       display: none;
+    }
+    /* Phone width: back + folder crumb + tabs + 5 action icons must
+       fit without clipping the folder name (「收件匣」was cut off).
+       Tabs collapse to icon/.md mark and actions shrink. */
+    .reader-crumb {
+      flex: none;
+    }
+    .crumb-folder {
+      white-space: nowrap;
+    }
+    .reader-tabs {
+      margin: 0;
+      flex: none;
+    }
+    .reader-tabs button {
+      padding: 0 7px;
+      gap: 0;
+      font-size: 0;
+    }
+    .reader-tabs button :global(svg) {
+      width: 15px;
+      height: 15px;
+    }
+    .reader-tabs .md-tab-mark {
+      font-size: 9.5px;
+    }
+    .reader-actions {
+      gap: 1px;
+    }
+    .reader-actions :global(.icon-btn),
+    .reader-back {
+      width: 30px;
+      height: 30px;
+      padding: 0;
     }
     .subject-eyebrow-date {
       display: none;
