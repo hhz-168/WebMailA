@@ -4225,7 +4225,7 @@ JVBERi0xLjQ=\r\n\
             imap_uid: Some(10), uid_validity: Some(7),
             imap_folder: Some("INBOX".into()), imap_locations: locations,
             account_key: None, remote_deleted: false, raw_sha256: None,
-            raw_size: None, calendar: None, auth: None, body_md: "hi".into(),
+            raw_size: None, calendar: None, auth: None, body_md: "hi".into(), body_loaded: true,
         };
         for target in ["[Gmail]/Trash", "Archive", "Junk Mail", "[Gmail]/All Mail"] {
             let email = email_with(vec![loc("INBOX", 10), loc(target, 3), loc("專案", 5)]);
@@ -4355,6 +4355,7 @@ JVBERi0xLjQ=\r\n\
             imap_locations: vec![], account_key: None, remote_deleted: false,
             raw_sha256: None, raw_size: None, calendar: None, auth: None,
             body_md: "hi".into(),
+            body_loaded: true,
         };
         let err = send_via_smtp(&settings, &email, None, &[]).unwrap_err();
         assert!(err.contains("a..b@example.com"), "{err}");
@@ -4598,6 +4599,7 @@ JVBERi0xLjQ=\r\n\
         email.to = vec![Contact::new("", "rcpt@example.com")];
         email.subject = "probe".into();
         email.body_md = "hello".into();
+        email.body_loaded = true;
         email.message_id = Some("r4-1@example.com".into());
         email
     }

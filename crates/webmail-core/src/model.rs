@@ -641,6 +641,13 @@ pub struct Email {
     pub auth: Option<AuthResults>,
     #[serde(default)]
     pub body_md: String,
+    /// False when `body_md` is NOT loaded: since index v2 the body
+    /// lives only in the vault `.md` file and is loaded on demand
+    /// (read / search / send). True means `body_md` is authoritative
+    /// (it may still be legitimately empty). Never serialized: the
+    /// API always sends `bodyMd`, the index never does.
+    #[serde(skip)]
+    pub body_loaded: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -834,8 +841,10 @@ pub struct VaultHealth {
     /// `.md` files under vault/mail with no index entry (orphans).
     #[serde(default)]
     pub orphan_md: usize,
-    /// Index entries whose `.md` was missing at startup and was
-    /// rewritten from the index (heal).
+    /// Index entries whose `.md` was missing at startup. Since index
+    /// v2 the body lives only in the `.md`, so a missing file means
+    /// the body is lost; a placeholder `.md` is written so the loss
+    /// is visible instead of silently healed over.
     #[serde(default)]
     pub missing_md_healed: usize,
     /// Attachments listed in the index whose file is gone.
@@ -878,7 +887,7 @@ impl VaultHealth {
         }
         if self.missing_md_healed > 0 {
             warnings.push(format!(
-                "啟動時有 {} 封郵件的 .md 檔缺失，已由 index 補回",
+                "啟動時有 {} 封郵件的 .md 檔缺失：內文只存在 .md，已遺失無法由 index 補回（已寫入佔位 .md 保留主旨/摘要；同步郵件可下載 .eml 找回原文）",
                 self.missing_md_healed
             ));
         }

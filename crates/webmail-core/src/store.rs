@@ -17,7 +17,16 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use uuid::Uuid;
 
-const INDEX_VERSION: u32 = 1;
+/// Index format version. v1 stored every message body (`bodyMd`)
+/// inline, so each single-mail mutation re-serialized / rewrote /
+/// fsynced the whole corpus (20k mail: ~58MB index, ~0.94s persist).
+/// v2 stores metadata + snippet only; the body lives solely in the
+/// vault `.md` file and is loaded on demand. A v1 index is migrated
+/// automatically at open (see `Store::migrate_index_v2`); a v2 index
+/// opened by an old (v1) build is refused by that build's version
+/// check with a clear message instead of being read as empty bodies.
+const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION_V1: u32 = 1;
 
 fn default_index_version() -> u32 {
     INDEX_VERSION
@@ -191,7 +200,7 @@ pub struct BulkRequest {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct PersistedState {
     #[serde(default = "default_index_version")]
     version: u32,
@@ -241,6 +250,93 @@ struct PersistedState {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Serialize one email into the index: every field except the body.
+/// `Email`'s own Serialize (used by the API) always includes
+/// `bodyMd`; the index must never carry it (v2), even if a caller
+/// forgot to strip an in-memory body before persisting. Keep this
+/// field list in sync with `Email` — the round-trip test
+/// `index_v2_excludes_body_and_round_trips_metadata` fails if a
+/// field is dropped here.
+struct IndexEmail<'a>(&'a Email);
+
+impl Serialize for IndexEmail<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let e = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &e.id)?;
+        map.serialize_entry("threadId", &e.thread_id)?;
+        map.serialize_entry("folder", &e.folder)?;
+        map.serialize_entry("from", &e.from)?;
+        map.serialize_entry("to", &e.to)?;
+        map.serialize_entry("cc", &e.cc)?;
+        map.serialize_entry("bcc", &e.bcc)?;
+        map.serialize_entry("subject", &e.subject)?;
+        map.serialize_entry("snippet", &e.snippet)?;
+        map.serialize_entry("date", &e.date)?;
+        if e.date_suspect {
+            map.serialize_entry("dateSuspect", &true)?;
+        }
+        map.serialize_entry("read", &e.read)?;
+        map.serialize_entry("starred", &e.starred)?;
+        map.serialize_entry("important", &e.important)?;
+        map.serialize_entry("labels", &e.labels)?;
+        map.serialize_entry("attachments", &e.attachments)?;
+        map.serialize_entry("category", &e.category)?;
+        map.serialize_entry("cover", &e.cover)?;
+        map.serialize_entry("messageId", &e.message_id)?;
+        if e.imap_uid.is_some() {
+            map.serialize_entry("imapUid", &e.imap_uid)?;
+        }
+        if e.uid_validity.is_some() {
+            map.serialize_entry("uidValidity", &e.uid_validity)?;
+        }
+        if e.imap_folder.is_some() {
+            map.serialize_entry("imapFolder", &e.imap_folder)?;
+        }
+        if !e.imap_locations.is_empty() {
+            map.serialize_entry("imapLocations", &e.imap_locations)?;
+        }
+        if e.account_key.is_some() {
+            map.serialize_entry("accountKey", &e.account_key)?;
+        }
+        if e.remote_deleted {
+            map.serialize_entry("remoteDeleted", &true)?;
+        }
+        if e.raw_sha256.is_some() {
+            map.serialize_entry("rawSha256", &e.raw_sha256)?;
+        }
+        if e.raw_size.is_some() {
+            map.serialize_entry("rawSize", &e.raw_size)?;
+        }
+        if e.calendar.is_some() {
+            map.serialize_entry("calendar", &e.calendar)?;
+        }
+        if e.auth.is_some() {
+            map.serialize_entry("auth", &e.auth)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for PersistedState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut st = serializer.serialize_struct("PersistedState", 9)?;
+        st.serialize_field("version", &self.version)?;
+        st.serialize_field("seeded_at", &self.seeded_at)?;
+        let emails: Vec<IndexEmail<'_>> = self.emails.iter().map(IndexEmail).collect();
+        st.serialize_field("emails", &emails)?;
+        st.serialize_field("labels", &self.labels)?;
+        st.serialize_field("server_folders", &self.server_folders)?;
+        st.serialize_field("pending_flag_ops", &self.pending_flag_ops)?;
+        st.serialize_field("label_sync_supported", &self.label_sync_supported)?;
+        st.serialize_field("flags_migrated", &self.flags_migrated)?;
+        st.serialize_field("flags_migrated_folders", &self.flags_migrated_folders)?;
+        st.end()
+    }
+}
+
 const KNOWN_INDEX_KEYS: &[&str] = &[
     "version", "seeded_at", "emails", "labels", "server_folders",
     "pending_flag_ops", "label_sync_supported", "flags_migrated",
@@ -266,15 +362,18 @@ fn splice_extra_fields(mut bytes: Vec<u8>, extra: &serde_json::Map<String, serde
 
 /// Fingerprint of the index file as last written/loaded by this
 /// process, so `persist` does not re-read and re-parse the whole
-/// (potentially tens of MB) old index on every mutation just to
-/// decide backup rotation. A stat match (length + mtime) trusts the
-/// recorded count; a stat mismatch falls back to hash comparison,
-/// then to a full parse (external edit / corruption).
+/// old index on every mutation just to decide backup rotation.
+/// A stat match (length + mtime) trusts the recorded count; a
+/// stat mismatch falls back to a full parse (external edit /
+/// corruption), whose count is authoritative for the empty-shell
+/// / collapse guards. (This used to also SHA-256 the whole index
+/// on every persist to skip that parse after a mere touch; at
+/// 20k mail the hash cost more than the rest of persist combined
+/// in debug builds, and the parse fallback is equally correct.)
 #[derive(Clone)]
 struct IndexFingerprint {
     len: u64,
     mtime_nanos: u128,
-    sha256: String,
     email_count: usize,
 }
 
@@ -290,7 +389,6 @@ fn index_fingerprint(path: &Path, bytes: &[u8], email_count: usize) -> Option<In
     Some(IndexFingerprint {
         len: bytes.len() as u64,
         mtime_nanos: file_mtime_nanos(path)?,
-        sha256: hex::encode(Sha256::digest(bytes)),
         email_count,
     })
 }
@@ -691,6 +789,95 @@ pub struct Store {
     /// In-memory only: after a restart the signed doc_key binding in
     /// the callback reference still applies.
     office_sessions: std::sync::Mutex<HashMap<String, (String, bool)>>,
+    /// Bodies read from vault `.md` files for search, keyed by email
+    /// id. Since index v2 the body lives only in the `.md`; a cold
+    /// body search scans the candidate `.md` files (parallel) and
+    /// caches what it read so repeat searches with different terms
+    /// do not rescan the vault. Bounded: when the cap is exceeded
+    /// the whole cache is dropped (simple, no LRU bookkeeping) and
+    /// the next search rescans. Every `write_md` invalidates its
+    /// entry, so a cached body can never outlive a body change made
+    /// through this process. (External `.md` edits while running
+    /// were already invisible before v2, when the index was
+    /// authoritative; restart to pick them up.)
+    body_cache: RwLock<BodyCache>,
+}
+
+/// In-memory body cache for search (see `Store::body_cache`).
+#[derive(Default)]
+struct BodyCache {
+    bodies: HashMap<String, Arc<str>>,
+    bytes: usize,
+}
+
+/// Cap for the search body cache. 20k typical bodies are ~40MB of
+/// text; 64MiB keeps repeat searches fast without letting a huge
+/// mailbox pin unbounded memory.
+const BODY_CACHE_CAP_BYTES: usize = 64 * 1024 * 1024;
+
+impl BodyCache {
+    fn get(&self, id: &str) -> Option<Arc<str>> {
+        self.bodies.get(id).cloned()
+    }
+    fn insert(&mut self, id: &str, body: Arc<str>) {
+        if let Some(old) = self.bodies.insert(id.to_string(), body.clone()) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        self.bytes += body.len();
+        if self.bytes > BODY_CACHE_CAP_BYTES {
+            self.bodies.clear();
+            self.bytes = 0;
+        }
+    }
+    fn invalidate(&mut self, id: &str) {
+        if let Some(old) = self.bodies.remove(id) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+    }
+    fn clear(&mut self) {
+        self.bodies.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Placeholder body written when a vault `.md` is missing at heal
+/// time. Since index v2 the body exists only in the `.md`, so it
+/// cannot be reconstructed; the placeholder makes the loss visible
+/// in the reader instead of presenting an empty mail as if intact.
+const MISSING_BODY_PLACEHOLDER: &str = "（此郵件的 Markdown 檔缺失，內文已遺失，無法由 index 補回。主旨與摘要仍保留；若為同步郵件，可下載 .eml 找回原文。）";
+
+/// Drop an in-memory body before an email enters / stays in the
+/// catalog state: the vault `.md` is the only body store (v2).
+fn strip_body(email: &mut Email) {
+    email.body_md = String::new();
+    email.body_loaded = false;
+}
+
+/// Extract the body from vault `.md` text (everything after the
+/// front-matter fence), mirroring `parse_vault_markdown`'s trim so
+/// a body round-trips byte-identically through write/read.
+fn extract_md_body(text: &str) -> Option<String> {
+    extract_md_body_str(text).map(str::to_string)
+}
+
+/// Slice form of `extract_md_body` (no copy; search scans 20k
+/// files and only copies bodies it caches).
+fn extract_md_body_str(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" {
+            return Some(
+                rest[offset + line.len()..]
+                    .trim_start_matches(['\r', '\n'])
+                    .trim_end(),
+            );
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Load `settings.json`. A missing file means first run (defaults). A file
@@ -788,6 +975,20 @@ fn parse_index(raw: &[u8]) -> Result<PersistedState, String> {
     let before = state.emails.len();
     let mut seen: HashSet<String> = HashSet::new();
     state.emails.retain(|email| seen.insert(email.id.clone()));
+    // A v1 index carries authoritative bodies inline; a v2 index
+    // normally has no bodyMd at all, but if one is present (hand
+    // edit / mixed-version accident) keep it marked loaded so the
+    // open-time migration reconciles it into the vault `.md`
+    // instead of silently dropping it on the next persist.
+    if state.version == INDEX_VERSION_V1 {
+        for email in &mut state.emails {
+            email.body_loaded = true;
+        }
+    } else {
+        for email in &mut state.emails {
+            email.body_loaded = !email.body_md.is_empty();
+        }
+    }
     let dropped = before - state.emails.len();
     if dropped > 0 {
         eprintln!(
@@ -982,6 +1183,7 @@ fn parse_vault_markdown(path: &Path, text: &str) -> Option<Email> {
             .and_then(|raw| serde_json::from_str(raw).ok()),
         auth: fields.get("auth").and_then(|raw| serde_json::from_str(raw).ok()),
         body_md,
+        body_loaded: true,
     })
 }
 
@@ -1034,9 +1236,9 @@ fn load_index_file(
     let md_count = vault_md_count(vault_mail_dir);
     let primary_err = match fs::read(path) {
         Ok(raw) => match parse_index(&raw) {
-            Ok(state) if state.version != INDEX_VERSION => {
+            Ok(state) if !matches!(state.version, INDEX_VERSION_V1 | INDEX_VERSION) => {
                 return Err(StoreError::Invalid(format!(
-                    "index.json 版本 {} 不受支援（本程式支援版本 {INDEX_VERSION}）；未改用舊備份以免回滾資料，請使用較新版程式開啟",
+                    "index.json 版本 {} 不受支援（本程式支援版本 {INDEX_VERSION_V1}–{INDEX_VERSION}）；未改用舊備份以免回滾資料，請使用較新版程式開啟",
                     state.version
                 )))
             }
@@ -1055,7 +1257,7 @@ fn load_index_file(
     };
     match fs::read(&bak) {
         Ok(raw) => match parse_index(&raw) {
-            Ok(state) if state.version == INDEX_VERSION => {
+            Ok(state) if matches!(state.version, INDEX_VERSION_V1 | INDEX_VERSION) => {
                 if state.emails.is_empty() && md_count > 0 {
                     return Err(StoreError::Invalid(format!(
                         "{primary_err}；備份 index.json.bak 也沒有任何郵件。郵件庫未被清空，請修復或還原 index.json 後重新啟動"
@@ -1144,6 +1346,7 @@ impl Store {
             onlyoffice,
             demo,
             office_sessions: std::sync::Mutex::new(HashMap::new()),
+            body_cache: RwLock::new(BodyCache::default()),
         };
 
         // Disaster recovery opt-in: rebuild the index from vault .md
@@ -1158,6 +1361,12 @@ impl Store {
                 Ok((persisted, from_backup, fingerprint)) => {
                     *store.index_fingerprint.lock().unwrap() = fingerprint;
                     *store.state.write().unwrap() = persisted;
+                    // v1 -> v2 (bodies out of the index) must run
+                    // before any other migration persists: those
+                    // persists already write the v2 format, and
+                    // bodies must be secured in the vault `.md`
+                    // files before the index stops carrying them.
+                    store.migrate_index_v2()?;
                     store.migrate_labels()?;
                     store.migrate_locations()?;
                     store.migrate_account_key()?;
@@ -1221,7 +1430,11 @@ impl Store {
         for email in &output.emails {
             self.write_md(email)?;
         }
-        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: output.emails, labels: Some(preset_label_defs()), server_folders: Vec::new(), pending_flag_ops: Vec::new(), label_sync_supported: None, flags_migrated: false, flags_migrated_folders: Vec::new(), extra: serde_json::Map::new() };
+        let mut seeded_emails = output.emails;
+        for email in &mut seeded_emails {
+            strip_body(email);
+        }
+        let persisted = PersistedState { version: INDEX_VERSION, seeded_at: now, emails: seeded_emails, labels: Some(preset_label_defs()), server_folders: Vec::new(), pending_flag_ops: Vec::new(), label_sync_supported: None, flags_migrated: false, flags_migrated_folders: Vec::new(), extra: serde_json::Map::new() };
         self.persist(&persisted)?;
         *self.state.write().unwrap() = persisted;
         Ok(())
@@ -1463,15 +1676,149 @@ impl Store {
         result
     }
 
+    /// One-time index v1 -> v2 migration: bodies move out of
+    /// `index.json` into the vault `.md` files (where they already
+    /// are for every normally-written mail), then the index is
+    /// rewritten without them.
+    ///
+    /// Safety order, so any failure leaves the v1 index untouched
+    /// and the migration simply retries on next open:
+    /// 1. Back up the current index (and `.bak`) to
+    ///    `index.json.pre-v2-<ts>` before changing anything.
+    /// 2. For every mail whose body came from the index, make sure
+    ///    its `.md` exists and carries exactly that body (the v1
+    ///    index is authoritative; a missing/stale `.md` is
+    ///    rewritten from it). These rewrites need no fsync: until
+    ///    step 3 succeeds the v1 index still holds every body.
+    /// 3. Strip bodies in memory and persist the v2 index
+    ///    (atomic write + fsync; `.bak` rotation keeps the v1
+    ///    index as the previous generation).
+    /// Rollback after a successful migration: restore
+    /// `index.json.pre-v2-<ts>` (v1, bodies inline) and use an old
+    /// build, or keep the new build — it re-migrates. An old build
+    /// pointed at a v2 index refuses to open it (version check)
+    /// rather than reading empty bodies.
+    fn migrate_index_v2(&self) -> Result<(), StoreError> {
+        let needs_migration = {
+            let state = self.state.read().unwrap();
+            state.version == INDEX_VERSION_V1
+                || state.emails.iter().any(|e| e.body_loaded)
+        };
+        if !needs_migration {
+            return Ok(());
+        }
+        // 1. Pre-migration backup of index + .bak (whichever exist).
+        let stamp = Utc::now().timestamp();
+        for (src, suffix) in [
+            (self.index_path.clone(), format!(".pre-v2-{stamp}")),
+            (
+                sibling_with_suffix(&self.index_path, ".bak"),
+                format!(".pre-v2-{stamp}.bak"),
+            ),
+        ] {
+            if src.exists() {
+                let dst = sibling_with_suffix(&self.index_path, &suffix);
+                copy_file_atomic(&src, &dst).map_err(|err| {
+                    StoreError::Invalid(format!(
+                        "index v2 遷移前備份失敗（{} -> {}：{err}），已取消遷移，資料未變更",
+                        src.display(),
+                        dst.display()
+                    ))
+                })?;
+                eprintln!("[webmaila] index v2 遷移前備份：{}", dst.display());
+            }
+        }
+        // 2. Secure every index-carried body in its vault `.md`.
+        let loaded: Vec<Email> = {
+            let state = self.state.read().unwrap();
+            state
+                .emails
+                .iter()
+                .filter(|e| e.body_loaded)
+                .cloned()
+                .collect()
+        };
+        let total = loaded.len();
+        let mut rewritten = 0usize;
+        if total > 0 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(total);
+            let chunk = total.div_ceil(workers);
+            let results: Vec<Result<usize, StoreError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = loaded
+                    .chunks(chunk)
+                    .map(|batch| {
+                        scope.spawn(move || {
+                            let mut count = 0usize;
+                            for email in batch {
+                                let path = self.md_path(email);
+                                let current = fs::read_to_string(&path)
+                                    .ok()
+                                    .and_then(|text| extract_md_body(&text));
+                                if current.as_deref() != Some(email.body_md.trim()) {
+                                    self.write_md_heal(email)?;
+                                    count += 1;
+                                }
+                            }
+                            Ok::<usize, StoreError>(count)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(StoreError::Invalid(
+                                "index v2 遷移的工作執行緒異常結束，已取消遷移（v1 index 未變更）".into(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            for result in results {
+                rewritten += result?;
+            }
+        }
+        // 3. Strip bodies, fill any missing snippet from the body
+        //    while it is still here, persist as v2.
+        let mut state = self.state.write().unwrap();
+        for email in &mut state.emails {
+            if email.snippet.trim().is_empty() && email.body_loaded && !email.body_md.trim().is_empty() {
+                email.snippet = make_snippet(email.body_md.trim());
+            }
+            strip_body(email);
+        }
+        state.version = INDEX_VERSION;
+        self.persist_locked(&state)?;
+        self.body_cache.write().unwrap().clear();
+        eprintln!(
+            "[webmaila] index 已遷移至 v{INDEX_VERSION}：{total} 封內文改存 vault .md（補寫 {rewritten} 個 .md），index 不再含 bodyMd"
+        );
+        Ok(())
+    }
+
     /// Make sure every catalogued email still has its `.md` file on
-    /// disk. Returns how many were missing (and rewritten), so the
-    /// startup scan can surface it instead of healing silently.
+    /// disk. Returns how many were missing, so the startup scan can
+    /// surface it instead of healing silently. Since index v2 the
+    /// body lives only in the `.md`: a missing file's body is lost,
+    /// so the rewritten file carries a visible placeholder (subject
+    /// / snippet / metadata from the index are preserved) and vault
+    /// health warns loudly. A mail whose body is still loaded in
+    /// memory (migration/rebuild paths) heals with its real body.
     fn heal_markdown_files(&self) -> Result<usize, StoreError> {
         let state = self.state.read().unwrap();
         let mut missing = Vec::new();
         for email in &state.emails {
             if !self.md_path(email).exists() {
-                missing.push(email.clone());
+                let mut placeholder = email.clone();
+                if !placeholder.body_loaded {
+                    placeholder.body_md = MISSING_BODY_PLACEHOLDER.to_string();
+                    placeholder.body_loaded = true;
+                }
+                missing.push(placeholder);
             }
         }
         drop(state);
@@ -1479,10 +1826,10 @@ impl Store {
         if healed == 0 {
             return Ok(0);
         }
-        // Parallel, fsync-free rewrites: healed .md content derives
-        // from the index, so durability per file is unnecessary (a
-        // crash re-heals next start), and 20k sequential fsyncs took
-        // ~170s of startup. Workers are capped; first error wins.
+        // Parallel, fsync-free rewrites: durability per file is
+        // unnecessary (a crash re-heals next start), and 20k
+        // sequential fsyncs took ~170s of startup. Workers are
+        // capped; first error wins.
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -1675,6 +2022,14 @@ impl Store {
         // shows the split pair.
         let mut emails = emails;
         merge_same_name_labels(&mut labels, &mut emails);
+        // Bodies stay in the vault `.md` files they were parsed
+        // from; the rebuilt index (v2) must not carry them.
+        for email in &mut emails {
+            if email.snippet.trim().is_empty() && !email.body_md.trim().is_empty() {
+                email.snippet = make_snippet(email.body_md.trim());
+            }
+            strip_body(email);
+        }
         let next = PersistedState {
             version: INDEX_VERSION,
             seeded_at: state.seeded_at,
@@ -1690,6 +2045,7 @@ impl Store {
         let rebuilt = next.emails.len();
         self.persist(&next)?;
         *state = next;
+        self.body_cache.write().unwrap().clear();
         drop(state);
         // Rebuilt state must go through the same migrations as a
         // normally loaded index (label defs, location backfill,
@@ -1901,22 +2257,80 @@ impl Store {
         self.vault_dir.join(Self::md_rel_path(email))
     }
 
+    /// Load the body from the vault `.md` into `email` if it is not
+    /// already loaded. Errors when the `.md` is missing/unreadable:
+    /// since index v2 that file is the only body copy, and callers
+    /// that would rewrite it must not silently replace the body
+    /// with an empty one.
+    fn load_body(&self, email: &mut Email) -> Result<(), StoreError> {
+        if email.body_loaded {
+            return Ok(());
+        }
+        if let Some(cached) = self.body_cache.read().unwrap().get(&email.id) {
+            email.body_md = cached.to_string();
+            email.body_loaded = true;
+            return Ok(());
+        }
+        let path = self.md_path(email);
+        let text = fs::read_to_string(&path).map_err(|err| {
+            StoreError::Invalid(format!(
+                "郵件 {} 的 Markdown 檔無法讀取（{}：{err}）；內文只存在該檔，已取消操作以免覆寫遺失",
+                email.id,
+                path.display()
+            ))
+        })?;
+        email.body_md = extract_md_body(&text).ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "郵件 {} 的 Markdown 檔格式損壞（找不到 front matter 結尾）：{}",
+                email.id,
+                path.display()
+            ))
+        })?;
+        email.body_loaded = true;
+        Ok(())
+    }
+
+    /// Read-path body load: a missing `.md` degrades to the visible
+    /// placeholder instead of failing the whole thread read (the
+    /// loss is already surfaced by vault health at startup).
+    fn load_body_for_read(&self, email: &mut Email) {
+        if let Err(err) = self.load_body(email) {
+            eprintln!("[webmaila] 讀取郵件內文失敗：{err}");
+            email.body_md = MISSING_BODY_PLACEHOLDER.to_string();
+            email.body_loaded = true;
+        }
+    }
+
     fn write_md(&self, email: &Email) -> Result<(), StoreError> {
         let path = self.md_path(email);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_atomic(&path, render_email_markdown(email).as_bytes())?;
+        if email.body_loaded {
+            write_atomic(&path, render_email_markdown(email).as_bytes())?;
+        } else {
+            // Metadata-only rewrite: the body is not in memory, so
+            // preserve the one already in the `.md`. Refuse when
+            // there is no readable `.md` to preserve from — writing
+            // an empty body would mask (and cement) the loss.
+            let mut with_body = email.clone();
+            self.load_body(&mut with_body)?;
+            write_atomic(&path, render_email_markdown(&with_body).as_bytes())?;
+        }
+        self.body_cache.write().unwrap().invalidate(&email.id);
         Ok(())
     }
 
-    /// Heal-path variant: no fsync (see `write_atomic_sync`).
+    /// Heal-path variant: no fsync (see `write_atomic_sync`). The
+    /// caller supplies the body to write (real body during v1
+    /// migration, placeholder when the `.md` was missing).
     fn write_md_heal(&self, email: &Email) -> Result<(), StoreError> {
         let path = self.md_path(email);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         write_atomic_sync(&path, render_email_markdown(email).as_bytes(), false)?;
+        self.body_cache.write().unwrap().invalidate(&email.id);
         Ok(())
     }
 
@@ -1956,8 +2370,8 @@ impl Store {
         // "validates + previous count" used to re-read and re-parse
         // the whole old index on every mutation; the fingerprint of
         // the file this process last wrote/loaded answers it from
-        // stat (length + mtime), with hash-then-parse fallbacks when
-        // the file changed underneath us.
+        // stat (length + mtime), with a parse fallback when the
+        // file changed underneath us.
         let existing_count: Option<usize> = match fs::metadata(&self.index_path) {
             Ok(meta) => {
                 let fingerprint = self.index_fingerprint.lock().unwrap().clone();
@@ -1969,17 +2383,7 @@ impl Store {
                     fingerprint.map(|fp| fp.email_count)
                 } else {
                     match fs::read(&self.index_path) {
-                        Ok(raw) => {
-                            let hash_match = fingerprint.as_ref().is_some_and(|fp| {
-                                fp.len == raw.len() as u64
-                                    && fp.sha256 == hex::encode(Sha256::digest(&raw))
-                            });
-                            if hash_match {
-                                fingerprint.map(|fp| fp.email_count)
-                            } else {
-                                parse_index(&raw).ok().map(|existing| existing.emails.len())
-                            }
-                        }
+                        Ok(raw) => parse_index(&raw).ok().map(|existing| existing.emails.len()),
                         Err(_) => None,
                     }
                 }
@@ -2021,6 +2425,7 @@ impl Store {
     }
 
     fn remove_email_files(&self, email: &Email) {
+        self.body_cache.write().unwrap().invalidate(&email.id);
         let md = self.md_path(email);
         let _ = fs::remove_file(md);
         let dir = self
@@ -2033,6 +2438,10 @@ impl Store {
     }
 
     fn move_email(&self, email: &mut Email, new_folder: &str) -> Result<(), StoreError> {
+        // Load the body from the OLD location first: after the
+        // folder change the `.md` path points at the new folder,
+        // where there is nothing to preserve the body from yet.
+        self.load_body(email)?;
         let old_path = self.md_path(email);
         email.folder = new_folder.to_string();
         // Write the new .md first; only then remove the old one, so a
@@ -2042,6 +2451,9 @@ impl Store {
         if old_path != new_path && old_path.exists() {
             let _ = fs::remove_file(old_path);
         }
+        // The body now lives in the new `.md`; do not keep it pinned
+        // in the catalog state.
+        strip_body(email);
         Ok(())
     }
 
@@ -2280,6 +2692,145 @@ impl Store {
     // ------------------------------------------------------------------
     // Thread listing & search
     // ------------------------------------------------------------------
+    /// Body side of free-text search (index v2: bodies live only
+    /// in vault `.md` files). Returns the positions in `emails`
+    /// whose body contains every search term that missed the
+    /// in-memory metadata.
+    ///
+    /// Cost shape: metadata/operator prefilters run first, so a
+    /// search scoped by folder/tag/subject only touches those
+    /// mails' bodies. A cold unscoped body search reads the
+    /// candidate `.md` files in parallel and caches the bodies
+    /// (bounded, see `body_cache`), so repeat searches — the
+    /// common case while typing/refining — stay in memory. The
+    /// list cache additionally memoizes whole query results per
+    /// index version. Correctness does not depend on the cache:
+    /// a cache miss reads the `.md`, a missing `.md` simply
+    /// cannot match on body (its loss is already in vault health).
+    #[allow(clippy::too_many_arguments)]
+    fn body_search_hits(
+        &self,
+        emails: &[Email],
+        defs: &[LabelDef],
+        folder: &str,
+        label_filter: Option<&str>,
+        category_filter: Option<&str>,
+        view: &str,
+        search: &ParsedSearch,
+    ) -> HashSet<usize> {
+        let mut hits = HashSet::new();
+        if search.terms.is_empty() || search.unknown_operator {
+            return hits;
+        }
+        // Candidates: pass the prefilter and have at least one term
+        // that only the body can satisfy.
+        struct Candidate {
+            pos: usize,
+            id: String,
+            remaining: Vec<String>,
+            body: Option<Arc<str>>,
+            md_path: PathBuf,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
+        {
+            let cache = self.body_cache.read().unwrap();
+            for (pos, email) in emails.iter().enumerate() {
+                if !email_prefilter_matches(email, defs, folder, label_filter, category_filter, view, search) {
+                    continue;
+                }
+                let remaining: Vec<String> = search
+                    .terms
+                    .iter()
+                    .filter(|t| !search.term_matches_metadata(email, defs, t))
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    continue;
+                }
+                let body = if email.body_loaded {
+                    Some(Arc::from(email.body_md.as_str()))
+                } else {
+                    cache.get(&email.id)
+                };
+                candidates.push(Candidate {
+                    pos,
+                    id: email.id.clone(),
+                    remaining,
+                    body,
+                    md_path: self.md_path(email),
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return hits;
+        }
+        // Read the bodies that are neither loaded nor cached.
+        let to_read: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.body.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        if !to_read.is_empty() {
+            let read_one = |idx: usize| -> (usize, Option<Arc<str>>) {
+                let body = fs::read_to_string(&candidates[idx].md_path)
+                    .ok()
+                    .and_then(|text| extract_md_body_str(&text).map(Arc::<str>::from));
+                (idx, body)
+            };
+            let fetched: Vec<(usize, Option<Arc<str>>)> = if to_read.len() > 64 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(to_read.len());
+                let chunk = to_read.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = to_read
+                        .chunks(chunk)
+                        .map(|batch| {
+                            scope.spawn(move || {
+                                batch.iter().map(|&idx| read_one(idx)).collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                })
+            } else {
+                to_read.iter().map(|&idx| read_one(idx)).collect()
+            };
+            let mut missing = 0usize;
+            {
+                let mut cache = self.body_cache.write().unwrap();
+                for (idx, body) in fetched {
+                    match body {
+                        Some(body) => {
+                            cache.insert(&candidates[idx].id, body.clone());
+                            candidates[idx].body = Some(body);
+                        }
+                        None => missing += 1,
+                    }
+                }
+            }
+            if missing > 0 {
+                eprintln!(
+                    "[webmaila] 搜尋內文時有 {missing} 封郵件的 .md 無法讀取，該些郵件無法以內文命中（見郵件庫警告）"
+                );
+            }
+        }
+        for candidate in candidates {
+            if let Some(body) = &candidate.body {
+                if candidate.remaining.iter().all(|t| contains_ci(body, t)) {
+                    hits.insert(candidate.pos);
+                }
+            }
+        }
+        hits
+    }
+
     /// Group matching messages by thread and sort the groups. Only lightweight
     /// sort keys are computed here; full summaries are built per page slice.
     fn sorted_groups<'a>(&self, emails: &'a [Email], defs: &[LabelDef], query: &ThreadQuery) -> Vec<ThreadGroup<'a>> {
@@ -2298,9 +2849,10 @@ impl Store {
             all_by_thread.entry(email.thread_id.as_str()).or_default().push(email);
         }
 
+        let body_hits = self.body_search_hits(emails, defs, folder, label_filter, category_filter, view, &search);
         let mut groups: HashMap<&str, Vec<&Email>> = HashMap::with_capacity(emails.len());
-        for email in emails {
-            if !email_matches_query(email, defs, folder, label_filter, category_filter, view, &search) {
+        for (pos, email) in emails.iter().enumerate() {
+            if !email_matches_query(email, defs, folder, label_filter, category_filter, view, &search, body_hits.contains(&pos)) {
                 continue;
             }
             groups.entry(email.thread_id.as_str()).or_default().push(email);
@@ -2613,11 +3165,13 @@ impl Store {
         let current_key = self.settings().account_key();
         let (ids, foreign_count): (Vec<String>, usize) = {
             let state = self.state.read().unwrap();
+            let body_hits = self.body_search_hits(&state.emails, label_defs(&state), folder, label_filter, category_filter, view, &search);
             let mut ids = Vec::new();
             let mut foreign = 0usize;
-            for email in state.emails.iter().filter(|e| {
-                email_matches_query(e, label_defs(&state), folder, label_filter, category_filter, view, &search)
+            for (pos, email) in state.emails.iter().enumerate().filter(|(pos, e)| {
+                email_matches_query(e, label_defs(&state), folder, label_filter, category_filter, view, &search, body_hits.contains(pos))
             }) {
+                let _ = pos;
                 if email.belongs_to_other_account(&current_key) {
                     foreign += 1;
                 } else {
@@ -2636,10 +3190,18 @@ impl Store {
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadDetail, StoreError> {
-        let state = self.state.read().unwrap();
-        let mut messages: Vec<Email> = state.emails.iter().filter(|e| e.thread_id == thread_id).cloned().collect();
+        let mut messages: Vec<Email> = {
+            let state = self.state.read().unwrap();
+            state.emails.iter().filter(|e| e.thread_id == thread_id).cloned().collect()
+        };
         if messages.is_empty() {
             return Err(StoreError::ThreadNotFound);
+        }
+        // Bodies live in the vault `.md` files (index v2); load
+        // them for the reader. A missing `.md` degrades to the
+        // visible placeholder, not a failed thread read.
+        for message in &mut messages {
+            self.load_body_for_read(message);
         }
         messages.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
         let subject = messages
@@ -2655,19 +3217,33 @@ impl Store {
     }
 
     pub fn email_markdown(&self, email_id: &str) -> Result<String, StoreError> {
-        let state = self.state.read().unwrap();
-        let email = state.emails.iter().find(|e| e.id == email_id).ok_or(StoreError::EmailNotFound)?;
-        Ok(render_email_markdown(email))
+        let mut email = {
+            let state = self.state.read().unwrap();
+            state
+                .emails
+                .iter()
+                .find(|e| e.id == email_id)
+                .cloned()
+                .ok_or(StoreError::EmailNotFound)?
+        };
+        self.load_body_for_read(&mut email);
+        Ok(render_email_markdown(&email))
     }
 
+    /// One email with its body loaded from the vault `.md`
+    /// (index v2 keeps bodies out of the catalog state).
     pub fn email_by_id(&self, email_id: &str) -> Result<Email, StoreError> {
-        let state = self.state.read().unwrap();
-        state
-            .emails
-            .iter()
-            .find(|e| e.id == email_id)
-            .cloned()
-            .ok_or(StoreError::EmailNotFound)
+        let mut email = {
+            let state = self.state.read().unwrap();
+            state
+                .emails
+                .iter()
+                .find(|e| e.id == email_id)
+                .cloned()
+                .ok_or(StoreError::EmailNotFound)?
+        };
+        self.load_body_for_read(&mut email);
+        Ok(email)
     }
 
     /// Record where an original message lives on the IMAP server (and its raw
@@ -2762,9 +3338,11 @@ impl Store {
                 attendee.partstat = partstat.to_string();
             }
         }
-        let email = email.clone();
+        let mut email = email.clone();
         self.write_md(&email)?;
         self.persist_locked(&state)?;
+        drop(state);
+        self.load_body_for_read(&mut email);
         Ok(email)
     }
 
@@ -2882,6 +3460,7 @@ impl Store {
             calendar: Some(reply_invite),
             auth: None,
             body_md: body,
+            body_loaded: true,
         };
         Ok(PreparedSend {
             email,
@@ -3206,22 +3785,13 @@ impl Store {
     /// Returns how many uploads were removed. Referenced files are
     /// never touched, however old.
     fn cleanup_stale_uploads(&self, max_age: std::time::Duration) -> usize {
-        let referenced: HashSet<String> = {
-            let state = self.state.read().unwrap();
-            let mut ids = HashSet::new();
-            for email in &state.emails {
-                for att in &email.attachments {
-                    ids.insert(att.id.clone());
-                }
-                for id in extract_attachment_refs(&email.body_md) {
-                    ids.insert(id);
-                }
-            }
-            ids
-        };
-        let mut removed = 0usize;
+        // Candidates first: bodies live in vault `.md` files (v2),
+        // so scanning every body at startup just to find references
+        // would read the whole vault. Only when a stale upload
+        // actually exists do we pay for the reference scan.
         let meta_dir = self.upload_meta_dir();
         let Ok(entries) = fs::read_dir(&meta_dir) else { return 0 };
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|e| e != "json").unwrap_or(true) {
@@ -3230,7 +3800,7 @@ impl Store {
             let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if !Self::valid_upload_id(&id) || referenced.contains(&id) {
+            if !Self::valid_upload_id(&id) {
                 continue;
             }
             let old_enough = entry
@@ -3240,7 +3810,44 @@ impl Store {
                 .and_then(|t| t.elapsed().ok())
                 .map(|age| age >= max_age)
                 .unwrap_or(false);
-            if !old_enough {
+            if old_enough {
+                candidates.push((id, path));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        let referenced: HashSet<String> = {
+            let (mut ids, md_paths): (HashSet<String>, Vec<PathBuf>) = {
+                let state = self.state.read().unwrap();
+                let mut ids = HashSet::new();
+                let mut paths = Vec::with_capacity(state.emails.len());
+                for email in &state.emails {
+                    for att in &email.attachments {
+                        ids.insert(att.id.clone());
+                    }
+                    paths.push(self.md_path(email));
+                }
+                (ids, paths)
+            };
+            // Inline `/api/uploads/<id>` references live in bodies,
+            // i.e. in the `.md` files. Unreadable files keep their
+            // uploads referenced-by-default? No: a missing `.md`
+            // cannot reference anything the user can still open,
+            // and attachment-id references above already protect
+            // committed attachments.
+            for path in md_paths {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    for id in extract_attachment_refs(&text) {
+                        ids.insert(id);
+                    }
+                }
+            }
+            ids
+        };
+        let mut removed = 0usize;
+        for (id, path) in candidates {
+            if referenced.contains(&id) {
                 continue;
             }
             if let Ok((info, file_path)) = self.upload(&id) {
@@ -3440,6 +4047,7 @@ impl Store {
             calendar: None,
             auth: None,
             body_md: body,
+            body_loaded: true,
         };
 
         if let Some(idx) = existing_idx {
@@ -3453,9 +4061,13 @@ impl Store {
                     let _ = fs::remove_file(path);
                 }
             }
-            state.emails[idx] = email.clone();
+            let mut catalog = email.clone();
+            strip_body(&mut catalog);
+            state.emails[idx] = catalog;
         } else {
-            state.emails.push(email.clone());
+            let mut catalog = email.clone();
+            strip_body(&mut catalog);
+            state.emails.push(catalog);
         }
         self.write_md(&email)?;
         self.persist_locked(&state)?;
@@ -3606,7 +4218,16 @@ impl Store {
 
         let raw_body = match &req.body_md {
             Some(body) => body.trim().to_string(),
-            None => draft.as_ref().map(|d| d.body_md.clone()).unwrap_or_default().trim().to_string(),
+            None => match draft.clone() {
+                // The draft body lives in its vault `.md` (v2);
+                // a missing file must fail the send loudly rather
+                // than sending an empty/snippet-only mail.
+                Some(mut d) => {
+                    self.load_body(&mut d)?;
+                    d.body_md.trim().to_string()
+                }
+                None => String::new(),
+            },
         };
         if raw_body.is_empty() {
             return Err(StoreError::Invalid("請輸入郵件內容".to_string()));
@@ -3661,6 +4282,7 @@ impl Store {
             calendar: None,
             auth: None,
             body_md: body,
+            body_loaded: true,
         };
         let in_reply_to = target.as_ref().and_then(|t| t.message_id.clone());
         let draft_id = draft_idx.map(|i| state.emails[i].id.clone());
@@ -3739,6 +4361,7 @@ impl Store {
             calendar: None,
             auth: None,
             body_md: body,
+            body_loaded: true,
         };
         Ok(PreparedSend { email, draft_id: None, in_reply_to: None })
     }
@@ -3792,7 +4415,9 @@ impl Store {
                 }
             }
             let email = prepared.email.clone();
-            state.emails.push(email.clone());
+            let mut catalog = email.clone();
+            strip_body(&mut catalog);
+            state.emails.push(catalog);
             self.write_md(&email)?;
             self.persist_locked(&state)?;
             // Draft files go only after the sent copy is durable in the index.
@@ -4027,6 +4652,8 @@ impl Store {
         Ok(removed)
     }
 
+    /// Catalog copies WITHOUT bodies loaded (metadata only; use
+    /// `email_by_id` / `get_thread` when the body is needed).
     pub fn emails_by_ids(&self, ids: &[String]) -> Vec<Email> {
         let state = self.state.read().unwrap();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -4640,11 +5267,20 @@ impl Store {
             || (existing.date.timestamp() != msg.date.timestamp()
                 && !existing.date_suspect
                 && !msg.date_suspect)
-            || existing.body_md.trim() != msg.body_md.trim()
             || existing.attachments.len() != msg.attachments.len()
         {
             return false;
         }
+        // Body lives in the vault `.md` (v2). If it cannot be read,
+        // do not claim sameness: keeping both copies is the safe
+        // side of a same-Message-ID collision.
+        let mut existing = existing.clone();
+        if self.load_body(&mut existing).is_err()
+            || existing.body_md.trim() != msg.body_md.trim()
+        {
+            return false;
+        }
+        let existing = &existing;
         existing.attachments.iter().zip(msg.attachments.iter()).all(|(stored, incoming)| {
             if stored.name != incoming.name || stored.size != incoming.bytes.len() as u64 {
                 return false;
@@ -4873,6 +5509,7 @@ impl Store {
                 calendar: msg.calendar.clone(),
                 auth: msg.auth.clone(),
                 body_md: body,
+            body_loaded: true,
             };
 
             // Calendar invite updates: same UID with a higher SEQUENCE (or a
@@ -4931,6 +5568,7 @@ impl Store {
             }
 
             self.write_md(&email)?;
+            strip_body(&mut email);
             state.emails.push(email);
             report.added += 1;
             changed = true;
@@ -5574,7 +6212,10 @@ fn decode_cursor(raw: &str) -> Result<CursorPayload, StoreError> {
     serde_json::from_slice(&bytes).map_err(|_| StoreError::Invalid("cursor 無效".into()))
 }
 
-fn email_matches_query(
+/// Folder/label/category/view + search-operator prefilter.
+/// Everything here is in-memory metadata; free-text terms that
+/// miss the metadata fall through to the body check.
+fn email_prefilter_matches(
     email: &Email,
     defs: &[LabelDef],
     folder: &str,
@@ -5602,7 +6243,31 @@ fn email_matches_query(
         "attachments" if email.attachments.is_empty() => return false,
         _ => {}
     }
-    search.matches(email, defs)
+    search.matches_operators(email, defs)
+}
+
+/// Full query match. `body_hit` is the precomputed result of
+/// `Store::body_search_hits` for this email: every free term that
+/// missed the metadata was found in the vault `.md` body.
+fn email_matches_query(
+    email: &Email,
+    defs: &[LabelDef],
+    folder: &str,
+    label_filter: Option<&str>,
+    category_filter: Option<&str>,
+    view: &str,
+    search: &ParsedSearch,
+    body_hit: bool,
+) -> bool {
+    if !email_prefilter_matches(email, defs, folder, label_filter, category_filter, view, search) {
+        return false;
+    }
+    search.terms.is_empty()
+        || body_hit
+        || search
+            .terms
+            .iter()
+            .all(|t| search.term_matches_metadata(email, defs, t))
 }
 
 fn folder_matches(email: &Email, folder: &str) -> bool {
@@ -5746,27 +6411,13 @@ impl ParsedSearch {
         parsed
     }
 
-    fn is_empty(&self) -> bool {
-        self.terms.is_empty()
-            && self.from.is_empty()
-            && self.to.is_empty()
-            && self.subject.is_empty()
-            && self.label.is_empty()
-            && self.category.is_empty()
-            && !self.unread
-            && !self.read
-            && !self.starred
-            && !self.important
-            && !self.attachment
-            && !self.unknown_operator
-    }
-
-    fn matches(&self, email: &Email, defs: &[LabelDef]) -> bool {
+    /// Operator filters only (is:/from:/to:/subject:/label:/
+    /// category:), without the free-text terms. Free terms may
+    /// need the body, which lives in the vault `.md` (v2) and is
+    /// checked separately by `Store::body_search_hits`.
+    fn matches_operators(&self, email: &Email, defs: &[LabelDef]) -> bool {
         if self.unknown_operator {
             return false;
-        }
-        if self.is_empty() {
-            return true;
         }
         if self.unread && email.read {
             return false;
@@ -5823,30 +6474,31 @@ impl ParsedSearch {
                 return false;
             }
         }
-        if !self.terms.is_empty() {
-            let term_hit = |term: &str| {
-                contains_ci(&email.subject, term)
-                    || contains_ci(&email.snippet, term)
-                    || contains_ci(&email.from.name, term)
-                    || contains_ci(&email.from.email, term)
-                    || email.to.iter().chain(email.cc.iter())
-                        .any(|c| contains_ci(&c.name, term) || contains_ci(&c.email, term))
-                    || email.attachments.iter().any(|a| contains_ci(&a.name, term))
-                    || email.labels.iter().any(|l| {
-                        contains_ci(l, term)
-                            || defs
-                                .iter()
-                                .find(|d| &d.id == l)
-                                .map(|d| contains_ci(&d.name, term))
-                                .unwrap_or(false)
-                    })
-                    || contains_ci(&email.body_md, term)
-            };
-            if !self.terms.iter().all(|t| term_hit(t)) {
-                return false;
-            }
-        }
         true
+    }
+
+    /// Free-term hit against in-memory metadata (subject, snippet,
+    /// people, attachment names, label names) — everything except
+    /// the body.
+    fn term_matches_metadata(&self, email: &Email, defs: &[LabelDef], term: &str) -> bool {
+        contains_ci(&email.subject, term)
+            || contains_ci(&email.snippet, term)
+            || contains_ci(&email.from.name, term)
+            || contains_ci(&email.from.email, term)
+            || email
+                .to
+                .iter()
+                .chain(email.cc.iter())
+                .any(|c| contains_ci(&c.name, term) || contains_ci(&c.email, term))
+            || email.attachments.iter().any(|a| contains_ci(&a.name, term))
+            || email.labels.iter().any(|l| {
+                contains_ci(l, term)
+                    || defs
+                        .iter()
+                        .find(|d| &d.id == l)
+                        .map(|d| contains_ci(&d.name, term))
+                        .unwrap_or(false)
+            })
     }
 }
 
@@ -6017,9 +6669,8 @@ mod tests {
             let content = fs::read_to_string(&path).unwrap();
             assert!(content.starts_with("---\n"));
             assert!(content.contains(&format!("id: \"{}\"", email.id)));
-            if !email.body_md.trim().is_empty() {
-                assert!(content.contains(email.body_md.lines().next().unwrap_or("")));
-            }
+            assert!(!email.body_loaded, "seed bodies live in .md only (v2)");
+            assert!(extract_md_body(&content).is_some(), "md body parseable for {}", email.id);
             md_count += 1;
         }
         assert_eq!(md_count, state.emails.len());
@@ -7897,9 +8548,14 @@ mod tests {
             .collect();
         assert_eq!(dups.len(), 2);
         assert_ne!(dups[0].id, dups[1].id, "split copy needs a unique id");
-        assert!(dups.iter().any(|e| e.body_md.contains("real body")));
-        assert!(dups.iter().any(|e| e.body_md.contains("fake body")));
+        let dup_ids: Vec<String> = dups.iter().map(|e| e.id.clone()).collect();
         drop(state);
+        // Bodies live in the vault .md (v2), loaded on read.
+        let bodies: Vec<String> = dup_ids.iter()
+            .map(|id| store.email_by_id(id).unwrap().body_md)
+            .collect();
+        assert!(bodies.iter().any(|b| b.contains("real body")));
+        assert!(bodies.iter().any(|b| b.contains("fake body")));
         // Re-importing either copy merges into itself, never a third.
         let real2 = r4_incoming("dup@x", "bank@example.com", "REAL statement", "real body", "a");
         let fake2 = r4_incoming("dup@x", "evil@example.com", "FAKE invoice", "fake body", "b");
@@ -7922,6 +8578,7 @@ mod tests {
             email.message_id = Some("CaseID@x".into());
             email.subject = "case one".into();
             email.body_md = "one".into();
+            email.body_loaded = true;
             email.from = Contact::new("", "sender@example.com");
             email.raw_sha256 = Some("c".repeat(64));
             email.attachments = vec![];
@@ -8433,7 +9090,8 @@ mod tests {
             assert!(email.imap_locations.is_empty(), "no fake server location");
             assert!(email.imap_folder.is_none());
             assert!(email.account_key.is_none(), "no account stamp");
-            assert!(email.body_md.contains("hello eml body"));
+            assert!(!email.body_loaded, "catalog state must not pin bodies (v2)");
+            assert!(store.email_by_id(&email.id).unwrap().body_md.contains("hello eml body"));
         }
         // Same file again: skipped, not duplicated.
         let msg = crate::mailio::parse_eml_bytes(raw).unwrap();
@@ -8633,6 +9291,214 @@ mod tests {
         assert!(health.warnings.iter().any(|w| w.contains("settings.json")));
     }
 
+    // ------------------------------------------------------------------
+    // Index v2: bodies out of index.json, in vault .md only
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn index_v2_excludes_body_and_round_trips_metadata() {
+        let (_dir, store) = test_store();
+        let mut email = store.state.read().unwrap().emails[0].clone();
+        email.body_md = "SECRET-BODY-TEXT".into();
+        email.body_loaded = true;
+        email.date_suspect = true;
+        email.imap_uid = Some(42);
+        email.uid_validity = Some(7);
+        email.imap_folder = Some("INBOX".into());
+        email.imap_locations = vec![ImapLocation { folder: "INBOX".into(), uid: Some(42), uid_validity: Some(7) }];
+        email.account_key = Some("acct".into());
+        email.remote_deleted = true;
+        email.raw_sha256 = Some("ab".repeat(32));
+        email.raw_size = Some(1234);
+        let state = PersistedState {
+            version: INDEX_VERSION,
+            seeded_at: Utc::now(),
+            emails: vec![email.clone()],
+            labels: Some(vec![]),
+            server_folders: vec![],
+            pending_flag_ops: vec![],
+            label_sync_supported: None,
+            flags_migrated: false,
+            flags_migrated_folders: vec![],
+            extra: serde_json::Map::new(),
+        };
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("bodyMd"), "index must not carry bodyMd: {text}");
+        assert!(!text.contains("SECRET-BODY-TEXT"));
+        let parsed = parse_index(&bytes).unwrap();
+        let back = &parsed.emails[0];
+        assert_eq!(back.id, email.id);
+        assert_eq!(back.subject, email.subject);
+        assert_eq!(back.snippet, email.snippet);
+        assert!(back.date_suspect && back.remote_deleted);
+        assert_eq!(back.imap_uid, Some(42));
+        assert_eq!(back.uid_validity, Some(7));
+        assert_eq!(back.imap_folder.as_deref(), Some("INBOX"));
+        assert_eq!(back.imap_locations.len(), 1);
+        assert_eq!(back.account_key.as_deref(), Some("acct"));
+        assert_eq!(back.raw_size, Some(1234));
+        assert_eq!(back.labels, email.labels);
+        assert_eq!(back.attachments.len(), email.attachments.len());
+        assert!(!back.body_loaded && back.body_md.is_empty());
+    }
+
+    #[test]
+    fn v1_index_migrates_bodies_to_md_with_backup() {
+        let (dir, store) = test_store();
+        let draft = store.save_draft(DraftRequest {
+            id: None,
+            to: vec!["a@example.com".into()],
+            cc: vec![], bcc: vec![],
+            subject: "遷移測試".into(),
+            // Unique term sits beyond the snippet, so it must not
+            // appear anywhere in the migrated index.
+            body_md: format!("遷移內文{} uniquemigterm 保留", "填".repeat(200)),
+            reply_to_thread_id: None, attachment_ids: Some(vec![]),
+        }).unwrap();
+        let count_before = store.state.read().unwrap().emails.len();
+        let draft_md = store.md_path(&draft);
+        drop(store);
+        // Rewrite the index as v1: bodies inline, version 1. Delete
+        // the draft .md and stale another mail's .md body: migration
+        // must restore both from the v1 index.
+        let index_path = dir.path().join("index.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        value["version"] = serde_json::json!(1);
+        for email in value["emails"].as_array_mut().unwrap() {
+            if email["id"] == draft.id {
+                email["bodyMd"] = serde_json::json!(format!("遷移內文{} uniquemigterm 保留", "填".repeat(200)));
+            } else if email.get("bodyMd").is_none() {
+                email["bodyMd"] = serde_json::json!("v1 內文");
+            }
+        }
+        fs::write(&index_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let _ = fs::remove_file(dir.path().join("index.json.bak"));
+        fs::remove_file(&draft_md).unwrap();
+
+        let store = Store::open(dir.path(), None, true).unwrap();
+        assert_eq!(store.state.read().unwrap().emails.len(), count_before);
+        assert_eq!(store.state.read().unwrap().version, INDEX_VERSION);
+        let index_text = fs::read_to_string(&index_path).unwrap();
+        assert!(!index_text.contains("bodyMd"), "migrated index has no bodyMd");
+        assert!(!index_text.contains("uniquemigterm"));
+        // Pre-migration backup exists and still holds the v1 body.
+        let backups: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".pre-v2-"))
+            .collect();
+        assert!(!backups.is_empty(), "pre-v2 backup written");
+        assert!(backups.iter().any(|b| fs::read_to_string(b.path()).unwrap().contains("uniquemigterm")));
+        // Body restored into .md and readable/searchable.
+        assert!(draft_md.exists());
+        assert!(store.email_by_id(&draft.id).unwrap().body_md.contains("uniquemigterm"));
+        let found = store.list_threads(&ThreadQuery {
+            folder: Some("drafts".into()),
+            q: Some("uniquemigterm".into()),
+            ..Default::default()
+        });
+        assert_eq!(found.len(), 1, "body search after migration");
+        // Reopen: v2 loads directly, no second migration backup.
+        drop(store);
+        let store = Store::open(dir.path(), None, true).unwrap();
+        assert!(store.email_by_id(&draft.id).unwrap().body_md.contains("uniquemigterm"));
+    }
+
+    #[test]
+    fn body_search_cache_invalidates_on_edit_and_metadata_ops_preserve_body() {
+        let (_dir, store) = test_store();
+        let draft = store.save_draft(DraftRequest {
+            id: None,
+            to: vec!["a@example.com".into()],
+            cc: vec![], bcc: vec![],
+            subject: "快取測試".into(),
+            body_md: "alphauniqueterm 內文".into(),
+            reply_to_thread_id: None, attachment_ids: Some(vec![]),
+        }).unwrap();
+        let search = |q: &str| store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some(q.into()),
+            ..Default::default()
+        }).len();
+        assert_eq!(search("alphauniqueterm"), 1);
+        assert_eq!(search("alphauniqueterm"), 1, "warm cache same result");
+        // Edit the draft body: cache must not serve the old body.
+        store.save_draft(DraftRequest {
+            id: Some(draft.id.clone()),
+            to: vec!["a@example.com".into()],
+            cc: vec![], bcc: vec![],
+            subject: "快取測試".into(),
+            body_md: "betauniqueterm 新內文".into(),
+            reply_to_thread_id: None, attachment_ids: Some(vec![]),
+        }).unwrap();
+        assert_eq!(search("alphauniqueterm"), 0, "stale cached body served");
+        assert_eq!(search("betauniqueterm"), 1);
+        // Multi-term: one metadata term + one body term.
+        assert_eq!(search("快取測試 betauniqueterm"), 1);
+        assert_eq!(search("快取測試 alphauniqueterm"), 0);
+        // Metadata ops + move preserve the body in the .md.
+        store.bulk(BulkRequest { ids: vec![draft.id.clone()], action: "star".into(), label: None }).unwrap();
+        assert!(store.email_by_id(&draft.id).unwrap().body_md.contains("betauniqueterm"));
+        store.bulk(BulkRequest { ids: vec![draft.id.clone()], action: "archive".into(), label: None }).unwrap();
+        let moved = store.email_by_id(&draft.id).unwrap();
+        assert_eq!(moved.folder, "archive");
+        assert!(moved.body_md.contains("betauniqueterm"), "move lost body: {:?}", moved.body_md);
+        assert_eq!(search("betauniqueterm"), 1);
+    }
+
+    #[test]
+    fn missing_md_heals_visible_placeholder_and_warns() {
+        let (dir, store) = test_store();
+        let target = {
+            let state = store.state.read().unwrap();
+            state.emails.iter().find(|e| e.folder == "inbox").unwrap().clone()
+        };
+        let md_path = store.md_path(&target);
+        drop(store);
+        fs::remove_file(&md_path).unwrap();
+        let store = Store::open(dir.path(), None, true).unwrap();
+        let health = store.vault_health();
+        assert!(health.missing_md_healed >= 1);
+        assert!(
+            health.warnings.iter().any(|w| w.contains("內文只存在") && w.contains("遺失")),
+            "loss must be explicit: {:?}", health.warnings
+        );
+        assert!(md_path.exists(), "placeholder .md written");
+        let email = store.email_by_id(&target.id).unwrap();
+        assert!(email.body_md.contains("內文已遺失"), "placeholder visible: {:?}", email.body_md);
+        assert_eq!(email.subject, target.subject);
+        assert_eq!(email.snippet, target.snippet, "snippet preserved in index");
+    }
+
+    #[test]
+    fn draft_send_without_body_field_loads_body_from_md() {
+        let (dir, store) = test_store();
+        let draft = store.save_draft(DraftRequest {
+            id: None,
+            to: vec!["a@example.com".into()],
+            cc: vec![], bcc: vec![],
+            subject: "草稿寄送".into(),
+            body_md: "草稿內文 draftbodyterm".into(),
+            reply_to_thread_id: None, attachment_ids: Some(vec![]),
+        }).unwrap();
+        drop(store);
+        // Reopen so the body is definitely not in memory.
+        let store = Store::open(dir.path(), None, true).unwrap();
+        assert!(!store.state.read().unwrap().emails.iter()
+            .find(|e| e.id == draft.id).unwrap().body_loaded);
+        let prepared = store.prepare_send(SendRequest {
+            to: None, cc: None, bcc: None,
+            subject: None, body_md: None,
+            reply_to_thread_id: None, reply_to_email_id: None,
+            draft_id: Some(draft.id.clone()), attachment_ids: None,
+        }).unwrap();
+        assert!(prepared.email.body_md.contains("draftbodyterm"));
+        store.discard_prepared_send(&prepared);
+        // Thread read also loads the body.
+        let thread = store.get_thread(&draft.thread_id).unwrap();
+        assert!(thread.messages[0].body_md.contains("draftbodyterm"));
+    }
+
     /// Manual benchmark (not part of the suite): 20k-mail persist /
     /// bootstrap / heal timings. Run with `-- --ignored --nocapture`.
     #[test]
@@ -8650,8 +9516,17 @@ mod tests {
                 email.folder = "inbox".into();
                 email.subject = format!("Bench {i}");
                 email.body_md = "x".repeat(2048);
+                email.body_loaded = true;
                 email.attachments = vec![];
                 state.emails.push(email);
+            }
+        }
+        // Mirror the real catalog state: bodies stripped (v2),
+        // .md files written by heal below carry them.
+        {
+            let mut state = store.state.write().unwrap();
+            for email in &mut state.emails {
+                strip_body(email);
             }
         }
         let state = store.state.read().unwrap().clone();
@@ -8670,5 +9545,24 @@ mod tests {
         eprintln!("BENCH heal_ms={} healed={healed}", t.elapsed().as_millis());
         let index_len = fs::metadata(&store.index_path).unwrap().len();
         eprintln!("BENCH index_bytes={index_len}");
+        // Cold body search scans candidate .md files; warm search
+        // hits the body cache. "xxxx" is body-only (not in
+        // subject/snippet), so every mail is a candidate.
+        let query = ThreadQuery {
+            folder: Some("inbox".into()),
+            q: Some("xxxx".into()),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let t = std::time::Instant::now();
+        let page = store.list_threads_page(&query).unwrap();
+        eprintln!("BENCH search_body_cold_ms={} total={}", t.elapsed().as_millis(), page.total);
+        store.body_cache.write().unwrap().clear();
+        let t = std::time::Instant::now();
+        let page = store.list_threads_page(&ThreadQuery { q: Some("xxxxx".into()), ..query.clone() }).unwrap();
+        eprintln!("BENCH search_body_cold2_ms={} total={}", t.elapsed().as_millis(), page.total);
+        let t = std::time::Instant::now();
+        let page = store.list_threads_page(&ThreadQuery { q: Some("xxxxxx".into()), ..query }).unwrap();
+        eprintln!("BENCH search_body_warm_ms={} total={}", t.elapsed().as_millis(), page.total);
     }
 }

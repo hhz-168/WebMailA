@@ -156,7 +156,7 @@ data/
    └─ media/...                    # 示範信件圖片
 ```
 
-> `.md` 檔是程式產出的郵件庫格式，**請勿在外部直接編輯**（front matter 被改壞會讓該封信在重建 index 時被略過，內文與 index 的 snippet 也會不一致）。要備份請整包備份 `data/`。若 `index.json` 與其 `.bak` 都損壞、程式拒絕啟動，可用 `WEBMAIL_REBUILD_INDEX=1` 啟動一次：程式會先把損壞的 index 改名保留，再從 vault 的 `.md` front matter 重建 index（標籤定義名稱可能退回 id、伺服器資料夾清單需重新同步發現）；平時也可用 `POST /api/vault/rebuild-index`（需 `{"confirm":true}`，重建前會備份目前 index）。啟動時掃描到的孤兒 `.md`、補回的缺失 `.md` 與缺失附件數會顯示在介面上方警告條與 `/api/health` 的 `vaultHealth`，不會靜默忽略。
+> `.md` 檔是程式產出的郵件庫格式，**請勿在外部直接編輯**（front matter 被改壞會讓該封信在重建 index 時被略過，內文與 index 的 snippet 也會不一致）。要備份請整包備份 `data/`。若 `index.json` 與其 `.bak` 都損壞、程式拒絕啟動，可用 `WEBMAIL_REBUILD_INDEX=1` 啟動一次：程式會先把損壞的 index 改名保留，再從 vault 的 `.md` front matter 重建 index（標籤定義名稱可能退回 id、伺服器資料夾清單需重新同步發現）；平時也可用 `POST /api/vault/rebuild-index`（需 `{"confirm":true}`，重建前會備份目前 index）。啟動時掃描到的孤兒 `.md`、補回的缺失 `.md` 與缺失附件數會顯示在介面上方警告條與 `/api/health` 的 `vaultHealth`，不會靜默忽略。內文只存在 vault `.md`：`index.json`（格式 v2）只存 metadata 與 snippet，讀信/搜尋內文時才載入 `.md`（搜尋有記憶體快取）。舊版 v1 index（內文在 index 內）會在啟動時自動遷移：先備份為 `index.json.pre-v2-<時間戳>`，確認每封內文都在 `.md` 後才改寫 index；遷移失敗不動原 index，下次啟動重試。舊版程式讀到 v2 index 會明確拒絕啟動（版本不受支援），不會把內文讀成空的；要回滾請還原 `index.json.pre-v2-<時間戳>` 並用舊版程式，或直接用新版程式重新遷移。.md 缺失代表該封內文遺失（index 無法補回），程式會寫入佔位 `.md` 並在警告條明示；同步郵件可下載 .eml 找回原文。
 
 範例 Markdown 檔：
 

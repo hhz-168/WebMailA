@@ -257,6 +257,7 @@ impl SeedCtx {
             calendar: None,
             auth: None,
             body_md: spec.body,
+            body_loaded: true,
         });
     }
 }
