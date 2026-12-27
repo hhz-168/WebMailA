@@ -328,6 +328,7 @@ export interface VaultHealth {
   missingMdHealed: number
   missingAttachments: number
   indexFromBackup: boolean
+  settingsMissing?: boolean
   warnings: string[]
 }
 

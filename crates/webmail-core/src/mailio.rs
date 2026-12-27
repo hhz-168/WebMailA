@@ -483,6 +483,9 @@ pub struct ImapFolderInfo {
     pub delimiter: Option<String>,
     /// sent | drafts | trash | junk | archive | all | flagged
     pub special_use: Option<String>,
+    /// True when `special_use` is a real LIST attribute, not a guess.
+    #[serde(default)]
+    pub special_use_from_attributes: bool,
     /// Local view id this folder maps to.
     pub local_id: String,
     pub selectable: bool,
@@ -500,6 +503,7 @@ impl ImapFolderInfo {
             display_name: self.display_name.clone(),
             delimiter: self.delimiter.clone(),
             special_use: self.special_use.clone(),
+            special_use_from_attributes: self.special_use_from_attributes,
             local_id: self.local_id.clone(),
             selectable: self.selectable,
         }
@@ -547,6 +551,55 @@ fn special_use_from_attributes(attributes: &[String]) -> Option<String> {
     None
 }
 
+/// One special-use role, one winner. When several folders claim the
+/// same role (a real `\Trash` attribute on `Deleted Items` plus a
+/// name-guessed `[Gmail]/Trash`), the attribute folder keeps the role
+/// and the local standard view; guessed losers are demoted to plain
+/// custom folders so two server folders never feed one local view and
+/// move targets never resolve to the guessed copy. Among equals the
+/// exact conventional name wins, then the shortest path.
+fn resolve_special_use_conflicts(folders: &mut [ImapFolderInfo]) {
+    let mut winners: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, folder) in folders.iter().enumerate() {
+        let Some(role) = &folder.special_use else { continue };
+        if !folder.selectable {
+            continue;
+        }
+        let better = |a: &ImapFolderInfo, b: &ImapFolderInfo| -> bool {
+            if a.special_use_from_attributes != b.special_use_from_attributes {
+                return a.special_use_from_attributes;
+            }
+            let conventional = |f: &ImapFolderInfo| {
+                f.special_use
+                    .as_deref()
+                    .map(|role| {
+                        f.name.eq_ignore_ascii_case(conventional_folder_name(role))
+                            || (role == "all" && f.name.eq_ignore_ascii_case("All Mail"))
+                    })
+                    .unwrap_or(false)
+            };
+            if conventional(a) != conventional(b) {
+                return conventional(a);
+            }
+            a.name.len() < b.name.len()
+        };
+        match winners.get(role) {
+            Some(&current) if !better(folder, &folders[current]) => {}
+            _ => {
+                winners.insert(role.clone(), idx);
+            }
+        }
+    }
+    for (idx, folder) in folders.iter_mut().enumerate() {
+        let Some(role) = folder.special_use.clone() else { continue };
+        if winners.get(&role) != Some(&idx) {
+            folder.special_use = None;
+            folder.special_use_from_attributes = false;
+            folder.local_id = local_folder_id(&folder.name, None);
+        }
+    }
+}
+
 /// LIST all server folders with SPECIAL-USE + STATUS counts.
 pub fn list_imap_folders(settings: &AccountSettings) -> Result<Vec<ImapFolderInfo>, String> {
     let mut session = connect_imap(settings)?;
@@ -589,7 +642,9 @@ fn list_folders_on_session_counts(
         let server_name = name.name().to_string();
         let delimiter = name.delimiter().map(|d| d.to_string());
         let selectable = !attributes.iter().any(|a| a == "NoSelect");
-        let special_use = special_use_from_attributes(&attributes)
+        let attribute_special_use = special_use_from_attributes(&attributes);
+        let special_use_from_attributes = attribute_special_use.is_some();
+        let special_use = attribute_special_use
             .or_else(|| guess_special_use(&server_name, delimiter.as_deref()).map(str::to_string));
         let local_id = local_folder_id(&server_name, special_use.as_deref());
         let (messages, unseen) = if selectable && with_counts {
@@ -617,6 +672,7 @@ fn list_folders_on_session_counts(
             name: server_name,
             delimiter,
             special_use,
+            special_use_from_attributes,
             local_id,
             selectable,
             messages,
@@ -624,6 +680,7 @@ fn list_folders_on_session_counts(
             selected,
         });
     }
+    resolve_special_use_conflicts(&mut folders);
     // Stable, useful order: INBOX, special-use in view order, then custom A-Z.
     let rank = |f: &ImapFolderInfo| -> (u8, String) {
         let order = if f.name.eq_ignore_ascii_case("INBOX") {
@@ -1772,14 +1829,21 @@ fn resolve_target_folder(
     if !matches!(target, "archive" | "trash" | "junk" | "sent" | "drafts") {
         return Err(format!("不支援的移動目標：{target}"));
     }
+    // Attribute-backed special-use beats a name guess when persisted
+    // defs still carry both (pre-conflict-resolution indexes).
     if let Some(def) = defs
         .iter()
-        .find(|d| d.special_use.as_deref() == Some(target) && d.selectable)
+        .filter(|d| d.special_use.as_deref() == Some(target) && d.selectable)
+        .max_by_key(|d| d.special_use_from_attributes)
     {
         return Ok(def.name.clone());
     }
     if target == "archive" {
-        if let Some(def) = defs.iter().find(|d| d.special_use.as_deref() == Some("all")) {
+        if let Some(def) = defs
+            .iter()
+            .filter(|d| d.special_use.as_deref() == Some("all") && d.selectable)
+            .max_by_key(|d| d.special_use_from_attributes)
+        {
             return Ok(def.name.clone());
         }
     }
@@ -1987,6 +2051,41 @@ fn delete_one_on_server(
     Ok(())
 }
 
+/// How one server move should be executed, decided from the recorded
+/// locations before any IMAP command is issued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MovePlan {
+    /// Source already is the target folder: nothing to do.
+    AlreadyThere(ImapLocation),
+    /// The message already has a copy in the target folder (Gmail-style
+    /// multi-location mail, e.g. INBOX + [Gmail]/Trash). Moving must
+    /// only expunge the source-view copy: a real MOVE would create a
+    /// second copy in the target that no recorded location points at —
+    /// an orphan that permanent delete cannot reach and a full refetch
+    /// resurrects. Other locations (copies the user deliberately keeps
+    /// in other folders) are preserved; only the copy in the folder
+    /// the user is acting from is removed, which is exactly the
+    /// Gmail "remove from this view" semantics for archive/trash/junk
+    /// and for move-to-folder from the current view.
+    DeleteSourceOnly(ImapLocation),
+    /// No target copy yet: a real UID MOVE of the source copy.
+    Move,
+}
+
+fn plan_move(email: &Email, source: &ImapLocation, target_folder: &str) -> MovePlan {
+    if folder_names_equal(&source.folder, target_folder) {
+        return MovePlan::AlreadyThere(source.clone());
+    }
+    if let Some(existing) = email
+        .imap_locations
+        .iter()
+        .find(|loc| folder_names_equal(&loc.folder, target_folder))
+    {
+        return MovePlan::DeleteSourceOnly(existing.clone());
+    }
+    MovePlan::Move
+}
+
 /// Apply bulk move/delete actions on the IMAP server. Each item succeeds or
 /// fails independently; the caller only mirrors successes locally.
 pub fn apply_server_moves(
@@ -2061,20 +2160,26 @@ pub fn apply_server_moves(
                 None => resolve_target_folder(&mut session, &defs, &item.target),
             };
             match resolved {
-                Ok(target_folder) => {
-                    if folder_names_equal(&target_folder, &source.folder) {
-                        Ok((Some(source.clone()), None))
-                    } else {
-                        move_one_on_server(
-                            &mut session,
-                            email,
-                            &source,
-                            &target_folder,
-                            has_move,
-                            has_uidplus,
-                        )
+                Ok(target_folder) => match plan_move(email, &source, &target_folder) {
+                    MovePlan::AlreadyThere(loc) => Ok((Some(loc), None)),
+                    MovePlan::DeleteSourceOnly(existing) => {
+                        // Target copy already exists: expunge only the
+                        // source-view copy (UIDPLUS-guarded inside
+                        // delete_one_on_server) instead of MOVEing a
+                        // duplicate into the target. The local mirror
+                        // then points at the pre-existing target copy.
+                        delete_one_on_server(&mut session, &source, has_uidplus)
+                            .map(|()| (Some(existing), None))
                     }
-                }
+                    MovePlan::Move => move_one_on_server(
+                        &mut session,
+                        email,
+                        &source,
+                        &target_folder,
+                        has_move,
+                        has_uidplus,
+                    ),
+                },
                 Err(e) => Err(e),
             }
         };
@@ -4098,6 +4203,79 @@ JVBERi0xLjQ=\r\n\
         assert!(validate_folder_segment("INBOX", "/").is_err());
         assert!(validate_folder_segment("壞\"名字", "/").is_err());
         assert!(validate_folder_segment("壞\\名字", "/").is_err());
+    }
+
+    #[test]
+    fn plan_move_dual_location_deletes_source_only() {
+        // Gmail-style dual locations: bulk trash/archive/junk (and the
+        // archive->All Mail fallback) must not MOVE a second copy into
+        // a target that already holds one.
+        let loc = |folder: &str, uid: u32| ImapLocation {
+            folder: folder.into(),
+            uid: Some(uid),
+            uid_validity: Some(7),
+        };
+        let email_with = |locations: Vec<ImapLocation>| Email {
+            id: "m-x".into(), thread_id: "t-x".into(), folder: "inbox".into(),
+            from: Contact::new("A", "a@example.com"), to: vec![], cc: vec![], bcc: vec![],
+            subject: "x".into(), snippet: String::new(), date: Utc::now(),
+            date_suspect: false, read: true, starred: false, important: false,
+            labels: vec![], attachments: vec![], category: "primary".into(),
+            cover: None, message_id: Some("x@example.com".into()),
+            imap_uid: Some(10), uid_validity: Some(7),
+            imap_folder: Some("INBOX".into()), imap_locations: locations,
+            account_key: None, remote_deleted: false, raw_sha256: None,
+            raw_size: None, calendar: None, auth: None, body_md: "hi".into(),
+        };
+        for target in ["[Gmail]/Trash", "Archive", "Junk Mail", "[Gmail]/All Mail"] {
+            let email = email_with(vec![loc("INBOX", 10), loc(target, 3), loc("專案", 5)]);
+            match plan_move(&email, &loc("INBOX", 10), target) {
+                MovePlan::DeleteSourceOnly(existing) => {
+                    assert_eq!(existing.folder, target);
+                    assert_eq!(existing.uid, Some(3));
+                }
+                other => panic!("{target}: expected DeleteSourceOnly, got {other:?}"),
+            }
+        }
+        // No target copy yet: real move. Source already target: no-op.
+        let email = email_with(vec![loc("INBOX", 10), loc("專案", 5)]);
+        assert_eq!(plan_move(&email, &loc("INBOX", 10), "Archive"), MovePlan::Move);
+        assert!(matches!(
+            plan_move(&email, &loc("INBOX", 10), "inbox"),
+            MovePlan::AlreadyThere(_)
+        ));
+    }
+
+    #[test]
+    fn special_use_attribute_beats_name_guess() {
+        let info = |name: &str, role: &str, from_attr: bool| ImapFolderInfo {
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            special_use: Some(role.into()),
+            special_use_from_attributes: from_attr,
+            local_id: local_folder_id(name, Some(role)),
+            selectable: true,
+            messages: None,
+            unseen: None,
+            selected: false,
+        };
+        // Guessed [Gmail]/Trash listed first must not win over the real
+        // \Trash attribute on Deleted Items.
+        let mut folders = vec![
+            info("[Gmail]/Trash", "trash", false),
+            info("Deleted Items", "trash", true),
+            info("Junk", "junk", false),
+            info("Junk Mail", "junk", false),
+        ];
+        resolve_special_use_conflicts(&mut folders);
+        assert_eq!(folders[0].special_use, None, "guessed loser demoted");
+        assert_eq!(folders[0].local_id, "imap:[Gmail]/Trash");
+        assert_eq!(folders[1].special_use.as_deref(), Some("trash"));
+        assert_eq!(folders[1].local_id, "trash");
+        // Both guessed: exact conventional name wins.
+        assert_eq!(folders[2].special_use.as_deref(), Some("junk"));
+        assert_eq!(folders[3].special_use, None);
     }
 
     #[test]

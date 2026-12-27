@@ -846,7 +846,7 @@
       <span class="vault-icon"><Database size={15} strokeWidth={2} /></span>
       <div class="vault-title">
         <strong>Markdown 郵件庫</strong>
-        <span>{appInfo.demo ? '示範資料 · 可自由操作' : '本機資料庫'}</span>
+        <span>{appInfo.demo ? '示範資料 · 可自由操作' : '本機資料庫'} · v{appInfo.version}</span>
       </div>
     </div>
     <button class="vault-path" onclick={copyVaultPath} title={`點擊複製路徑：${appInfo.vaultDir}`}>

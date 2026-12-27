@@ -92,22 +92,46 @@ fn idle_error_is_folder_list_notice_for(message: &str, folder: Option<&str>) -> 
 /// trip the limit; honour the server's retry hint instead of hammering
 /// it on the short error backoff.
 fn rate_limit_retry_after(message: &str) -> Option<Duration> {
-    if !message.contains("[LIMIT]") {
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains("[limit]") && !lower.contains("rate limit") && !lower.contains("too many requests") {
         return None;
     }
-    let digits: String = message
-        .split("retry in ")
-        .nth(1)?
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    // Cap the server hint: an absurd value must not park the watcher
-    // for years (epoch changes still interrupt the sleep, but a plain
-    // rate limit should recover on its own).
-    digits
-        .parse::<u64>()
-        .ok()
-        .map(|secs| Duration::from_secs(secs.min(600)))
+    // Server phrasings vary: "retry in 17 seconds", "retry after 60",
+    // "try again in 2 minutes", "wait 30s". The old parser only knew
+    // the exact lowercase "retry in N" and silently dropped the hint
+    // for every other shape, so watchers hammered a limiting server
+    // on the short error backoff.
+    for marker in ["retry in ", "retry after ", "try again in ", "wait "] {
+        let Some(rest) = lower.split(marker).nth(1) else { continue };
+        let rest = rest.trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(value) = digits.parse::<u64>() else { continue };
+        let unit = rest[digits.len()..].trim_start();
+        let secs = if unit.starts_with("min") {
+            value.saturating_mul(60)
+        } else {
+            value
+        };
+        // Cap the server hint: an absurd value must not park the
+        // watcher for years (epoch changes still interrupt the sleep,
+        // but a plain rate limit should recover on its own).
+        return Some(Duration::from_secs(secs.min(600)));
+    }
+    None
+}
+
+/// Rate-limit hint carried inside a sync report's per-folder errors.
+/// Sync itself returns Ok(report) with the LIMIT text in `errors`;
+/// watchers that ignored it reconnected immediately and tripped the
+/// limit again. Returns the joined error text + hint so callers can
+/// route it into the same backoff as a connection failure.
+fn report_rate_limit(report: &SyncReport) -> Option<(String, Duration)> {
+    let mut messages: Vec<&str> = report.errors.iter().map(String::as_str).collect();
+    for folder in &report.folders {
+        messages.extend(folder.errors.iter().map(String::as_str));
+    }
+    let hint = messages.iter().filter_map(|m| rate_limit_retry_after(m)).max()?;
+    Some((messages.join("；"), hint))
 }
 
 fn idle_response_triggers_sync(response: &UnsolicitedResponse) -> bool {
@@ -199,6 +223,10 @@ impl Default for SyncStatus {
 pub struct SyncCoordinator {
     status: Mutex<SyncStatus>,
     sync_lock: Mutex<()>,
+    /// Last manual sync result, for coalescing duplicate presses
+    /// (double-click / two tabs) inside a short window instead of
+    /// opening another burst of IMAP sessions.
+    last_manual_sync: Mutex<Option<(std::time::Instant, SyncReport)>>,
     generation: AtomicU64,
     epoch: AtomicU64,
     started: AtomicBool,
@@ -215,6 +243,7 @@ impl SyncCoordinator {
         Self {
             status: Mutex::new(SyncStatus::default()),
             sync_lock: Mutex::new(()),
+            last_manual_sync: Mutex::new(None),
             generation: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             started: AtomicBool::new(false),
@@ -377,6 +406,17 @@ impl SyncCoordinator {
         store: &Store,
     ) -> Result<SyncReport, String> {
         let _guard = lock_unpoison(&self.sync_lock);
+        // Coalesce duplicate manual syncs within 2s of the previous
+        // one finishing (double-click, two tabs, impatient re-press):
+        // return the just-computed report instead of another IMAP
+        // session burst that can trip server rate limits. Only a
+        // successful, error-free report is reused, and only inside
+        // the window, so a deliberate later sync always runs.
+        if let Some((finished, report)) = lock_unpoison(&self.last_manual_sync).as_ref() {
+            if finished.elapsed() < Duration::from_secs(2) && report.errors.is_empty() {
+                return Ok(report.clone());
+            }
+        }
         let settings = store.settings();
         if !settings.imap_configured() {
             return Err("未設定：尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫".to_string());
@@ -384,7 +424,12 @@ impl SyncCoordinator {
         if settings.password.is_empty() {
             return Err("未設定：尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫".to_string());
         }
-        self.run_sync_locked(store, &settings, None)
+        let result = self.run_sync_locked(store, &settings, None);
+        if let Ok(report) = &result {
+            *lock_unpoison(&self.last_manual_sync) =
+                Some((std::time::Instant::now(), report.clone()));
+        }
+        result
     }
 
     /// Sync specific folders, waiting for in-flight syncs (folder create /
@@ -648,11 +693,16 @@ fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], e
             coordinator.set_folder_state(folder, "polling");
         }
         delay = match coordinator.try_run_sync_folders(store, &settings, folders) {
-            Some(Ok(_)) => {
+            Some(Ok(report)) => {
                 for folder in folders {
                     coordinator.set_folder_state(folder, "polling");
                 }
-                POLL_INTERVAL
+                // A LIMIT hint inside the report errors stretches the
+                // next poll past the server's retry window.
+                match report_rate_limit(&report) {
+                    Some((_, hint)) => hint.max(POLL_INTERVAL),
+                    None => POLL_INTERVAL,
+                }
             }
             Some(Err(message)) => {
                 coordinator.record_error(folders.first().map(|s| s.as_str()), &message);
@@ -668,6 +718,11 @@ fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], e
 
 fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, epoch: u64) {
     let mut backoff = BACKOFF_START;
+    // Error-log throttle: a server that stays down for days must not
+    // grow the launcher's err log without bound. Identical consecutive
+    // errors are logged once, then summarized every 20 repeats.
+    let mut last_logged_error: Option<String> = None;
+    let mut suppressed_errors: u32 = 0;
     loop {
         if coordinator.epoch() != epoch {
             return;
@@ -708,10 +763,21 @@ fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, 
                 }
                 coordinator.record_error(Some(folder), &message);
                 coordinator.set_folder_state(folder, "backoff");
-                eprintln!(
-                    "[webmaila] IMAP IDLE（{folder}）連線失敗，{} 秒後重連：{message}",
-                    backoff.as_secs()
-                );
+                if last_logged_error.as_deref() == Some(message.as_str()) {
+                    suppressed_errors += 1;
+                    if suppressed_errors % 20 == 0 {
+                        eprintln!(
+                            "[webmaila] IMAP IDLE（{folder}）相同連線失敗已連續 {suppressed_errors} 次（仍在退避重連）：{message}"
+                        );
+                    }
+                } else {
+                    last_logged_error = Some(message.clone());
+                    suppressed_errors = 0;
+                    eprintln!(
+                        "[webmaila] IMAP IDLE（{folder}）連線失敗，{} 秒後重連：{message}",
+                        backoff.as_secs()
+                    );
+                }
                 let wait = rate_limit_retry_after(&message)
                     .map(|retry| retry.max(backoff))
                     .unwrap_or(backoff);
@@ -744,7 +810,11 @@ fn run_idle_session(
     let folders = vec![folder.to_string()];
     let mut pending_sync = false;
     match coordinator.try_run_sync_folders(store, settings, &folders) {
-        Some(Ok(_)) => {}
+        Some(Ok(report)) => {
+            if let Some((message, _)) = report_rate_limit(&report) {
+                return Err(message);
+            }
+        }
         Some(Err(message)) => return Err(message),
         None => pending_sync = true,
     }
@@ -799,9 +869,12 @@ fn run_idle_session(
                 return Ok(());
             }
             delay = match coordinator.try_run_sync_folders(store, &settings, &folders) {
-                Some(Ok(_)) => {
+                Some(Ok(report)) => {
                     coordinator.set_folder_state(folder, "polling");
-                    POLL_INTERVAL
+                    match report_rate_limit(&report) {
+                        Some((_, hint)) => hint.max(POLL_INTERVAL),
+                        None => POLL_INTERVAL,
+                    }
                 }
                 Some(Err(message)) => return Err(message),
                 None => POLL_LOCK_RETRY,
@@ -821,7 +894,11 @@ fn run_idle_session(
                 return Ok(());
             }
             match coordinator.try_run_sync_folders(store, settings, &folders) {
-                Some(Ok(_)) => {
+                Some(Ok(report)) => {
+                    if let Some((message, _)) = report_rate_limit(&report) {
+                        let _ = session.logout();
+                        return Err(message);
+                    }
                     pending_sync = false;
                     coordinator.set_folder_state(folder, "idle");
                 }
@@ -871,7 +948,13 @@ fn run_idle_session(
                     return Ok(());
                 }
                 match coordinator.try_run_sync_folders(store, settings, &folders) {
-                    Some(Ok(_)) => coordinator.set_folder_state(folder, "idle"),
+                    Some(Ok(report)) => {
+                        if let Some((message, _)) = report_rate_limit(&report) {
+                            let _ = session.logout();
+                            return Err(message);
+                        }
+                        coordinator.set_folder_state(folder, "idle");
+                    }
                     Some(Err(message)) => {
                         let _ = session.logout();
                         return Err(message);
@@ -918,6 +1001,23 @@ mod tests {
         );
         assert_eq!(rate_limit_retry_after("connection refused"), None);
         assert_eq!(rate_limit_retry_after("[LIMIT] slow down"), None);
+        // Other server phrasings / cases / units.
+        assert_eq!(
+            rate_limit_retry_after("NO [LIMIT] Too many connections, retry after 60 seconds"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            rate_limit_retry_after("[limit] RETRY IN 5 SECONDS"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            rate_limit_retry_after("[LIMIT] try again in 2 minutes"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            rate_limit_retry_after("Rate limit exceeded, wait 30s"),
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[test]
@@ -980,6 +1080,7 @@ mod tests {
             display_name: "專案".to_string(),
             delimiter: Some("/".to_string()),
             special_use: None,
+            special_use_from_attributes: false,
             local_id: "imap:專案".to_string(),
             selectable: true,
         }];

@@ -1896,7 +1896,15 @@
   async function manualRefresh() {
     if (refreshing) return
     await refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })
-    if (connection === 'online') {
+    if (connection === 'online' && syncUi.kind === 'error') {
+      // The list refreshed from the local vault, but IMAP sync is
+      // still failing: say so and offer the recovery path instead of
+      // claiming everything is up to date.
+      pushToast('本機清單已重新整理，但伺服器同步仍失敗', 'error', syncUi.detail, undefined, {
+        label: '開啟帳號設定',
+        run: () => { settingsOpen = true }
+      })
+    } else if (connection === 'online') {
       pushToast('信箱已重新整理', 'info', '清單、統計與目前對話都是最新狀態')
     } else {
       pushToast('無法連線到 WebMailA 後端', 'error', listError)
@@ -2569,6 +2577,8 @@
             onCategoryChange={handleCategoryChange}
             onClearFilters={clearFilters}
             onCompose={() => openCompose()}
+            imapConfigured={boot.app.imapConfigured}
+            onOpenSettings={() => (settingsOpen = true)}
             busy={bulkBusy}
           />
 

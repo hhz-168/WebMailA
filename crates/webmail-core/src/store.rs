@@ -37,6 +37,15 @@ const MAX_COMPOSE_RECIPIENTS: usize = 200;
 /// either the old file or the new file, never a torn one. The temp name is
 /// unique per process/call so concurrent writers cannot interleave.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_sync(path, bytes, true)
+}
+
+/// `sync=false` skips the fsync: only for bulk heal rewrites of `.md`
+/// files, whose content is fully derivable from the index (a crash
+/// mid-heal just leaves some `.md` missing again, healed next start).
+/// Fsyncing 20k healed files took ~170s; the index itself always
+/// fsyncs via `write_atomic`.
+pub(crate) fn write_atomic_sync(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
@@ -58,14 +67,18 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let result = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         drop(file);
         fs::rename(&tmp_path, path)?;
         // Best-effort directory fsync so the rename itself is durable.
         #[cfg(unix)]
-        if let Some(parent) = parent {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
+        if sync {
+            if let Some(parent) = parent {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
             }
         }
         Ok(())
@@ -314,6 +327,42 @@ fn copy_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Rotate `src` to `dst` (the index `.bak`) via hardlink + rename,
+/// falling back to a byte copy when hardlinks are unavailable
+/// (cross-device, filesystem without links). The next persist
+/// replaces `src` by rename, so the linked `.bak` keeps the old
+/// inode/content; copying a 20k-mail index on every mutation was
+/// most of persist's ~950ms. Note: editing index.json in place
+/// externally would also change the `.bak` (same inode) — the app
+/// itself never writes in place.
+fn link_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!(
+        ".{file_name}.link-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    );
+    let tmp_path = match parent {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    let result = (|| -> std::io::Result<()> {
+        match fs::hard_link(src, &tmp_path) {
+            Ok(()) => fs::rename(&tmp_path, dst),
+            Err(_) => copy_file_atomic(src, dst),
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
 /// One queued flag write-back for a single message. Flags are wire names:
 /// `\\Seen`, `\\Flagged`, or keywords (`$WMA1-...`, `$label1`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -458,6 +507,70 @@ fn preset_label_defs() -> Vec<LabelDef> {
         .collect()
 }
 
+/// Merge label definitions that share a name (case-insensitive):
+/// mounts are remapped to the canonical definition (a real name/color
+/// beats a rebuild placeholder whose name == id), duplicates are
+/// dropped, and each mail ends up mounted once. Returns true when
+/// anything changed. This is the repair for label splitting after an
+/// index rebuild, where the placeholder definition and the
+/// keyword-decoded definition coexisted under one name.
+fn merge_same_name_labels(labels: &mut Vec<LabelDef>, emails: &mut [Email]) -> bool {
+    let mut canonical: HashMap<String, String> = HashMap::new();
+    let mut remap: HashMap<String, String> = HashMap::new();
+    for def in labels.iter() {
+        let key = def.name.to_ascii_lowercase();
+        match canonical.get(&key) {
+            None => {
+                canonical.insert(key, def.id.clone());
+            }
+            Some(existing_id) => {
+                // Prefer the non-placeholder definition as canonical.
+                let existing_is_placeholder = labels
+                    .iter()
+                    .find(|d| &d.id == existing_id)
+                    .map(|d| d.name == d.id)
+                    .unwrap_or(false);
+                if existing_is_placeholder && def.name != def.id {
+                    remap.insert(existing_id.clone(), def.id.clone());
+                    canonical.insert(key, def.id.clone());
+                } else {
+                    remap.insert(def.id.clone(), existing_id.clone());
+                }
+            }
+        }
+    }
+    if remap.is_empty() {
+        return false;
+    }
+    // Resolve chains (A->B, B->C) to the final canonical id.
+    let resolve = |remap: &HashMap<String, String>, mut id: String| -> String {
+        let mut guard = 0;
+        while let Some(next) = remap.get(&id) {
+            id = next.clone();
+            guard += 1;
+            if guard > remap.len() {
+                break;
+            }
+        }
+        id
+    };
+    let remap: HashMap<String, String> = remap
+        .keys()
+        .map(|id| (id.clone(), resolve(&remap, id.clone())))
+        .collect();
+    labels.retain(|d| !remap.contains_key(&d.id));
+    for email in emails.iter_mut() {
+        let mut seen: HashSet<String> = HashSet::new();
+        email.labels = email
+            .labels
+            .iter()
+            .map(|id| remap.get(id).cloned().unwrap_or_else(|| id.clone()))
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+    }
+    true
+}
+
 fn label_defs(state: &PersistedState) -> &[LabelDef] {
     state.labels.as_deref().unwrap_or(&[])
 }
@@ -566,6 +679,8 @@ pub struct Store {
     index_fingerprint: std::sync::Mutex<Option<IndexFingerprint>>,
     /// Startup data-aging scan (orphan/missing files, backup load).
     vault_health: RwLock<VaultHealth>,
+    /// settings.json absent at open while mail data existed.
+    settings_missing_at_open: bool,
     onlyoffice: Option<OnlyOfficeConfig>,
     demo: bool,
     /// Latest OnlyOffice editor session per attachment
@@ -1001,6 +1116,13 @@ impl Store {
         fs::create_dir_all(vault_dir.join("attachments"))?;
         let index_path = data_dir.join("index.json");
         let settings_path = data_dir.join("settings.json");
+        let settings_missing_at_open = !settings_path.exists()
+            && (index_path.exists()
+                || sibling_with_suffix(&index_path, ".bak").exists()
+                || vault_md_count(&vault_dir.join("mail")) > 0);
+        if settings_missing_at_open {
+            eprintln!("[webmaila] 警告：找不到 settings.json，但郵件庫已存在；以預設帳號設定啟動（不會同步），請重新填寫帳號設定或還原 settings.json");
+        }
         let loaded_settings = load_settings_file(&settings_path)?;
 
         let store = Self {
@@ -1018,6 +1140,7 @@ impl Store {
             list_cache: RwLock::new(None),
             index_fingerprint: std::sync::Mutex::new(None),
             vault_health: RwLock::new(VaultHealth::default()),
+            settings_missing_at_open,
             onlyoffice,
             demo,
             office_sessions: std::sync::Mutex::new(HashMap::new()),
@@ -1073,6 +1196,14 @@ impl Store {
         } else {
             store.seed_initial()?;
             store.refresh_vault_health(0, false);
+        }
+        // Staged compose uploads that were never sent/drafted would
+        // otherwise accumulate forever. Only files older than 7 days
+        // AND unreferenced by any mail (attachment id or inline
+        // /api/uploads/<id> body reference, drafts included) go.
+        let cleaned = store.cleanup_stale_uploads(std::time::Duration::from_secs(7 * 24 * 3600));
+        if cleaned > 0 {
+            eprintln!("[webmaila] 已清理 {cleaned} 個超過 7 天且未被任何郵件/草稿引用的暫存上傳檔");
         }
         Ok(store)
     }
@@ -1345,14 +1476,51 @@ impl Store {
         }
         drop(state);
         let healed = missing.len();
-        for email in missing {
-            self.write_md(&email)?;
+        if healed == 0 {
+            return Ok(0);
+        }
+        // Parallel, fsync-free rewrites: healed .md content derives
+        // from the index, so durability per file is unnecessary (a
+        // crash re-heals next start), and 20k sequential fsyncs took
+        // ~170s of startup. Workers are capped; first error wins.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(healed);
+        let chunk = healed.div_ceil(workers);
+        let results: Vec<Result<(), StoreError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .chunks(chunk)
+                .map(|batch| {
+                    scope.spawn(move || {
+                        for email in batch {
+                            self.write_md_heal(email)?;
+                        }
+                        Ok::<(), StoreError>(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(StoreError::Invalid("補回 .md 的工作執行緒異常結束".into()))))
+                .collect()
+        });
+        for result in results {
+            result?;
         }
         Ok(healed)
     }
 
     pub fn vault_health(&self) -> VaultHealth {
-        self.vault_health.read().unwrap().clone()
+        let mut health = self.vault_health.read().unwrap().clone();
+        // Once the user re-enters account settings the startup
+        // warning has served its purpose; do not nag until restart.
+        if health.settings_missing && self.settings.read().unwrap().imap_configured() {
+            health.settings_missing = false;
+            health.refresh_warnings();
+        }
+        health
     }
 
     /// Startup data-aging scan: orphan `.md` files (on disk, not in
@@ -1411,6 +1579,7 @@ impl Store {
             missing_md_healed,
             missing_attachments,
             index_from_backup,
+            settings_missing: self.settings_missing_at_open,
             warnings: Vec::new(),
         };
         health.refresh_warnings();
@@ -1501,6 +1670,11 @@ impl Store {
                 }
             }
         }
+        // A preserved real definition and a rebuild placeholder can
+        // share a name; merge before persisting so the sidebar never
+        // shows the split pair.
+        let mut emails = emails;
+        merge_same_name_labels(&mut labels, &mut emails);
         let next = PersistedState {
             version: INDEX_VERSION,
             seeded_at: state.seeded_at,
@@ -1517,6 +1691,13 @@ impl Store {
         self.persist(&next)?;
         *state = next;
         drop(state);
+        // Rebuilt state must go through the same migrations as a
+        // normally loaded index (label defs, location backfill,
+        // account stamping); skipping them left rebuilt mail without
+        // locations/account keys until some later repair.
+        self.migrate_labels()?;
+        self.migrate_locations()?;
+        self.migrate_account_key()?;
         let healed = self.heal_markdown_files()?;
         self.refresh_vault_health(healed, false);
         Ok(RebuildReport {
@@ -1729,6 +1910,16 @@ impl Store {
         Ok(())
     }
 
+    /// Heal-path variant: no fsync (see `write_atomic_sync`).
+    fn write_md_heal(&self, email: &Email) -> Result<(), StoreError> {
+        let path = self.md_path(email);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic_sync(&path, render_email_markdown(email).as_bytes(), false)?;
+        Ok(())
+    }
+
     fn attachment_path(&self, email: &Email, attachment: &Attachment) -> PathBuf {
         self.attachment_path_by_name(&email.id, &attachment.id, &attachment.name)
     }
@@ -1814,7 +2005,7 @@ impl Store {
                     existing_count,
                     state.emails.len()
                 );
-            } else if let Err(err) = copy_file_atomic(&self.index_path, &bak_path) {
+            } else if let Err(err) = link_file_atomic(&self.index_path, &bak_path) {
                 eprintln!("[webmaila] index 備份輪替失敗（主檔仍會寫入）：{err}");
             }
         }
@@ -3010,6 +3201,59 @@ impl Store {
         Ok((info, path))
     }
 
+    /// Delete staged uploads older than `max_age` that no mail or
+    /// draft references (by attachment id or inline body URL).
+    /// Returns how many uploads were removed. Referenced files are
+    /// never touched, however old.
+    fn cleanup_stale_uploads(&self, max_age: std::time::Duration) -> usize {
+        let referenced: HashSet<String> = {
+            let state = self.state.read().unwrap();
+            let mut ids = HashSet::new();
+            for email in &state.emails {
+                for att in &email.attachments {
+                    ids.insert(att.id.clone());
+                }
+                for id in extract_attachment_refs(&email.body_md) {
+                    ids.insert(id);
+                }
+            }
+            ids
+        };
+        let mut removed = 0usize;
+        let meta_dir = self.upload_meta_dir();
+        let Ok(entries) = fs::read_dir(&meta_dir) else { return 0 };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().map(|e| e != "json").unwrap_or(true) {
+                continue;
+            }
+            let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !Self::valid_upload_id(&id) || referenced.contains(&id) {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|age| age >= max_age)
+                .unwrap_or(false);
+            if !old_enough {
+                continue;
+            }
+            if let Ok((info, file_path)) = self.upload(&id) {
+                let _ = info;
+                if fs::remove_file(&file_path).is_ok() {
+                    let _ = fs::remove_file(&path);
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     /// Resolve compose attachments from staged uploads and/or an existing draft, copy their
     /// bytes into the target email's attachment folder and rewrite inline image URLs in the
     /// Markdown body to point at `/api/emails/{email_id}/attachments/{id}`.
@@ -3885,10 +4129,42 @@ impl Store {
                     (None, _, _) => true,
                 }
             });
-            if email.imap_locations.len() == before {
+            let locations_changed = email.imap_locations.len() != before;
+            // The imap_uid/imap_folder mirror must follow the surviving
+            // locations (preferring the current view's copy). It used
+            // to stay pointing at the vanished copy, and a mirror-only
+            // fix was not counted, so the report claimed reconciled=0
+            // while records were stale.
+            let mirror = email
+                .imap_locations
+                .iter()
+                .find(|loc| local_id_for_server_folder(&defs, &loc.folder) == email.folder)
+                .or_else(|| email.imap_locations.first())
+                .cloned();
+            let mirror_changed = match &mirror {
+                Some(loc) => {
+                    email.imap_uid != loc.uid
+                        || email.uid_validity != loc.uid_validity
+                        || email.imap_folder.as_deref() != Some(loc.folder.as_str())
+                }
+                None => email.imap_uid.is_some() || email.imap_folder.is_some(),
+            };
+            if !locations_changed && !mirror_changed {
                 continue;
             }
             changed += 1;
+            match &mirror {
+                Some(loc) => {
+                    email.imap_uid = loc.uid;
+                    email.uid_validity = loc.uid_validity;
+                    email.imap_folder = Some(loc.folder.clone());
+                }
+                None => {
+                    email.imap_uid = None;
+                    email.uid_validity = None;
+                    email.imap_folder = None;
+                }
+            }
             if email.imap_locations.is_empty() {
                 // Gone from the server (or moved to an unsynced folder).
                 // Conservative: keep the local copy, flag it.
@@ -4173,6 +4449,15 @@ impl Store {
         let mut state = self.state.write().unwrap();
         let mut report = FlagApplyReport::default();
         let mut defs_changed = false;
+        // Repair split labels first (same name, two ids), remapping
+        // mounts, so the keyword pass below sees one definition.
+        {
+            let mut labels = state.labels.clone().unwrap_or_default();
+            if merge_same_name_labels(&mut labels, &mut state.emails) {
+                state.labels = Some(labels);
+                defs_changed = true;
+            }
+        }
 
         // Ensure a definition for every label name the server carries
         // on a message we actually hold (stale entries for deleted mail
@@ -4183,6 +4468,40 @@ impl Store {
             .filter(|e| !e.imap_locations.is_empty() && !e.remote_deleted)
             .map(|e| e.id.clone())
             .collect();
+        // Rebuild placeholder candidates per label name (see adoption
+        // below), computed before the mutable defs borrow.
+        let placeholder_by_name: HashMap<String, String> = {
+            let placeholder_ids: HashSet<&str> = label_defs(&state)
+                .iter()
+                .filter(|d| d.name == d.id)
+                .map(|d| d.id.as_str())
+                .collect();
+            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            for entry in merged.values() {
+                let Some(email) = state.emails.iter().find(|e| e.id == entry.email_id) else {
+                    continue;
+                };
+                for kw in &entry.keywords {
+                    if let Some((name, _)) = decode_label_keyword(kw) {
+                        for label_id in &email.labels {
+                            if placeholder_ids.contains(label_id.as_str()) {
+                                *counts
+                                    .entry((name.to_ascii_lowercase(), label_id.clone()))
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut best: HashMap<String, (String, usize)> = HashMap::new();
+            for ((name, id), n) in counts {
+                let slot = best.entry(name).or_insert_with(|| (id.clone(), 0));
+                if n > slot.1 {
+                    *slot = (id, n);
+                }
+            }
+            best.into_iter().map(|(name, (id, _))| (name, id)).collect()
+        };
         let mut name_to_id: HashMap<String, String> = HashMap::new();
         for entry in merged.values().filter(|e| live_ids.contains(e.email_id.as_str())) {
             for kw in &entry.keywords {
@@ -4206,6 +4525,18 @@ impl Store {
                         }
                     }
                     name_to_id.insert(key, def.id.clone());
+                } else if let Some(placeholder_id) =
+                    placeholder_by_name.get(&key).cloned()
+                {
+                    let color = canonical_color(&name)
+                        .or(kw_color)
+                        .unwrap_or_else(|| "#1E5B48".to_string());
+                    if let Some(def) = defs.iter_mut().find(|d| d.id == placeholder_id) {
+                        def.name = name.clone();
+                        def.color = color;
+                    }
+                    name_to_id.insert(key, placeholder_id);
+                    defs_changed = true;
                 } else {
                     let color = canonical_color(&name)
                         .or(kw_color)
@@ -6411,6 +6742,7 @@ mod tests {
                     display_name: "INBOX".into(),
                     delimiter: Some("/".into()),
                     special_use: None,
+                    special_use_from_attributes: false,
                     local_id: "inbox".into(),
                     selectable: true,
                 },
@@ -6419,6 +6751,7 @@ mod tests {
                     display_name: "專案/曜星".into(),
                     delimiter: Some("/".into()),
                     special_use: None,
+                    special_use_from_attributes: false,
                     local_id: "imap:專案/曜星".into(),
                     selectable: true,
                 },
@@ -6633,6 +6966,7 @@ mod tests {
                     display_name: "專案/曜星".into(),
                     delimiter: Some("/".into()),
                     special_use: None,
+                    special_use_from_attributes: false,
                     local_id: "imap:專案/曜星".into(),
                     selectable: true,
                 },
@@ -6641,6 +6975,7 @@ mod tests {
                     display_name: "INBOX".into(),
                     delimiter: Some("/".into()),
                     special_use: None,
+                    special_use_from_attributes: false,
                     local_id: "inbox".into(),
                     selectable: true,
                 },
@@ -8180,4 +8515,160 @@ mod tests {
         assert!(search.total >= search.threads.len());
     }
 
+    #[test]
+    fn bak_rotation_hardlinks_and_survives_next_persist() {
+        let (dir, store) = test_store();
+        let state = store.state.read().unwrap().clone();
+        store.persist(&state).unwrap();
+        let bak = dir.path().join("index.json.bak");
+        assert!(bak.exists());
+        let bak_before = fs::read(&bak).unwrap();
+        // Mutate + persist: .bak must keep the previous content even
+        // though it was a hardlink to the old index inode.
+        let mut next = state.clone();
+        next.emails.truncate(1);
+        // Avoid the collapse guard keeping the old bak: use a state
+        // with a similar count but different content.
+        let mut next = state.clone();
+        next.emails[0].subject = "changed subject for bak test".into();
+        store.persist(&next).unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), bak_before);
+        assert!(fs::read_to_string(dir.path().join("index.json"))
+            .unwrap()
+            .contains("changed subject for bak test"));
+        let _ = next.emails.len();
+    }
+
+    #[test]
+    fn label_merge_and_placeholder_adoption_after_rebuild() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        // Simulate rebuild: placeholder def (name == id) mounted, plus
+        // a same-name duplicate pair.
+        {
+            let mut state = store.state.write().unwrap();
+            state.labels = Some(vec![
+                LabelDef { id: "lbl-placeholder".into(), name: "lbl-placeholder".into(), color: "#1E5B48".into() },
+                LabelDef { id: "lbl-dup-a".into(), name: "重複".into(), color: "#111111".into() },
+                LabelDef { id: "lbl-dup-b".into(), name: "重複".into(), color: "#222222".into() },
+            ]);
+            let email = state.emails.iter_mut().find(|e| e.id == id).unwrap();
+            email.labels = vec!["lbl-placeholder".into(), "lbl-dup-a".into(), "lbl-dup-b".into()];
+        }
+        let entries = vec![ServerFlagEntry {
+            email_id: id.clone(),
+            seen: true,
+            flagged: false,
+            keywords: vec![encode_label_keyword("客戶報價", "#FF0000")],
+        }];
+        store.apply_server_flags(&entries, false).unwrap();
+        let boot = store.bootstrap();
+        let adopted = boot.labels.iter().find(|l| l.name == "客戶報價").expect("adopted label");
+        assert_eq!(adopted.id, "lbl-placeholder", "placeholder adopted, not duplicated");
+        assert_eq!(adopted.color, "#FF0000");
+        assert_eq!(boot.labels.iter().filter(|l| l.name == "重複").count(), 1, "same-name merged");
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(email.labels.iter().filter(|l| *l == "lbl-placeholder").count(), 1);
+        assert_eq!(email.labels.len(), 2, "mounted once per label: {:?}", email.labels);
+    }
+
+    #[test]
+    fn reconcile_fixes_stale_mirror_and_counts_it() {
+        let (_dir, store) = test_store();
+        store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
+        let id = format!("m-{}", short_hash("multi-1@example.com"));
+        // Stale mirror pointing at a vanished copy; locations correct.
+        {
+            let mut state = store.state.write().unwrap();
+            let email = state.emails.iter_mut().find(|e| e.id == id).unwrap();
+            email.imap_uid = Some(999);
+            email.imap_folder = Some("[Gmail]/Trash".into());
+        }
+        let present: HashSet<u32> = [10].into_iter().collect();
+        let changed = store.reconcile_folder("INBOX", &present, Some(7)).unwrap();
+        assert_eq!(changed, 1, "mirror-only fix must be counted");
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(email.imap_uid, Some(10));
+        assert_eq!(email.imap_folder.as_deref(), Some("INBOX"));
+        // Second reconcile: nothing stale, honest zero.
+        assert_eq!(store.reconcile_folder("INBOX", &present, Some(7)).unwrap(), 0);
+    }
+
+    #[test]
+    fn stale_upload_cleanup_keeps_referenced() {
+        let (_dir, store) = test_store();
+        let orphan = store.store_upload(Some("orphan.txt"), Some("text/plain"), b"orphan".to_vec()).unwrap();
+        let kept = store.store_upload(Some("kept.txt"), Some("text/plain"), b"kept".to_vec()).unwrap();
+        // Reference `kept` from a draft body.
+        store
+            .save_draft(DraftRequest {
+                id: None,
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: "draft".into(),
+                body_md: format!("![x](/api/uploads/{})", kept.id),
+                reply_to_thread_id: None,
+                attachment_ids: Some(vec![kept.id.clone()]),
+            })
+            .unwrap();
+        let removed = store.cleanup_stale_uploads(std::time::Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(store.upload(&orphan.id).is_err());
+        assert!(store.upload(&kept.id).is_ok(), "referenced upload kept");
+    }
+
+    #[test]
+    fn settings_missing_with_existing_vault_warns() {
+        let (dir, store) = test_store();
+        drop(store);
+        fs::remove_file(dir.path().join("settings.json")).ok();
+        // Seed path may not write settings.json; create the condition
+        // explicitly: index exists, settings absent.
+        assert!(dir.path().join("index.json").exists());
+        let reopened = Store::open(dir.path(), None, true).unwrap();
+        let health = reopened.vault_health();
+        assert!(health.settings_missing);
+        assert!(health.warnings.iter().any(|w| w.contains("settings.json")));
+    }
+
+    /// Manual benchmark (not part of the suite): 20k-mail persist /
+    /// bootstrap / heal timings. Run with `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_persist_bootstrap_heal_20k() {
+        let (_dir, store) = test_store();
+        {
+            let mut state = store.state.write().unwrap();
+            let template = state.emails[0].clone();
+            state.emails.clear();
+            for i in 0..20_000 {
+                let mut email = template.clone();
+                email.id = format!("m-bench-{i}");
+                email.thread_id = format!("t-bench-{i}");
+                email.folder = "inbox".into();
+                email.subject = format!("Bench {i}");
+                email.body_md = "x".repeat(2048);
+                email.attachments = vec![];
+                state.emails.push(email);
+            }
+        }
+        let state = store.state.read().unwrap().clone();
+        let t = std::time::Instant::now();
+        store.persist(&state).unwrap();
+        eprintln!("BENCH persist_first_ms={}", t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        store.persist(&state).unwrap();
+        eprintln!("BENCH persist_ms={}", t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let _ = store.bootstrap();
+        eprintln!("BENCH bootstrap_ms={}", t.elapsed().as_millis());
+        // Heal: no .md files exist for bench mail yet.
+        let t = std::time::Instant::now();
+        let healed = store.heal_markdown_files().unwrap();
+        eprintln!("BENCH heal_ms={} healed={healed}", t.elapsed().as_millis());
+        let index_len = fs::metadata(&store.index_path).unwrap().len();
+        eprintln!("BENCH index_bytes={index_len}");
+    }
 }

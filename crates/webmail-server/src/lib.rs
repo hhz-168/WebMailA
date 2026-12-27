@@ -19,7 +19,7 @@ use webmail_core::mailio;
 use webmail_core::media::render_media;
 use webmail_core::mailio::{RawEml, RawEmlError};
 use webmail_core::model::{
-    Attachment, Bootstrap, Email, FolderCreateRequest, FolderDeleteRequest, FolderOpResult,
+    Attachment, Email, FolderCreateRequest, FolderDeleteRequest, FolderOpResult,
     FolderRenameRequest, LabelInfo, LabelRequest, MoveToFolderRequest, ThreadDetail,
 };
 use webmail_core::office::{OfficeError, OnlyOfficeConfig};
@@ -641,8 +641,29 @@ async fn rebuild_index(
     }
 }
 
-async fn bootstrap(State(state): State<AppState>) -> Json<Bootstrap> {
-    Json(state.store.bootstrap())
+/// Run a synchronous store operation on the blocking pool. Bootstrap /
+/// list / bulk over a 20k mailbox take hundreds of ms (persist fsync
+/// included); running them on async workers stalls every other
+/// request (health, sync status) behind them. Lock semantics are
+/// unchanged — the store's own RwLock still serializes writers; this
+/// only moves the wait off the async runtime.
+async fn run_store_blocking<T, F>(state: &AppState, f: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+{
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || f(&store)).await {
+        Ok(result) => result,
+        Err(err) => Err(StoreError::Invalid(format!("背景工作失敗：{err}"))),
+    }
+}
+
+async fn bootstrap(State(state): State<AppState>) -> Response {
+    match run_store_blocking(&state, |store| Ok(store.bootstrap())).await {
+        Ok(boot) => Json(boot).into_response(),
+        Err(err) => store_error_response(err),
+    }
 }
 
 /// With `limit`/`cursor`/`offset` present, returns a ThreadPage
@@ -734,12 +755,15 @@ async fn delete_label(State(state): State<AppState>, ApiPath(id): ApiPath<String
 
 async fn list_threads(State(state): State<AppState>, ApiQuery(query): ApiQuery<ThreadQuery>) -> Response {
     if query.limit.is_some() || query.cursor.is_some() || query.offset.is_some() {
-        match state.store.list_threads_page(&query) {
+        match run_store_blocking(&state, move |store| store.list_threads_page(&query)).await {
             Ok(page) => Json(page).into_response(),
             Err(err) => store_error_response(err),
         }
     } else {
-        Json(state.store.list_threads(&query)).into_response()
+        match run_store_blocking(&state, move |store| Ok(store.list_threads(&query))).await {
+            Ok(threads) => Json(threads).into_response(),
+            Err(err) => store_error_response(err),
+        }
     }
 }
 
@@ -747,7 +771,7 @@ async fn list_threads(State(state): State<AppState>, ApiQuery(query): ApiQuery<T
 /// by the query is excluded by the core and reported in `errors`
 /// (never mutated local-only).
 async fn bulk_query(State(state): State<AppState>, ApiJson(req): ApiJson<BulkQueryRequest>) -> Response {
-    match state.store.bulk_query(req) {
+    match run_store_blocking(&state, move |store| store.bulk_query(req)).await {
         Ok(mut result) => {
             if let Some(message) = flush_flag_ops(&state).await {
                 result.errors.push(message);
@@ -759,7 +783,7 @@ async fn bulk_query(State(state): State<AppState>, ApiJson(req): ApiJson<BulkQue
 }
 
 async fn get_thread(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
-    match state.store.get_thread(&id) {
+    match run_store_blocking(&state, move |store| store.get_thread(&id)).await {
         Ok(detail) => Json::<ThreadDetail>(detail).into_response(),
         Err(err) => store_error_response(err),
     }
@@ -775,6 +799,27 @@ struct ServerMoveBatch {
     /// Per-message refusals decided on the fresh read inside the lock
     /// (previous-account mail, ids that vanished while waiting).
     errors: Vec<String>,
+}
+
+/// Does a recorded server location belong to local view `view`?
+/// Uses discovered defs when available, else the conventional-name
+/// guess (Archive -> archive), so idempotence checks work before the
+/// first folder discovery too.
+fn location_matches_view(
+    loc_folder: &str,
+    view: &str,
+    defs: &[webmail_core::model::ServerFolderDef],
+) -> bool {
+    if let Some(def) = defs
+        .iter()
+        .find(|d| webmail_core::model::folder_names_equal(&d.name, loc_folder))
+    {
+        return def.local_id == view;
+    }
+    webmail_core::model::local_folder_id(
+        loc_folder,
+        mailio::guess_special_use(loc_folder, None),
+    ) == view
 }
 
 /// Run server moves for `ids` under the exclusive sync lock.
@@ -839,13 +884,20 @@ async fn execute_server_moves(
                 } else {
                     target.clone()
                 };
+                // Idempotent only when the local view is ALREADY the
+                // target and a server copy really lives there. Mail
+                // viewed from INBOX that also has a copy in the target
+                // (Gmail INBOX + All Mail) is NOT done: the move must
+                // still remove the INBOX (source-view) copy on the
+                // server, which apply_server_moves does without
+                // creating a duplicate in the target. Counting it as
+                // moved here was a fake success.
                 let already = item_target != "delete"
-                    && (email.folder == item_target
-                        || target_folder.as_ref().is_some_and(|folder| {
-                            email.imap_locations.iter().any(|loc| {
-                                webmail_core::model::folder_names_equal(&loc.folder, folder)
-                            })
-                        }));
+                    && email.folder == item_target
+                    && email
+                        .imap_locations
+                        .iter()
+                        .any(|loc| location_matches_view(&loc.folder, &item_target, &defs));
                 if already {
                     batch.already_in_target.push(email.id.clone());
                     continue;
@@ -955,11 +1007,12 @@ async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>)
         && settings.imap_configured()
         && !settings.password.is_empty();
     if !server_sync {
-        return match state.store.bulk(BulkRequest {
+        let bulk_req = BulkRequest {
             ids: allowed_ids,
             action: req.action.clone(),
             label: req.label.clone(),
-        }) {
+        };
+        return match run_store_blocking(&state, move |store| store.bulk(bulk_req)).await {
             Ok(mut result) => {
                 result.errors.extend(foreign_errors);
                 // Read/star/label changes write back to the server
@@ -1016,11 +1069,12 @@ async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>)
         }
     }
     if !local_ids.is_empty() {
-        match state.store.bulk(BulkRequest {
+        let bulk_req = BulkRequest {
             ids: local_ids,
             action: req.action.clone(),
             label: req.label.clone(),
-        }) {
+        };
+        match run_store_blocking(&state, move |store| store.bulk(bulk_req)).await {
             Ok(local) => {
                 result.updated += local.updated;
                 result.deleted.extend(local.deleted);
@@ -1606,17 +1660,18 @@ async fn move_to_folder(
     };
     result.errors.extend(missing);
     result.errors.extend(foreign_errors);
-    // Already in the target folder: idempotent success without touching
-    // the server (a concurrent request may have moved it first). The
-    // batch helper re-checks this on fresh state inside the lock for
-    // mail that moves while this request waits.
+    // Already viewed from the target folder AND holding a server copy
+    // there: idempotent success without touching the server (a
+    // concurrent request may have moved it first). Mail viewed from
+    // another folder that merely also has a target copy (INBOX + All
+    // Mail) still goes through the server move, which removes only
+    // the source-view copy. The batch helper re-checks this on fresh
+    // state inside the lock for mail that moves while waiting.
     let (already, synced): (Vec<_>, Vec<_>) = synced.into_iter().partition(|e| {
         e.folder == target_local_id
-            || target_def.as_ref().is_some_and(|def| {
-                e.imap_locations
-                    .iter()
-                    .any(|loc| webmail_core::model::folder_names_equal(&loc.folder, &def.name))
-            })
+            && e.imap_locations
+                .iter()
+                .any(|loc| location_matches_view(&loc.folder, &target_local_id, &defs))
     });
     result.updated += already.len();
     result.server_moved += already.len();
@@ -1632,11 +1687,12 @@ async fn move_to_folder(
         match local_action {
             Some(action) => {
                 let ids: Vec<String> = local.iter().map(|e| e.id.clone()).collect();
-                match state.store.bulk(BulkRequest {
+                let bulk_req = BulkRequest {
                     ids,
                     action: action.to_string(),
                     label: None,
-                }) {
+                };
+                match run_store_blocking(&state, move |store| store.bulk(bulk_req)).await {
                     Ok(local_result) => result.updated += local_result.updated,
                     Err(err) => result.errors.push(err.to_string()),
                 }
@@ -2961,6 +3017,7 @@ mod tests {
         let def = |name: &str| webmail_core::model::ServerFolderDef {
             name: name.into(), display_name: name.into(),
             delimiter: Some("/".into()), special_use: None,
+            special_use_from_attributes: false,
             local_id: format!("imap:{name}"), selectable: true,
         };
         state.store.save_server_folders(vec![def("Foo"), def("foo")]).unwrap();

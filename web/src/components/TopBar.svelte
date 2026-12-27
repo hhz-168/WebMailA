@@ -132,15 +132,21 @@
 
   <div class="topbar-right">
     <div class="status-group">
-      <span
+      <button
+        type="button"
         class="status-pill sync-pill"
         class:offline={syncUi.kind === 'offline'}
         class:sync-error={syncUi.kind === 'error'}
         class:syncing={syncUi.kind === 'syncing'}
-        title={syncUi.detail || appInfo.vaultDir}
+        title={syncUi.kind === 'error'
+          ? `${syncUi.detail}（點擊開啟帳號設定檢查伺服器/密碼）`
+          : syncUi.detail || appInfo.vaultDir}
         role="status"
         aria-live="polite"
         data-sync-kind={syncUi.kind}
+        onclick={() => {
+          if (syncUi.kind === 'error') onOpenSettings()
+        }}
       >
         {#if syncUi.kind === 'offline' || syncUi.kind === 'error'}
           <CircleAlert size={13} />
@@ -150,7 +156,7 @@
           <CheckCircle2 size={13} />
         {/if}
         {syncUi.label}
-      </span>
+      </button>
       <span
         class="status-pill office-pill"
         class:is-on={appInfo.onlyofficeEnabled}

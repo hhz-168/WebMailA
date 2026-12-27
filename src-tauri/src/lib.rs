@@ -12,6 +12,7 @@ use webmail_server::EmbeddedServer;
 
 struct BackendState {
     base_url: String,
+    data_dir: String,
     _server: EmbeddedServer,
 }
 
@@ -26,14 +27,12 @@ fn api_base(state: State<'_, BackendState>) -> String {
 fn desktop_info(state: State<'_, BackendState>) -> serde_json::Value {
     serde_json::json!({
         "apiBase": state.base_url,
+        "version": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "dataDir": data_dir_hint(),
+        // The actual directory in use, not a placeholder hint.
+        "dataDir": state.data_dir,
     })
-}
-
-fn data_dir_hint() -> String {
-    std::env::var("WEBMAIL_DATA_DIR").unwrap_or_else(|_| "(Tauri app data directory)/WebMailA".to_string())
 }
 
 /// Open an http(s) URL in the user's default browser. Used for OnlyOffice editing tabs and
@@ -49,8 +48,13 @@ fn open_external(url: String) -> Result<(), String> {
         return Err("連結包含不允許的字元".to_string());
     }
 
+    // Not `cmd /C start`: cmd re-parses the URL, so `&` in a query
+    // string (OnlyOffice links) truncates it and can inject commands.
+    // rundll32 receives the URL as one argument.
     #[cfg(target_os = "windows")]
-    let result = Command::new("cmd").args(["/C", "start", "", trimmed]).spawn();
+    let result = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", trimmed])
+        .spawn();
     #[cfg(target_os = "macos")]
     let result = Command::new("open").arg(trimmed).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -62,6 +66,15 @@ fn open_external(url: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Second launch focuses the existing window instead of opening
+        // a second process that dies on the data-directory lock.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .setup(|app| {
             // Desktop data lives in the OS app-data directory unless explicitly overridden.
             // `WEBMAIL_DATA_DIR` is handy for development and automated tests.
@@ -80,10 +93,12 @@ pub fn run() {
             }
             eprintln!("[webmaila] vault data dir: {}", data_dir.display());
 
+            let data_dir_display = data_dir.display().to_string();
             let server = tauri::async_runtime::block_on(async move { webmail_server::start_embedded(data_dir).await })?;
             eprintln!("[webmaila] embedded API: {}", server.base_url);
             app.manage(BackendState {
                 base_url: server.base_url.clone(),
+                data_dir: data_dir_display,
                 _server: server,
             });
             Ok(())

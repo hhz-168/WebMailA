@@ -273,6 +273,13 @@ pub struct ServerFolderDef {
     /// attribute, or guessed from a conventional name when unsupported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub special_use: Option<String>,
+    /// True when `special_use` came from a real RFC 6154 LIST attribute
+    /// (not a name guess). Attribute folders win special-use conflicts
+    /// against guessed ones (e.g. `Deleted Items \Trash` beats a
+    /// guessed `[Gmail]/Trash`). Old indexes default to false and are
+    /// refreshed on the next discovery/sync.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub special_use_from_attributes: bool,
     /// Local view id this folder maps to: inbox/sent/drafts/archive/junk/
     /// trash, or `imap:<server name>` for custom folders.
     #[serde(default)]
@@ -838,6 +845,11 @@ pub struct VaultHealth {
     /// was missing/corrupt/empty.
     #[serde(default)]
     pub index_from_backup: bool,
+    /// settings.json was missing at startup while an index/vault
+    /// existed: the app is running on default (demo) account settings
+    /// and will not sync until the user re-enters them. Never silent.
+    #[serde(default)]
+    pub settings_missing: bool,
     /// Human-readable warning lines (empty when healthy).
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -846,6 +858,12 @@ pub struct VaultHealth {
 impl VaultHealth {
     pub fn refresh_warnings(&mut self) {
         let mut warnings = Vec::new();
+        if self.settings_missing {
+            warnings.push(
+                "找不到 settings.json，已用預設帳號設定啟動（不會同步）；郵件庫資料還在，請到「帳號與 IMAP/SMTP 設定」重新填寫，或還原 settings.json 後重新啟動"
+                    .to_string(),
+            );
+        }
         if self.index_from_backup {
             warnings.push(
                 "index.json 無法使用，已用備份 index.json.bak 載入；最近的變更可能遺失，請檢查 data 目錄"

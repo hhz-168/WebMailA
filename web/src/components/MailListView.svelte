@@ -75,6 +75,9 @@
     onCategoryChange: (category: CategoryFilter) => void
     onClearFilters: () => void
     onCompose: () => void
+    /** False on first run (no IMAP account yet): empty inbox guides setup. */
+    imapConfigured?: boolean
+    onOpenSettings?: () => void
     busy?: boolean
   }
 
@@ -106,6 +109,8 @@
     onCategoryChange,
     onClearFilters,
     onCompose,
+    imapConfigured = true,
+    onOpenSettings,
     busy = false
   }: Props = $props()
 
@@ -662,6 +667,8 @@
             目前的篩選條件沒有符合的對話，換個條件或清除篩選再看看。
           {:else if folder === 'drafts'}
             按「新增郵件」開始撰寫，草稿會自動以 Markdown 儲存在郵件庫裡。
+          {:else if folder === 'inbox' && !imapConfigured}
+            還沒有設定郵件帳號。填寫 IMAP/SMTP 後，伺服器上的郵件會同步進來並以 Markdown 儲存在郵件庫裡；也可以先匯入 .eml 檔案。
           {:else}
             這個資料夾目前是空的。新郵件進來時，會立刻出現在這裡。
           {/if}
@@ -671,6 +678,12 @@
             <button type="button" class="btn btn-primary" onclick={onClearFilters}>
               <Search size={15} />
               清除搜尋與篩選
+            </button>
+          {/if}
+          {#if folder === 'inbox' && !imapConfigured && onOpenSettings}
+            <button type="button" class="btn btn-primary" onclick={onOpenSettings}>
+              <Inbox size={15} />
+              設定郵件帳號
             </button>
           {/if}
           <button type="button" class="btn btn-soft" onclick={onCompose}>
