@@ -96,3 +96,17 @@ describe.skipIf(typeof document === 'undefined')('renderMarkdown remote image bl
     expect(html).not.toContain('data-remote-src')
   })
 })
+
+describe.skipIf(typeof document === 'undefined')('renderMarkdown tables (DOM)', () => {
+  it('drops the all-empty header row of key/value tables', () => {
+    const html = renderMarkdown('|  |  |\n| --- | --- |\n| 客戶名稱：範例 | 系統通知時間：2026-12-23 |')
+    expect(html).not.toContain('<thead>')
+    expect(html).toContain('客戶名稱：範例')
+    expect(html).toContain('md-table-wrap')
+  })
+  it('keeps a real header row', () => {
+    const html = renderMarkdown('| 項目 | 金額 |\n| --- | --- |\n| 午餐 | 120 |')
+    expect(html).toContain('<thead>')
+    expect(html).toContain('項目')
+  })
+})

@@ -217,6 +217,7 @@ impl SeedCtx {
                 size,
                 kind: kind.to_string(),
                 office,
+                content_id: None,
             });
         }
         let snippet = spec.snippet.unwrap_or_else(|| {
@@ -257,6 +258,7 @@ impl SeedCtx {
             calendar: None,
             auth: None,
             body_md: spec.body,
+            has_html: false,
             body_loaded: true,
         });
     }

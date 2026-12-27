@@ -880,6 +880,47 @@ fn extract_md_body_str(text: &str) -> Option<&str> {
     None
 }
 
+impl crate::oauth::TokenPersister for Store {
+    /// Atomic rotation write-back from the token manager. Only applies
+    /// when the stored account still matches (email + client ID + OAuth
+    /// mode); a refresh that raced an account switch/disconnect is
+    /// dropped instead of resurrecting the old account's tokens.
+    fn persist_oauth_tokens(
+        &self,
+        email: &str,
+        client_id: &str,
+        tokens: &crate::oauth::OAuthTokens,
+        needs_relogin: bool,
+    ) {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = self.settings();
+        if !next.is_microsoft_oauth()
+            || !next.email.trim().eq_ignore_ascii_case(email.trim())
+            || next.microsoft_client_id.trim() != client_id.trim()
+        {
+            return;
+        }
+        let presence_changed = next.microsoft_refresh_token.is_empty()
+            != tokens.refresh_token.is_empty()
+            || next.microsoft_needs_relogin != needs_relogin;
+        next.microsoft_access_token = tokens.access_token.clone();
+        next.microsoft_refresh_token = tokens.refresh_token.clone();
+        next.microsoft_access_token_expires_at = tokens.expires_at;
+        if let Some(account) = &tokens.account_email {
+            next.microsoft_account_email = account.clone();
+        }
+        if needs_relogin {
+            next.clear_microsoft_tokens();
+        }
+        next.microsoft_needs_relogin = needs_relogin;
+        // Pure rotation does not bump versions (no watcher respawn);
+        // losing/gaining the grant does, so IDLE stops/starts.
+        if let Err(err) = self.persist_settings_inner(&next, presence_changed) {
+            eprintln!("[webmaila] 警告：Microsoft token 輪替寫入 settings.json 失敗：{err}");
+        }
+    }
+}
+
 /// Load `settings.json`. A missing file means first run (defaults). A file
 /// that exists but does not parse is NEVER silently replaced by defaults
 /// (that would wipe the stored password/hosts on the next save): it is
@@ -921,6 +962,33 @@ fn load_settings_file(path: &Path) -> Result<AccountSettings, StoreError> {
             .unwrap_or_default();
         serde_json::from_value::<AccountSettings>(value).map(|mut settings| {
             settings.extra = extra;
+            // Microsoft tokens are DPAPI-encrypted at rest on Windows.
+            // A blob that cannot be decrypted (settings.json copied from
+            // another Windows user/machine, or a manual backup restored
+            // elsewhere) must not brick startup: clear the tokens and
+            // ask for a fresh Microsoft sign-in.
+            let mut undecryptable = false;
+            for field in [
+                &mut settings.microsoft_refresh_token,
+                &mut settings.microsoft_access_token,
+            ] {
+                if !field.is_empty() {
+                    match crate::oauth::unprotect_secret(field) {
+                        Ok(plain) => *field = plain,
+                        Err(err) => {
+                            eprintln!(
+                                "[webmaila] 警告：Microsoft token 無法解密（{err}），已清除並需要重新登入 Microsoft"
+                            );
+                            undecryptable = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if undecryptable {
+                settings.clear_microsoft_tokens();
+                settings.microsoft_needs_relogin = true;
+            }
             settings
         })
     });
@@ -1062,6 +1130,7 @@ fn parse_vault_markdown(path: &Path, text: &str) -> Option<Email> {
                 size: 0,
                 kind: String::new(),
                 office: false,
+                content_id: None,
             });
             if let Some((key, value)) = stripped.split_once(": ") {
                 apply_attachment_field(current.as_mut().unwrap(), key, value);
@@ -1183,7 +1252,8 @@ fn parse_vault_markdown(path: &Path, text: &str) -> Option<Email> {
             .and_then(|raw| serde_json::from_str(raw).ok()),
         auth: fields.get("auth").and_then(|raw| serde_json::from_str(raw).ok()),
         body_md,
-        body_loaded: true,
+        has_html: false,
+            body_loaded: true,
     })
 }
 
@@ -1197,6 +1267,7 @@ fn apply_attachment_field(att: &mut Attachment, key: &str, value: &str) {
         "size" => att.size = value.trim().parse().unwrap_or(0),
         "kind" => att.kind = string_value,
         "office" => att.office = value.trim() == "true",
+        "content_id" => att.content_id = Some(string_value).filter(|v| !v.is_empty()),
         _ => {}
     }
 }
@@ -2141,7 +2212,29 @@ impl Store {
     }
 
     fn persist_settings(&self, next: &AccountSettings) -> Result<(), StoreError> {
-        let bytes = splice_extra_fields(serde_json::to_vec_pretty(next)?, &next.extra);
+        self.persist_settings_inner(next, true)
+    }
+
+    /// `bump_version=false` for pure OAuth token rotation: the account
+    /// did not change, so the IDLE supervisor must not respawn watchers
+    /// and the UI must not refetch on every hourly refresh.
+    fn persist_settings_inner(
+        &self,
+        next: &AccountSettings,
+        bump_version: bool,
+    ) -> Result<(), StoreError> {
+        // Encrypt Microsoft tokens at rest (DPAPI on Windows); the
+        // in-memory settings keep the plain values. Any copy or manual
+        // backup of settings.json therefore carries only the encrypted
+        // blob on Windows (useless to another user/machine); on other
+        // platforms tokens are plain text like the password, so treat
+        // settings.json copies as secrets.
+        let mut at_rest = next.clone();
+        at_rest.microsoft_refresh_token =
+            crate::oauth::protect_secret(&at_rest.microsoft_refresh_token);
+        at_rest.microsoft_access_token =
+            crate::oauth::protect_secret(&at_rest.microsoft_access_token);
+        let bytes = splice_extra_fields(serde_json::to_vec_pretty(&at_rest)?, &next.extra);
         write_atomic(&self.settings_path, &bytes)?;
         #[cfg(unix)]
         {
@@ -2149,9 +2242,48 @@ impl Store {
             let _ = fs::set_permissions(&self.settings_path, fs::Permissions::from_mode(0o600));
         }
         *self.settings.write().unwrap() = next.clone();
-        self.version.fetch_add(1, AtomicOrdering::Relaxed);
-        self.settings_version.fetch_add(1, AtomicOrdering::Relaxed);
+        if bump_version {
+            self.version.fetch_add(1, AtomicOrdering::Relaxed);
+            self.settings_version.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         Ok(())
+    }
+
+    /// Persist a completed Microsoft sign-in (candidate settings already
+    /// carry the verified account, hosts and tokens). Refuses when the
+    /// stored account changed underneath the browser flow.
+    pub fn save_microsoft_login(
+        &self,
+        candidate: &AccountSettings,
+    ) -> Result<PublicSettings, StoreError> {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.settings();
+        if !current.email.trim().eq_ignore_ascii_case(candidate.email.trim())
+            || current.microsoft_client_id.trim() != candidate.microsoft_client_id.trim()
+        {
+            return Err(StoreError::Conflict(
+                "帳號設定在 Microsoft 登入期間已變更，未儲存授權，請重新登入".to_string(),
+            ));
+        }
+        let mut next = candidate.clone();
+        next.extra = current.extra.clone();
+        next = next.normalized();
+        next.validate().map_err(StoreError::Invalid)?;
+        self.persist_settings(&next)?;
+        Ok(PublicSettings::from(&next))
+    }
+
+    /// Clear stored Microsoft tokens (disconnect). Local only: Microsoft
+    /// offers no token-revocation endpoint for personal accounts, so the
+    /// UI tells the user to also revoke consent on the Microsoft
+    /// account page.
+    pub fn clear_microsoft_tokens(&self) -> Result<PublicSettings, StoreError> {
+        let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = self.settings();
+        next.clear_microsoft_tokens();
+        next.microsoft_needs_relogin = false;
+        self.persist_settings(&next)?;
+        Ok(PublicSettings::from(&next))
     }
 
     /// Add a server folder (wire name) to the sync checklist. Returns true
@@ -2334,6 +2466,89 @@ impl Store {
         Ok(())
     }
 
+
+    /// Original-HTML sidecar: `vault/html/<id>.html`, beside the
+    /// `.md` body (index v2 keeps bodies out of the index; the HTML
+    /// likewise never enters the index or the `.md`). Chosen over
+    /// eml-refetch-only so the HTML view works offline / after the
+    /// server copy is gone, at the cost of one extra file per HTML
+    /// mail. Old mail without a sidecar backfills on first HTML
+    /// view via eml refetch (see server `email_html`).
+    fn html_path(&self, email_id: &str) -> PathBuf {
+        let file_id = if is_safe_path_id(email_id) {
+            email_id.to_string()
+        } else {
+            format!("id-{}", short_hash(email_id))
+        };
+        self.vault_dir.join("html").join(format!("{file_id}.html"))
+    }
+
+    fn write_html_sidecar(&self, email_id: &str, html: &str) -> Result<(), StoreError> {
+        let path = self.html_path(email_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Skip the rewrite when unchanged (merge re-imports).
+        if fs::read_to_string(&path).map(|cur| cur == html).unwrap_or(false) {
+            return Ok(());
+        }
+        write_atomic(&path, html.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn email_html(&self, email_id: &str) -> Option<String> {
+        fs::read_to_string(self.html_path(email_id)).ok().filter(|h| !h.trim().is_empty())
+    }
+
+    pub fn has_html_sidecar(&self, email_id: &str) -> bool {
+        self.html_path(email_id).exists()
+    }
+
+    /// Backfill from a re-fetched original (old mail imported
+    /// before HTML sidecars / CID rewriting existed): store the
+    /// HTML, fill attachment Content-IDs, and re-convert the
+    /// Markdown body so tables/images appear. Returns the new
+    /// body. Synced mail bodies are not user-editable, so
+    /// re-conversion cannot clobber edits; drafts never reach here.
+    pub fn backfill_html(&self, email_id: &str, msg: &IncomingMessage) -> Result<String, StoreError> {
+        if let Some(html) = &msg.body_html {
+            self.write_html_sidecar(email_id, html)?;
+        }
+        let mut state = self.state.write().unwrap();
+        let email = state
+            .emails
+            .iter_mut()
+            .find(|e| e.id == email_id)
+            .ok_or(StoreError::EmailNotFound)?;
+        for incoming in &msg.attachments {
+            if incoming.content_id.is_none() {
+                continue;
+            }
+            if let Some(att) = email
+                .attachments
+                .iter_mut()
+                .find(|a| a.name == incoming.name && a.size == incoming.bytes.len() as u64)
+            {
+                att.content_id = incoming.content_id.clone();
+            }
+        }
+        let cid_map: Vec<(String, String)> = email
+            .attachments
+            .iter()
+            .filter_map(|a| a.content_id.clone().map(|cid| (cid, a.id.clone())))
+            .collect();
+        let body = rewrite_cid_refs(msg.body_md.trim(), email_id, &cid_map);
+        email.body_md = body.clone();
+        email.body_loaded = true;
+        email.has_html = msg.body_html.is_some();
+        email.snippet = if body.is_empty() { "（無內文）".to_string() } else { make_snippet(&body) };
+        let snapshot = email.clone();
+        self.write_md(&snapshot)?;
+        strip_body(email);
+        self.persist_locked(&state)?;
+        Ok(body)
+    }
+
     fn attachment_path(&self, email: &Email, attachment: &Attachment) -> PathBuf {
         self.attachment_path_by_name(&email.id, &attachment.id, &attachment.name)
     }
@@ -2428,6 +2643,7 @@ impl Store {
         self.body_cache.write().unwrap().invalidate(&email.id);
         let md = self.md_path(email);
         let _ = fs::remove_file(md);
+        let _ = fs::remove_file(self.html_path(&email.id));
         let dir = self
             .vault_dir
             .join("attachments")
@@ -3202,6 +3418,7 @@ impl Store {
         // visible placeholder, not a failed thread read.
         for message in &mut messages {
             self.load_body_for_read(message);
+            message.has_html = self.has_html_sidecar(&message.id);
         }
         messages.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
         let subject = messages
@@ -3243,6 +3460,7 @@ impl Store {
                 .ok_or(StoreError::EmailNotFound)?
         };
         self.load_body_for_read(&mut email);
+        email.has_html = self.has_html_sidecar(&email.id);
         Ok(email)
     }
 
@@ -3460,6 +3678,7 @@ impl Store {
             calendar: Some(reply_invite),
             auth: None,
             body_md: body,
+            has_html: false,
             body_loaded: true,
         };
         Ok(PreparedSend {
@@ -3908,6 +4127,7 @@ impl Store {
                             size: info.size,
                             kind: info.kind,
                             office: info.office,
+                            content_id: None,
                         },
                         source,
                     ),
@@ -4047,6 +4267,7 @@ impl Store {
             calendar: None,
             auth: None,
             body_md: body,
+            has_html: false,
             body_loaded: true,
         };
 
@@ -4282,6 +4503,7 @@ impl Store {
             calendar: None,
             auth: None,
             body_md: body,
+            has_html: false,
             body_loaded: true,
         };
         let in_reply_to = target.as_ref().and_then(|t| t.message_id.clone());
@@ -4361,6 +4583,7 @@ impl Store {
             calendar: None,
             auth: None,
             body_md: body,
+            has_html: false,
             body_loaded: true,
         };
         Ok(PreparedSend { email, draft_id: None, in_reply_to: None })
@@ -5276,7 +5499,8 @@ impl Store {
         // side of a same-Message-ID collision.
         let mut existing = existing.clone();
         if self.load_body(&mut existing).is_err()
-            || existing.body_md.trim() != msg.body_md.trim()
+            || normalize_body_for_fingerprint(&existing.body_md)
+                != normalize_body_for_fingerprint(&msg.body_md)
         {
             return false;
         }
@@ -5422,6 +5646,45 @@ impl Store {
                     existing.auth = msg.auth.clone();
                     touched = true;
                 }
+                // Re-import of a known message (another folder, or
+                // a re-sync after a converter upgrade): refresh the
+                // HTML sidecar and re-convert the body so old mail
+                // gains tables/images without a duplicate copy.
+                if let Some(html) = &msg.body_html {
+                    self.write_html_sidecar(&existing.id.clone(), html)?;
+                    for incoming in &msg.attachments {
+                        if incoming.content_id.is_none() {
+                            continue;
+                        }
+                        if let Some(att) = existing
+                            .attachments
+                            .iter_mut()
+                            .find(|a| a.name == incoming.name && a.size == incoming.bytes.len() as u64)
+                        {
+                            if att.content_id != incoming.content_id {
+                                att.content_id = incoming.content_id.clone();
+                                touched = true;
+                            }
+                        }
+                    }
+                    let cid_map: Vec<(String, String)> = existing
+                        .attachments
+                        .iter()
+                        .filter_map(|a| a.content_id.clone().map(|cid| (cid, a.id.clone())))
+                        .collect();
+                    let new_body = rewrite_cid_refs(msg.body_md.trim(), &existing.id.clone(), &cid_map);
+                    let mut with_body = existing.clone();
+                    if self.load_body(&mut with_body).is_ok() && with_body.body_md.trim() != new_body {
+                        existing.body_md = new_body.clone();
+                        existing.body_loaded = true;
+                        existing.snippet = if new_body.is_empty() {
+                            "（無內文）".to_string()
+                        } else {
+                            make_snippet(&new_body)
+                        };
+                        touched = true;
+                    }
+                }
                 if touched {
                     self.write_md(existing)?;
                     changed = true;
@@ -5509,6 +5772,7 @@ impl Store {
                 calendar: msg.calendar.clone(),
                 auth: msg.auth.clone(),
                 body_md: body,
+            has_html: false,
             body_loaded: true,
             };
 
@@ -5558,6 +5822,7 @@ impl Store {
                     size: incoming_att.bytes.len() as u64,
                     kind,
                     office,
+                    content_id: incoming_att.content_id.clone(),
                 };
                 let path = self.attachment_path(&email, &attachment);
                 if let Some(parent) = path.parent() {
@@ -5567,6 +5832,20 @@ impl Store {
                 email.attachments.push(attachment);
             }
 
+            // Inline CID images: point the Markdown at the local
+            // attachment URL so the reader can actually load them.
+            let cid_map: Vec<(String, String)> = email
+                .attachments
+                .iter()
+                .filter_map(|a| a.content_id.clone().map(|cid| (cid, a.id.clone())))
+                .collect();
+            if !cid_map.is_empty() {
+                email.body_md = rewrite_cid_refs(&email.body_md, &email.id.clone(), &cid_map);
+            }
+            if let Some(html) = &msg.body_html {
+                self.write_html_sidecar(&email.id.clone(), html)?;
+                email.has_html = true;
+            }
             self.write_md(&email)?;
             strip_body(&mut email);
             state.emails.push(email);
@@ -5788,12 +6067,66 @@ fn upload_as_attachment(info: &UploadInfo) -> Attachment {
         size: info.size,
         kind: info.kind.clone(),
         office: info.office,
+        content_id: None,
     }
 }
 
 fn new_id(prefix: &str) -> String {
     let raw = Uuid::new_v4().simple().to_string();
     format!("{}-{}", prefix, &raw[..16])
+}
+
+
+/// Rewrite `![alt](cid:…)` references to the local attachment URL
+/// `/api/emails/{email}/attachments/{att}`. Unmatched CIDs stay
+/// as-is (the reader shows a visible placeholder for them).
+pub(crate) fn rewrite_cid_refs(body: &str, email_id: &str, cid_map: &[(String, String)]) -> String {
+    if cid_map.is_empty() || !body.to_ascii_lowercase().contains("](cid:") {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len());
+    let lower = body.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < body.len() {
+        if lower[i..].starts_with("](cid:") {
+            if let Some(close) = body[i + 6..].find(')') {
+                let cid = body[i + 6..i + 6 + close].trim().trim_start_matches('<').trim_end_matches('>');
+                if let Some((_, att_id)) = cid_map.iter().find(|(c, _)| c.eq_ignore_ascii_case(cid)) {
+                    out.push_str(&format!("](/api/emails/{email_id}/attachments/{att_id})"));
+                    i += 6 + close + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = body[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&body[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Fingerprint comparison must not treat the same message as
+/// different merely because one copy's inline images were already
+/// rewritten from `cid:` to local attachment URLs (or the
+/// converter version changed the image URL form).
+fn normalize_body_for_fingerprint(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body.trim();
+    while let Some(pos) = rest.find("](") {
+        out.push_str(&rest[..pos + 2]);
+        match rest[pos + 2..].find(')') {
+            Some(close) => {
+                out.push(')');
+                rest = &rest[pos + 2 + close + 1..];
+            }
+            None => {
+                rest = &rest[pos + 2..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn short_hash(input: &str) -> String {
@@ -7370,6 +7703,7 @@ mod tests {
             starred: false,
             keywords: vec![],
             body_md: "body".to_string(),
+            body_html: None,
             attachments: vec![],
             imap_uid: Some(uid),
             uid_validity: Some(7),
@@ -7381,6 +7715,47 @@ mod tests {
             warnings: vec![],
             local_only: false,
         }
+    }
+
+    #[test]
+    fn import_rewrites_cid_and_stores_html_sidecar() {
+        let (_dir, store) = test_store();
+        let mut msg = incoming("INBOX", "inbox", 42);
+        msg.body_md = "![標誌](cid:logo@bank)\n\n| 項目 | 內容 |\n| --- | --- |\n| 金額 | 100 |".to_string();
+        msg.body_html = Some("<table><tr><td><img src=\"cid:logo@bank\"></td></tr></table>".to_string());
+        msg.attachments = vec![crate::mailio::IncomingAttachment {
+            name: "logo.png".to_string(),
+            mime: "image/png".to_string(),
+            bytes: vec![1, 2, 3],
+            content_id: Some("logo@bank".to_string()),
+        }];
+        assert_eq!(store.import_incoming(vec![msg]).unwrap().added, 1);
+        let state = store.state.read().unwrap();
+        let email = state.emails.iter().find(|e| e.message_id.as_deref() == Some("multi-1@example.com")).unwrap().clone();
+        drop(state);
+        let att_id = email.attachments[0].id.clone();
+        assert_eq!(email.attachments[0].content_id.as_deref(), Some("logo@bank"));
+        let loaded = store.email_by_id(&email.id).unwrap();
+        assert!(loaded.has_html);
+        assert!(
+            loaded.body_md.contains(&format!("/api/emails/{}/attachments/{att_id}", email.id)),
+            "{}",
+            loaded.body_md
+        );
+        assert!(!loaded.body_md.contains("cid:"));
+        assert!(store.email_html(&email.id).unwrap().contains("cid:logo@bank"));
+        // Old-mail backfill path re-converts + rewrites again.
+        let mut again = incoming("INBOX", "inbox", 42);
+        again.body_md = "![標誌](cid:logo@bank)".to_string();
+        again.body_html = Some("<p>html</p>".to_string());
+        again.attachments = vec![crate::mailio::IncomingAttachment {
+            name: "logo.png".to_string(),
+            mime: "image/png".to_string(),
+            bytes: vec![1, 2, 3],
+            content_id: Some("logo@bank".to_string()),
+        }];
+        let body = store.backfill_html(&email.id, &again).unwrap();
+        assert!(body.contains("/api/emails/"), "{body}");
     }
 
     #[test]
@@ -7849,6 +8224,7 @@ mod tests {
             size: 3,
             kind: "pdf".into(),
             office: false,
+            content_id: None,
         }];
         let err = store.outgoing_attachments(&email).unwrap_err().to_string();
         assert!(err.contains("gone.pdf"), "{err}");

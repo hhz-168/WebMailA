@@ -112,16 +112,35 @@ export function renderMarkdown(
     img.setAttribute('loading', 'lazy')
     img.setAttribute('decoding', 'async')
     img.setAttribute('draggable', 'false')
-    if (blockRemote && isRemoteImageUrl(img.getAttribute('src') ?? '', getApiBase())) {
+    if (/^cid:/i.test(src)) {
+      // Unmatched CID (attachment missing / old mail): visible
+      // placeholder instead of a broken-image icon.
+      img.setAttribute('data-cid-src', src)
+      img.removeAttribute('src')
+      img.setAttribute('class', 'remote-img-blocked cid-img-missing')
+      if (!img.getAttribute('alt')) img.setAttribute('alt', '圖片')
+      img.setAttribute('title', '內嵌圖片找不到對應附件')
+    } else if (blockRemote && isRemoteImageUrl(img.getAttribute('src') ?? '', getApiBase())) {
       img.setAttribute('data-remote-src', src)
       img.removeAttribute('src')
       img.setAttribute('class', 'remote-img-blocked')
-      img.setAttribute('title', '遠端圖片已封鎖，點上方「載入遠端圖片」顯示')
+      if (!img.getAttribute('alt')) img.setAttribute('alt', '遠端圖片已封鎖，點擊載入')
+      img.setAttribute('title', '遠端圖片已封鎖，點擊圖片或上方按鈕載入')
     } else if (lazy) {
       img.setAttribute('data-src', src)
       img.removeAttribute('src')
     } else {
       img.setAttribute('src', src)
+    }
+  })
+
+  // Mark lone-image paragraphs (banner/illustration) as blocks.
+  // CSS :only-child ignores text nodes, so an inline icon next to
+  // text would wrongly become a full-width block placeholder.
+  tpl.content.querySelectorAll('p').forEach((p) => {
+    const imgs = p.querySelectorAll('img')
+    if (imgs.length === 1 && !(p.textContent ?? '').trim()) {
+      imgs[0].classList.add('md-img-block')
     }
   })
 
@@ -136,6 +155,16 @@ export function renderMarkdown(
   })
 
   tpl.content.querySelectorAll('table').forEach((table) => {
+    // Key/value tables converted without a header row carry an
+    // all-empty <thead> (GFM requires one); it rendered as a
+    // mysterious blank strip above the data. Drop it.
+    const thead = table.querySelector('thead')
+    if (
+      thead &&
+      [...thead.querySelectorAll('th')].every((th) => !(th.textContent ?? '').trim())
+    ) {
+      thead.remove()
+    }
     if (table.parentElement?.classList.contains('md-table-wrap')) return
     const wrap = document.createElement('div')
     wrap.className = 'md-table-wrap'

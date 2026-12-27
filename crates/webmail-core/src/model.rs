@@ -108,6 +108,12 @@ pub struct Attachment {
     pub kind: String,
     #[serde(default)]
     pub office: bool,
+    /// MIME Content-ID for inline parts referenced as `cid:` from
+    /// the HTML body; lets import rewrite those references to this
+    /// attachment's local URL. `None` for ordinary file attachments
+    /// and mail imported before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
 }
 
 /// Response returned after an attachment / inline image is uploaded while composing.
@@ -639,6 +645,12 @@ pub struct Email {
     /// DKIM/SPF/DMARC evidence recorded at sync time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthResults>,
+    /// True when the original HTML body is stored beside the vault
+    /// `.md` (vault/html/<id>.html) and the reader can offer the
+    /// original-HTML view. Transient: derived from the sidecar
+    /// file's existence on read, never written to the index.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_html: bool,
     #[serde(default)]
     pub body_md: String,
     /// False when `body_md` is NOT loaded: since index v2 the body

@@ -146,10 +146,13 @@ fn mailto_email(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
+            // .get(): "%a<multibyte>" would slice inside a character.
+            if let Some(hex) = v.get(i + 1..i + 3) {
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    i += 3;
+                    continue;
+                }
             }
         }
         out.push(bytes[i]);
@@ -728,6 +731,15 @@ RRULE:FREQ=WEEKLY;COUNT=4\r\n\
 STATUS:CONFIRMED\r\n\
 END:VEVENT\r\n\
 END:VCALENDAR\r\n";
+
+    #[test]
+    fn mailto_percent_decode_multibyte_does_not_panic() {
+        // "%a<multibyte>" used to slice inside the character.
+        for value in ["mailto:%a\u{e9}@example.com", "mailto:%\u{4e2d}x@example.com", "%zz@example.com"] {
+            let _ = mailto_email(value);
+        }
+        assert_eq!(mailto_email("mailto:a%40example.com"), "a@example.com");
+    }
 
     #[test]
     fn parses_invite_with_tzid_and_escapes() {

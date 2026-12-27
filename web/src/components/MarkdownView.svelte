@@ -28,6 +28,12 @@
     const target = event.target as HTMLElement | null
     if (!target) return
 
+    const blockedImg = target.closest<HTMLImageElement>('img[data-remote-src]')
+    if (blockedImg) {
+      loadedFor = resetKey
+      return
+    }
+
     const copyBtn = target.closest<HTMLButtonElement>('button[data-code-copy]')
     if (copyBtn) {
       const code = copyBtn.closest('pre')?.querySelector('code')?.textContent ?? ''
@@ -110,8 +116,13 @@
   }
 
   :global(.md-body img.remote-img-blocked) {
+    display: block;
+    width: 100%;
     min-width: 120px;
-    min-height: 44px;
+    min-height: 72px;
+    cursor: pointer;
+    text-align: center;
+    line-height: 72px;
     border: 1px dashed rgba(var(--ink-rgb), 0.3);
     border-radius: 8px;
     background: rgba(var(--ink-rgb), 0.05);

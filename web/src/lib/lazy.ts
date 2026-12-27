@@ -5,8 +5,22 @@ import { trackImageLoaded } from './stats.svelte'
  * once it intersects the viewport (no rootMargin preloading). Works inside scroll panes
  * because IntersectionObserver accounts for ancestor clipping.
  */
+/**
+ * Wide images (bank banners, illustrations) fill the reading
+ * column; small ones keep natural size. Natural size is only
+ * known after load, so mark them then (CSS: img.md-img-wide).
+ */
+function markWideImage(img: HTMLImageElement) {
+  const apply = () => {
+    if (img.naturalWidth >= 480) img.classList.add('md-img-wide')
+  }
+  if (img.complete && img.naturalWidth > 0) apply()
+  else img.addEventListener('load', apply, { once: true })
+}
+
 export function lazyMedia(node: HTMLElement, enabled = true) {
   if (!enabled || typeof IntersectionObserver === 'undefined') {
+    node.querySelectorAll<HTMLImageElement>('img').forEach(markWideImage)
     node.querySelectorAll<HTMLImageElement>('img[data-src]').forEach((img) => {
       const src = img.dataset.src
       if (src) {
@@ -37,6 +51,7 @@ export function lazyMedia(node: HTMLElement, enabled = true) {
   )
 
   const observeAll = () => {
+    node.querySelectorAll<HTMLImageElement>('img').forEach(markWideImage)
     node.querySelectorAll<HTMLImageElement>('img[data-src]').forEach((img) => observer.observe(img))
   }
 

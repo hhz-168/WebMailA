@@ -46,11 +46,13 @@
     formatShortDate,
     previewText
   } from '@/lib/format'
-  import { api, copyText } from '@/lib/api'
+  import { api, copyText, ApiError } from '@/lib/api'
+  import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { threadQuickActions } from '@/lib/actions'
   import { safeLabelColor } from '@/lib/labels'
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
+  import { buildHtmlSrcdoc, countRemoteImages } from '@/lib/htmlView'
   import { modalTrap } from '@/lib/modal'
 
   interface Props {
@@ -250,6 +252,73 @@
   function hasOriginal(email: Email): boolean {
     return Boolean(email.imapUid || email.messageId)
   }
+
+  // ---- Original-HTML / Markdown reader view ----
+  // HTML is the default presentation layer (faithful layout for
+  // people); Markdown is the hidden data layer search/AI consume
+  // and stays one toggle away. A stored choice is respected.
+  // Plain-text mail has no HTML part and always shows Markdown.
+  const readerView = $derived(readerViewState.view)
+  let htmlById = $state<Record<string, string>>({})
+  let bodyOverrideById = $state<Record<string, string>>({})
+  let htmlLoadingId = $state<string | null>(null)
+  let htmlErrorById = $state<Record<string, string>>({})
+  let htmlRemoteAllowed = $state<Set<string>>(new Set())
+  // Confirmed plain-text (server said no HTML part): hide the
+  // toggle and stop auto-fetching for this message.
+  let noHtmlIds = $state<Set<string>>(new Set())
+
+  function canShowHtml(email: Email): boolean {
+    return !noHtmlIds.has(email.id) && Boolean(email.hasHtml || hasOriginal(email))
+  }
+
+  function setReaderView(view: ReaderView, email: Email) {
+    setReaderViewPref(view)
+    if (view === 'html') void ensureHtml(email)
+  }
+
+  function retryHtml(email: Email) {
+    htmlErrorById = { ...htmlErrorById, [email.id]: '' }
+    void ensureHtml(email)
+  }
+
+  async function ensureHtml(email: Email) {
+    if (htmlById[email.id] || htmlLoadingId === email.id) return
+    htmlLoadingId = email.id
+    htmlErrorById = { ...htmlErrorById, [email.id]: '' }
+    try {
+      const result = await api.emailHtml(email.id)
+      htmlById = { ...htmlById, [email.id]: result.html }
+      // Backfill re-converts the Markdown body too; show it at once.
+      if (result.bodyMd && result.bodyMd !== email.bodyMd) {
+        bodyOverrideById = { ...bodyOverrideById, [email.id]: result.bodyMd }
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        // No HTML part (plain-text mail): Markdown is the only
+        // view; no error banner, no toggle, no retry loop.
+        noHtmlIds = new Set([...noHtmlIds, email.id])
+      } else {
+        htmlErrorById = {
+          ...htmlErrorById,
+          [email.id]: (err as Error).message || '無法取得原始 HTML'
+        }
+      }
+    } finally {
+      if (htmlLoadingId === email.id) htmlLoadingId = null
+    }
+  }
+
+  // Default/preference = HTML: fetch (and backfill old mail) for
+  // expanded messages as they open, without waiting for a toggle.
+  $effect(() => {
+    if (readerView !== 'html') return
+    for (const msg of messages) {
+      if (expandedIds.has(msg.id) && canShowHtml(msg) && !htmlById[msg.id] && !htmlErrorById[msg.id]) {
+        void ensureHtml(msg)
+      }
+    }
+  })
 
   let emlBusyId = $state<string | null>(null)
   async function downloadOriginal(email: Email) {
@@ -909,7 +978,56 @@
                     </section>
                   {/if}
 
-                  <MarkdownView markdown={msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                  {#if canShowHtml(msg)}
+                    <div class="reader-view-toggle" role="tablist" aria-label="內文檢視方式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={readerView === 'html'}
+                        class:active={readerView === 'html'}
+                        onclick={() => setReaderView('html', msg)}
+                      >原始 HTML</button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={readerView === 'markdown'}
+                        class:active={readerView === 'markdown'}
+                        onclick={() => setReaderView('markdown', msg)}
+                      >Markdown</button>
+                    </div>
+                  {/if}
+                  {#if readerView === 'html' && canShowHtml(msg)}
+                    {#if htmlLoadingId === msg.id && !htmlById[msg.id]}
+                      <p class="html-view-note" role="status">正在取得原始 HTML…先顯示 Markdown 版（舊信會從伺服器重抓補齊）</p>
+                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                    {:else if htmlErrorById[msg.id]}
+                      <p class="html-view-note" role="alert">
+                        原始 HTML 取得失敗，已改顯示 Markdown：{htmlErrorById[msg.id]}
+                        <button type="button" class="html-retry-btn" onclick={() => retryHtml(msg)}>重試</button>
+                      </p>
+                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                    {:else if htmlById[msg.id]}
+                      {@const remoteCount = countRemoteImages(htmlById[msg.id])}
+                      {#if remoteCount > 0 && !htmlRemoteAllowed.has(msg.id)}
+                        <div class="remote-img-banner" role="status">
+                          <span>已封鎖 {remoteCount} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。</span>
+                          <button type="button" onclick={() => (htmlRemoteAllowed = new Set([...htmlRemoteAllowed, msg.id]))}>載入遠端圖片</button>
+                        </div>
+                      {/if}
+                      <iframe
+                        class="html-view-frame"
+                        title="原始 HTML 郵件內容"
+                        sandbox="allow-popups allow-popups-to-escape-sandbox"
+                        srcdoc={buildHtmlSrcdoc(htmlById[msg.id], {
+                          emailId: msg.id,
+                          attachments: msg.attachments,
+                          loadRemoteImages: htmlRemoteAllowed.has(msg.id)
+                        })}
+                      ></iframe>
+                    {/if}
+                  {:else}
+                    <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                  {/if}
 
                   {#if msg.attachments.length > 0}
                     <div class="attachments">
@@ -2662,5 +2780,79 @@
   .subject-label-remove:hover:not(:disabled) {
     opacity: 1;
     background: rgba(var(--ink-rgb), 0.14);
+  }
+  .reader-view-toggle {
+    display: inline-flex;
+    gap: 2px;
+    margin: 0 0 12px;
+    padding: 2px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--card);
+  }
+  .reader-view-toggle button {
+    padding: 4px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .reader-view-toggle button.active {
+    color: var(--forest);
+    background: var(--forest-mist);
+  }
+  .html-view-frame {
+    width: 100%;
+    /* Sandboxed without allow-same-origin, so the parent cannot
+       measure content height; size to the viewport instead and
+       let the frame scroll internally. White paper stays white
+       in dark theme so bank/newsletter layouts stay readable. */
+    height: clamp(480px, 72vh, 920px);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: #fff;
+    color-scheme: light;
+  }
+  .html-retry-btn {
+    margin-left: 8px;
+    padding: 2px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--forest);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .html-view-note {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .remote-img-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 0 0 14px;
+    padding: 9px 12px;
+    border-radius: 11px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: rgba(var(--gold-rgb), 0.13);
+    border: 1px solid rgba(var(--gold-rgb), 0.35);
+  }
+  .remote-img-banner span {
+    flex: 1;
+    min-width: 180px;
+  }
+  .remote-img-banner button {
+    flex: none;
+    padding: 5px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--forest);
+    background: rgba(var(--card-rgb), 0.85);
+    border: 1px solid rgba(var(--forest-rgb), 0.35);
   }
 </style>

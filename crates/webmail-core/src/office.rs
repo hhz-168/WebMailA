@@ -261,6 +261,7 @@ mod tests {
             size: 1234,
             kind: "sheet".into(),
             office: true,
+            content_id: None,
         }
     }
 
