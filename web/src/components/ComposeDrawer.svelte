@@ -34,6 +34,7 @@
   import { MOD_KEY } from '@/lib/format'
   import { api, apiUrl, attachmentUrl, uploadAttachment, uploadUrl } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { confirmDialog } from '@/lib/confirm.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { modalTrap } from '@/lib/modal'
   import { isPreviewableAttachment } from '@/lib/attachmentPreview'
@@ -809,7 +810,11 @@
       return
     }
     if (!subject.trim()) {
-      const ok = window.confirm('這封郵件沒有主旨，確定要直接寄出嗎？')
+      const ok = await confirmDialog({
+        title: '沒有主旨',
+        message: '這封郵件沒有主旨，確定要直接寄出嗎？',
+        confirmLabel: '直接寄出'
+      })
       if (!ok) {
         document.querySelector<HTMLInputElement>('.subject-field input')?.focus()
         return
@@ -945,7 +950,13 @@
     const message = savedDraft
       ? '確定要捨棄這封草稿嗎？草稿會從「草稿」資料夾移除，無法復原。'
       : '確定要捨棄這封尚未寄出的郵件嗎？'
-    if (!confirm(message)) return
+    const ok = await confirmDialog({
+      title: '捨棄草稿',
+      message,
+      confirmLabel: '捨棄',
+      danger: true
+    })
+    if (!ok) return
     if (draftId) {
       saving = true
       try {

@@ -458,6 +458,10 @@
   .command-bar {
     position: relative;
     z-index: 20;
+    /* Container queries below key off the bar's own width, so a
+       widened sidebar compacts the toolbar the same way a narrower
+       window does (viewport breakpoints could not see that). */
+    container-type: inline-size;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -759,14 +763,59 @@
     color: var(--forest);
   }
 
-  /* With the selection chip shown, icon+text buttons overflow the bar
-     (the 標籤 button was clipped out of reach) well above 1400px. */
-  @media (max-width: 1600px) {
+  /* Compaction ladder (container = bar width; at the default 256px
+     sidebar a 1440px window gives the bar ~1178px):
+     - <=1180px: tighten chip/buttons/view-toggle/sort so icon+text
+       still fits at 1440/1536 instead of dropping labels at 1600.
+     - <=1020px: icon-only (tooltips keep the names); this is the
+       1280px-window-and-below / wide-sidebar case. */
+  @media (max-width: 1440px) {
+    .command-bar {
+      gap: 8px;
+      padding: 0 12px;
+    }
+  }
+
+  @container (max-width: 1180px) {
+    .selection-chip {
+      gap: 5px;
+      padding-left: 8px;
+      font-size: 11.5px;
+    }
+    .cmd-btn {
+      gap: 5px;
+      padding: 0 7px;
+      font-size: 12px;
+    }
+    .view-toggle button {
+      width: 54px;
+    }
+    .sort-select {
+      padding: 0 6px 0 7px;
+    }
+    .sort-select select {
+      width: 74px;
+      font-size: 12px;
+    }
+    .cmd-right {
+      gap: 6px;
+    }
+  }
+
+  @container (max-width: 1020px) {
     .action-text {
       display: none;
     }
     .cmd-btn {
       padding: 0 9px;
+    }
+  }
+
+  @container (max-width: 820px) {
+    /* Sorting is the least-used control here; dropping it keeps every
+       action icon (incl. 標籤) inside the bar without scrolling. */
+    .sort-select {
+      display: none;
     }
   }
 

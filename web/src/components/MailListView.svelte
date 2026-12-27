@@ -2316,8 +2316,25 @@
   }
 
   @media (max-width: 560px) {
+    /* Category tabs used to vanish here with no other entry point.
+       Wrap them onto their own row under the title instead, with
+       horizontal scrolling if they still do not fit. */
+    .header-row-top {
+      flex-wrap: wrap;
+    }
     .category-tabs {
+      order: 3;
+      flex-basis: 100%;
+      margin-left: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .category-tabs::-webkit-scrollbar {
       display: none;
+    }
+    .category-tabs button {
+      flex: 1;
+      padding: 0 6px;
     }
     .conversation-count {
       display: none;

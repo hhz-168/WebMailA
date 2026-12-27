@@ -212,11 +212,15 @@
       event.preventDefault()
       remove(recipients.length - 1)
     } else if (event.key === 'Escape' && !isImeComposing(event)) {
-      if (suggestions.length > 0) {
-        event.stopPropagation()
-        focused = false
-        inputEl?.blur()
-      }
+      // Two-stage Esc: the first press only cancels the suggestion
+      // list / leaves this field; it must not bubble to the compose
+      // drawer and close it. A second Esc (focus now outside the
+      // field) closes the drawer as before.
+      event.preventDefault()
+      event.stopPropagation()
+      focused = false
+      activeIndex = -1
+      inputEl?.blur()
     }
   }
 

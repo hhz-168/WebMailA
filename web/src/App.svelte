@@ -12,6 +12,8 @@
   import CommandPalette from './components/CommandPalette.svelte'
   import SettingsModal from './components/SettingsModal.svelte'
   import ToastHost from './components/ToastHost.svelte'
+  import ConfirmDialog from './components/ConfirmDialog.svelte'
+  import { confirmDialog } from './lib/confirm.svelte'
   import ContextMenu, { type ContextMenuItem } from './components/ContextMenu.svelte'
   import FolderTreeMenu from './components/FolderTreeMenu.svelte'
   import FolderNameDialog from './components/FolderNameDialog.svelte'
@@ -1206,16 +1208,19 @@
     }
     const count = ids.length
     if (shouldConfirmBulk(action, count)) {
-      const ok = window.confirm(bulkConfirmMessage(action, count))
+      const ok = await confirmDialog({ title: '批次操作確認', message: bulkConfirmMessage(action, count), confirmLabel: '繼續' })
       if (!ok) {
         drainQueuedToggles()
         return
       }
     }
     if (action === 'delete') {
-      const ok = window.confirm(
-        `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`
-      )
+      const ok = await confirmDialog({
+        title: '永久刪除對話',
+        message: `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`,
+        confirmLabel: '永久刪除',
+        danger: true
+      })
       if (!ok) {
         drainQueuedToggles()
         return
@@ -1368,9 +1373,12 @@
   }
 
   async function handleDeleteLabel(label: LabelInfo): Promise<boolean> {
-    const ok = window.confirm(
-      `刪除標籤「${label.name}」？將從 ${label.total} 個對話移除這個標記，郵件本身不會被刪除。`
-    )
+    const ok = await confirmDialog({
+      title: '刪除標籤',
+      message: `刪除標籤「${label.name}」？將從 ${label.total} 個對話移除這個標記，郵件本身不會被刪除。`,
+      confirmLabel: '刪除標籤',
+      danger: true
+    })
     if (!ok) return false
     try {
       const result = await api.deleteLabel(label.id)
@@ -1661,12 +1669,16 @@
         )
         return
       }
-      const ok = window.confirm(
-        `確定要刪除伺服器資料夾「${ref.path}」嗎？\n\n` +
+      const ok = await confirmDialog({
+        title: '刪除伺服器資料夾',
+        message:
+          `確定要刪除伺服器資料夾「${ref.path}」嗎？\n\n` +
           `・子資料夾：${stats.children} 個（會一併刪除）\n` +
           `・伺服器上的郵件：共 ${stats.messages} 封，將從伺服器永久刪除，無法復原\n` +
-          `・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響`
-      )
+          `・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響`,
+        confirmLabel: '刪除資料夾',
+        danger: true
+      })
       if (!ok) return
       const result = await api.deleteFolder(ref.path)
       if (
@@ -2423,6 +2435,7 @@
 </script>
 
 <ToastHost />
+<ConfirmDialog />
 
 {#if !boot && !bootError}
   <div class="boot-screen" role="status" aria-live="polite">

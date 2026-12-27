@@ -388,3 +388,19 @@ export function formatInviteWhen(inv: CalendarInvite): string {
   }
   return text
 }
+
+/**
+ * Tail of a filesystem path for narrow UI: the last `segments`
+ * components, prefixed with … when anything was dropped. The full
+ * path stays available via tooltip / click-to-copy; showing the tail
+ * (…\WebMailA\data\vault) identifies the folder, while the old
+ * left-truncation hid exactly the meaningful end.
+ */
+export function tailPath(path: string, segments = 3): string {
+  const trimmed = (path ?? '').trim()
+  if (!trimmed) return ''
+  const sep = trimmed.includes('\\') ? '\\' : '/'
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean)
+  if (parts.length <= segments) return trimmed
+  return `…${sep}${parts.slice(-segments).join(sep)}`
+}

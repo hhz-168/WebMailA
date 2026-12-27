@@ -24,6 +24,7 @@
   import { modalTrap } from '@/lib/modal'
   import { folderPathsEqual } from '@/lib/folderOps'
   import { saveWarning } from '@/lib/settingsGuard'
+  import { confirmDialog } from '@/lib/confirm.svelte'
 
   interface Props {
     onClose: () => void
@@ -423,7 +424,7 @@
    * silently persisting a known-broken configuration left users with
    * a mailbox that neither receives nor sends and no explanation.
    */
-  function confirmSaveDespiteTestFailure(): boolean {
+  async function confirmSaveDespiteTestFailure(): Promise<boolean> {
     const warning = saveWarning({
       result: testResult,
       testError,
@@ -431,7 +432,13 @@
       acknowledged: testAcknowledged
     })
     if (!warning) return true
-    if (!window.confirm(warning)) return false
+    const ok = await confirmDialog({
+      title: '連線測試未通過',
+      message: warning,
+      confirmLabel: '仍要儲存',
+      danger: true
+    })
+    if (!ok) return false
     testAcknowledged = true
     return true
   }
@@ -468,7 +475,7 @@
 
   async function handleSave(options?: { silent?: boolean }): Promise<SettingsPublic | null> {
     if (saving || testing || syncing) return null
-    if (!confirmSaveDespiteTestFailure()) return null
+    if (!(await confirmSaveDespiteTestFailure())) return null
     saving = true
     errorMessage = ''
     try {
@@ -493,7 +500,7 @@
   async function handleSync() {
     if (busy) return
     // Sync saves first, so the failed-test guard applies here too.
-    if (!confirmSaveDespiteTestFailure()) return
+    if (!(await confirmSaveDespiteTestFailure())) return
     syncing = true
     errorMessage = ''
     syncResult = null
@@ -516,16 +523,24 @@
     }
   }
 
-  function requestClose() {
+  async function requestClose() {
     if (busy) return
-    if (isDirty && !window.confirm('設定有未儲存的變更，確定要關閉並捨棄嗎？')) return
+    if (isDirty) {
+      const ok = await confirmDialog({
+        title: '捨棄未儲存的變更',
+        message: '設定有未儲存的變更，確定要關閉並捨棄嗎？',
+        confirmLabel: '捨棄變更',
+        danger: true
+      })
+      if (!ok) return
+    }
     onClose()
   }
 
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
-      requestClose()
+      void requestClose()
     }
   }
 </script>
@@ -536,7 +551,7 @@
   class="settings-scrim"
   role="presentation"
   onclick={(e) => {
-    if (e.target === e.currentTarget) requestClose()
+    if (e.target === e.currentTarget) void requestClose()
   }}
 >
   <section class="settings-panel" role="dialog" aria-modal="true" aria-label="帳號與 IMAP/SMTP 設定" use:modalTrap={{ initialFocus: '.settings-body input:not([disabled])' }}>

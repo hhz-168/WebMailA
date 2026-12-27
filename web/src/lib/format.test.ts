@@ -10,6 +10,7 @@ import {
   isEditableOffice,
   previewText,
   replySubject,
+  tailPath,
   zonedInstant
 } from './format'
 import type { CalendarInvite } from './types'
@@ -158,5 +159,16 @@ describe('future dates and calendar invite times', () => {
     expect(text).toContain('Mars/Olympus')
     expect(text).toContain('無法換算')
     expect(text).toContain('2027-01-15 10:00')
+  })
+})
+
+describe('tailPath', () => {
+  it('shows the last segments with an ellipsis prefix', () => {
+    expect(tailPath('C:\\projs\\my\\HAOFU\\WebMailA\\data\\vault')).toBe('…\\WebMailA\\data\\vault')
+    expect(tailPath('/home/ken/mail/data/vault')).toBe('…/mail/data/vault')
+  })
+  it('keeps short paths whole', () => {
+    expect(tailPath('data\\vault')).toBe('data\\vault')
+    expect(tailPath('')).toBe('')
   })
 })

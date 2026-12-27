@@ -31,6 +31,7 @@
   import { DRAG_FOLDER, DRAG_THREADS, dragKind, getActiveFolderDrag, setActiveFolderDrag } from '@/lib/drag'
   import { isInSubtree } from '@/lib/folderOps'
   import { isImeComposing } from '@/lib/ime'
+  import { tailPath } from '@/lib/format'
 
   export interface SidebarFolderRef {
     /** Display path on the server (null when the special folder does not exist yet). */
@@ -849,8 +850,13 @@
         <span>{appInfo.demo ? '示範資料 · 可自由操作' : '本機資料庫'} · v{appInfo.version}</span>
       </div>
     </div>
-    <button class="vault-path" onclick={copyVaultPath} title={`點擊複製路徑：${appInfo.vaultDir}`}>
-      <span class="vault-path-text">{appInfo.vaultDir}</span>
+    <button
+      class="vault-path"
+      onclick={copyVaultPath}
+      title={`${appInfo.vaultDir}\n點擊複製完整路徑`}
+      aria-label={`Markdown 郵件庫路徑 ${appInfo.vaultDir}，點擊複製`}
+    >
+      <span class="vault-path-text">{tailPath(appInfo.vaultDir)}</span>
       <span class="vault-copy" class:copied aria-hidden="true">{copied ? '✓' : ''}<Copy size={12} /></span>
     </button>
     <div class="vault-stats">
@@ -1329,7 +1335,6 @@
     font-family: var(--font-mono);
     font-size: 10px;
     color: rgba(244, 238, 226, 0.6);
-    direction: rtl;
     text-align: left;
   }
 
