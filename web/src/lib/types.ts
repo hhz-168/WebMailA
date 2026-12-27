@@ -39,6 +39,8 @@ export interface CalendarInvite {
   dtstart: string
   dtend?: string | null
   timezone?: string | null
+  /** Zone dtend is expressed in when it differs from dtstart's. */
+  dtendTimezone?: string | null
   allDay: boolean
   location: string
   organizer?: Contact | null
@@ -92,6 +94,8 @@ export interface Email {
   imapLocations?: ImapLocation[]
   /** Gone from every synced server folder; local copy kept and flagged. */
   remoteDeleted?: boolean
+  /** Sender Date header was implausible; date is server arrival time. */
+  dateSuspect?: boolean
   rawSha256?: string | null
   rawSize?: number | null
   calendar?: CalendarInvite | null
@@ -318,12 +322,29 @@ export interface SyncReport {
   folders: FolderSyncReport[]
 }
 
+/** Startup data-aging scan: orphan/missing vault files, backup load. */
+export interface VaultHealth {
+  orphanMd: number
+  missingMdHealed: number
+  missingAttachments: number
+  indexFromBackup: boolean
+  warnings: string[]
+}
+
 export interface Bootstrap {
   account: Contact
   folders: FolderInfo[]
   labels: LabelInfo[]
   contacts: Contact[]
   app: AppInfo
+  vaultHealth?: VaultHealth
+}
+
+export interface ImportEmlResult {
+  added: number
+  updated: number
+  skipped: number
+  warnings: string[]
 }
 
 export interface BulkResult {

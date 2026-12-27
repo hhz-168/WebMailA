@@ -26,14 +26,24 @@ services:
       dockerfile: Dockerfile
     image: webmaila:local
     container_name: webmaila
+    # Loopback only by default: this API has NO authentication, so
+    # publishing on all interfaces would let anyone on the LAN read
+    # and write the mailbox. For LAN access see README （區網存取）:
+    # change the bind to 0.0.0.0 AND set WEBMAIL_ALLOWED_HOSTS, only
+    # on a trusted network or behind an authenticating reverse proxy.
     ports:
-      - "${WEBMAIL_PORT:-8080}:8080"
+      - "127.0.0.1:${WEBMAIL_PORT:-8080}:8080"
     environment:
       WEBMAIL_HOST: 0.0.0.0
       WEBMAIL_PORT: "8080"
       WEBMAIL_DATA_DIR: /data
       WEBMAIL_STATIC_DIR: /app/webdist
       WEBMAIL_PUBLIC_URL: ${WEBMAIL_PUBLIC_URL:-http://localhost:8080}
+      # Extra Host names allowed beyond localhost (comma-separated).
+      # Required for LAN / reverse-proxy access, e.g.
+      # WEBMAIL_ALLOWED_HOSTS=192.168.1.10,mail.example.com in .env.
+      # This is a Host allowlist, NOT authentication.
+      WEBMAIL_ALLOWED_HOSTS: ${WEBMAIL_ALLOWED_HOSTS:-}
       # Browser-facing OnlyOffice URL (what your browser can reach).
       WEBMAIL_ONLYOFFICE_PUBLIC_URL: ${ONLYOFFICE_PUBLIC_URL:-http://localhost:8082}
       # Comma-separated list of extra public origins is not needed in Docker;

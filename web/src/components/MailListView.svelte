@@ -422,6 +422,36 @@
     )
   }
 
+  // Roving tabindex: the whole list is ONE Tab stop (the focused /
+  // opened row). Inner controls (checkbox, star, quick actions, label
+  // remove) are tabindex=-1: keyboard equivalents exist (Enter opens,
+  // Ctrl+Enter toggles selection, S stars, E archives, # trashes,
+  // ArrowUp/Down move), and Tab no longer walks every row's buttons.
+  let focusedIndex = $state(0)
+  const rovingIndex = $derived.by(() => {
+    const selectedIdx = selectedThreadId
+      ? threads.findIndex((t) => t?.id === selectedThreadId)
+      : -1
+    if (selectedIdx >= 0) return selectedIdx
+    return Math.min(Math.max(0, focusedIndex), Math.max(0, count - 1))
+  })
+
+  // Arrow/J/K selection moves are global (App); when focus is inside
+  // the list, move DOM focus along so the roving stop and the visible
+  // focus ring stay on the opened row.
+  let lastFocusFollowId: string | null = null
+  $effect(() => {
+    const id = selectedThreadId
+    if (!id || id === lastFocusFollowId) return
+    lastFocusFollowId = id
+    const active = document.activeElement as HTMLElement | null
+    if (!active?.closest?.('[data-thread-id]')) return
+    requestAnimationFrame(() => {
+      const row = scrollEl?.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(id)}"]`)
+      if (row && document.activeElement !== row) row.focus({ preventScroll: true })
+    })
+  })
+
   function rowKeydown(event: KeyboardEvent, thread: ThreadSummary, index: number) {
     if (event.target !== event.currentTarget) return
     if (event.key === 'Enter' || event.key === ' ') {
@@ -441,6 +471,7 @@
     <button
       type="button"
       class="mini-action"
+      tabindex="-1"
       disabled={busy}
       onclick={() => onQuickAction(thread, qa.archiveAction!)}
       title={busy ? '上一項操作處理中，請稍候' : `${qa.archiveLabel}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
@@ -453,6 +484,7 @@
     <button
       type="button"
       class="mini-action"
+      tabindex="-1"
       disabled={busy}
       onclick={() => onQuickAction(thread, 'junk')}
       title={busy ? '上一項操作處理中，請稍候' : '回報為垃圾郵件'}
@@ -465,6 +497,7 @@
     <button
       type="button"
       class="mini-action"
+      tabindex="-1"
       disabled={busy}
       onclick={() => onQuickAction(thread, thread.unread ? 'markRead' : 'markUnread')}
       title={busy ? '上一項操作處理中，請稍候' : thread.unread ? '標示為已讀' : '標示為未讀'}
@@ -476,6 +509,7 @@
   <button
     type="button"
     class="mini-action danger"
+    tabindex="-1"
     disabled={busy}
     onclick={() => onQuickAction(thread, qa.deleteAction)}
     title={busy ? '上一項操作處理中，請稍候' : `${qa.deleteLabel}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
@@ -618,10 +652,12 @@
           <span class="empty-dot dot-forest"></span>
           <span class="empty-dot dot-gold"></span>
         </div>
-        <h2>{query.trim() || hasActiveFilter ? '沒有符合條件的對話' : folder === 'drafts' ? '還沒有草稿' : '這裡很安靜'}</h2>
+        <h2>{labelInfo && !query.trim() && viewFilter === 'all' && categoryFilter === 'all' ? `標籤「${labelInfo.name}」還沒有郵件` : query.trim() || hasActiveFilter ? '沒有符合條件的對話' : folder === 'drafts' ? '還沒有草稿' : '這裡很安靜'}</h2>
         <p>
           {#if query.trim()}
             找不到符合「{query.trim()}」的郵件。試試簡短一點的關鍵字，或使用 from:、is:unread、has:attachment 等搜尋運算子。
+          {:else if labelInfo && viewFilter === 'all' && categoryFilter === 'all'}
+            還沒有郵件加上「{labelInfo.name}」標籤。在郵件列表選取對話後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。
           {:else if hasActiveFilter}
             目前的篩選條件沒有符合的對話，換個條件或清除篩選再看看。
           {:else if folder === 'drafts'}
@@ -631,7 +667,7 @@
           {/if}
         </p>
         <div class="empty-actions">
-          {#if query.trim() || hasActiveFilter}
+          {#if query.trim() || viewFilter !== 'all' || categoryFilter !== 'all'}
             <button type="button" class="btn btn-primary" onclick={onClearFilters}>
               <Search size={15} />
               清除搜尋與篩選
@@ -687,14 +723,17 @@
                   e.preventDefault()
                   onThreadContextMenu(thread, e)
                 }}
-                tabindex="0"
+                tabindex={item.index === rovingIndex ? 0 : -1}
+                onfocus={() => (focusedIndex = item.index)}
                 aria-label={`開啟對話「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
                 aria-current={selected ? 'true' : undefined}
                 data-thread-id={thread.id}
+                data-row-index={item.index}
               >
                 <span class="check row-check" onclick={stop}>
                   <input
                     type="checkbox"
+                    tabindex="-1"
                     disabled={busy}
                     checked={checked}
                     aria-checked={checked}
@@ -730,6 +769,7 @@
                         <button
                           type="button"
                           class="label-tag-remove"
+                          tabindex="-1"
                           disabled={busy}
                           title={`移除標籤「${lbl.name}」`}
                           aria-label={`移除標籤「${lbl.name}」`}
@@ -777,6 +817,7 @@
                     <button
                       type="button"
                       class="icon-btn icon-btn-sm star-btn"
+                      tabindex="-1"
                       disabled={busy || thread.latestFolder === 'drafts'}
                       class:is-starred={thread.starred}
                       onclick={(e) => {
@@ -845,10 +886,12 @@
                       e.preventDefault()
                       onThreadContextMenu(thread, e)
                     }}
-                    tabindex="0"
+                    tabindex={item.index === rovingIndex ? 0 : -1}
+                    onfocus={() => (focusedIndex = item.index)}
                     aria-label={`開啟對話「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
                     aria-current={selected ? 'true' : undefined}
                     data-thread-id={thread.id}
+                    data-row-index={item.index}
                   >
                     <div class="card-cover">
                       {#if thread.cover}
@@ -870,6 +913,7 @@
                         <span class="check card-check" onclick={stop}>
                           <input
                             type="checkbox"
+                            tabindex="-1"
                             disabled={busy}
                             checked={checked}
                             aria-checked={checked}
@@ -880,6 +924,7 @@
                         <button
                           type="button"
                           class="glass-btn star-btn"
+                          tabindex="-1"
                           disabled={busy || thread.latestFolder === 'drafts'}
                           class:is-starred={thread.starred}
                           onclick={(e) => {
@@ -947,6 +992,7 @@
                               <button
                                 type="button"
                                 class="label-tag-remove"
+                                tabindex="-1"
                                 disabled={busy}
                                 title={`移除標籤「${lbl.name}」`}
                                 aria-label={`移除標籤「${lbl.name}」`}
@@ -1582,16 +1628,23 @@
     background: rgba(252, 250, 246, 0.88);
     backdrop-filter: blur(6px);
     opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
     transform: translateY(3px);
     transition:
       opacity 0.16s var(--ease),
-      transform 0.16s var(--ease);
+      transform 0.16s var(--ease),
+      visibility 0s linear 0.16s;
   }
 
-  .row-thumb:hover .thumb-actions,
-  .row-thumb:focus-within .thumb-actions {
+  .mail-row:focus-within .thumb-actions {
     opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
     transform: translateY(0);
+    transition:
+      opacity 0.16s var(--ease),
+      transform 0.16s var(--ease);
   }
 
   .inline-actions {
@@ -1600,16 +1653,23 @@
     justify-content: flex-end;
     gap: 1px;
     opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
     transform: translateY(-2px);
     transition:
       opacity 0.16s var(--ease),
-      transform 0.16s var(--ease);
+      transform 0.16s var(--ease),
+      visibility 0s linear 0.16s;
   }
 
-  .mail-row:hover .inline-actions,
   .mail-row:focus-within .inline-actions {
     opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
     transform: translateY(0);
+    transition:
+      opacity 0.16s var(--ease),
+      transform 0.16s var(--ease);
   }
 
   .mini-action {
@@ -1660,16 +1720,23 @@
     backdrop-filter: blur(8px);
     box-shadow: 0 8px 20px -10px rgba(20, 33, 26, 0.45);
     opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
     transform: translateX(4px);
     transition:
       opacity 0.16s var(--ease),
-      transform 0.16s var(--ease);
+      transform 0.16s var(--ease),
+      visibility 0s linear 0.16s;
   }
 
-  .mail-card:hover .card-actions,
   .mail-card:focus-within .card-actions {
     opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
     transform: translateX(0);
+    transition:
+      opacity 0.16s var(--ease),
+      transform 0.16s var(--ease);
   }
 
   mark.hit {
@@ -1873,7 +1940,7 @@
     font-size: 10.5px;
     font-weight: 750;
     color: #fffaf2;
-    background: rgba(18, 38, 29, 0.5);
+    background: rgba(13, 28, 21, 0.72);
     backdrop-filter: blur(8px);
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
     letter-spacing: 0.02em;
@@ -1901,7 +1968,7 @@
 
   .badge-unread {
     color: #fff;
-    background: linear-gradient(180deg, #f67b4d, var(--ember));
+    background: linear-gradient(180deg, #c44a1f, #b8431a);
     box-shadow: 0 4px 10px -4px rgba(226, 92, 42, 0.7);
   }
 
@@ -2272,13 +2339,18 @@
     border-radius: 50%;
     color: inherit;
     opacity: 0;
-    transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease);
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease), visibility 0s linear 0.12s;
   }
 
-  .mail-row:hover .label-tag-remove,
-  .mail-card:hover .label-tag-remove,
+  .mail-row:focus-within .label-tag-remove,
+  .mail-card:focus-within .label-tag-remove,
   .label-tag-remove:focus-visible {
-    opacity: 0.75;
+    opacity: 0.85;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease);
   }
 
   .label-tag-remove:hover:not(:disabled) {
@@ -2298,5 +2370,64 @@
   .mail-card.checked {
     outline: 2px solid var(--forest);
     outline-offset: -2px;
+  }
+
+  /* Touch devices have no hover. Permanently showing quick actions
+     would put a live delete button where a row tap lands, so actions
+     appear only on the selected/checked row: the first tap opens the
+     row (actions are pointer-events:none until then), the second tap
+     can use them. Toolbar/reader actions remain the always-available
+     equivalent entry. */
+  @media (hover: none) {
+    .mail-row.selected .inline-actions,
+    .mail-row.checked .inline-actions,
+    .mail-row.selected .thumb-actions,
+    .mail-row.checked .thumb-actions,
+    .mail-card.selected .card-actions,
+    .mail-card.checked .card-actions {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: none;
+    }
+    .mail-row.selected .label-tag-remove,
+    .mail-row.checked .label-tag-remove,
+    .mail-card.selected .label-tag-remove,
+    .mail-card.checked .label-tag-remove {
+      opacity: 0.85;
+      visibility: visible;
+      pointer-events: auto;
+      width: 18px;
+      height: 18px;
+    }
+    .mini-action {
+      width: 30px;
+      height: 30px;
+    }
+  }
+
+  /* Hover reveal only where hover is real: a touch tap synthesizes
+     :hover before click dispatch, so an ungated .mail-row:hover rule
+     would resurrect the hidden delete button under the tapping
+     finger and the click would land on it. */
+  @media (hover: hover) {
+    .mail-row:hover .inline-actions,
+    .mail-row:hover .thumb-actions,
+    .mail-card:hover .card-actions {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: none;
+      transition:
+        opacity 0.16s var(--ease),
+        transform 0.16s var(--ease);
+    }
+    .mail-row:hover .label-tag-remove,
+    .mail-card:hover .label-tag-remove {
+      opacity: 0.85;
+      visibility: visible;
+      pointer-events: auto;
+      transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease);
+    }
   }
 </style>

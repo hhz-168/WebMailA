@@ -16,6 +16,8 @@
   import { attachmentExt, formatFileSize, isEditableOffice } from '@/lib/format'
   import { copyText, downloadAttachment, downloadUpload, officeEditorUrl, officeUploadEditorUrl, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { modalTrap } from '@/lib/modal'
+  import { isImeComposing } from '@/lib/ime'
 
   interface Props {
     emailId?: string | null
@@ -64,7 +66,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
       event.stopPropagation()
       onClose()
@@ -109,7 +111,7 @@
     if (e.target === e.currentTarget) onClose()
   }}
 >
-  <section class="office-modal" role="dialog" aria-modal="true" aria-label={`OnlyOffice：${attachment.name}`}>
+  <section class="office-modal" role="dialog" aria-modal="true" aria-label={`OnlyOffice：${attachment.name}`} use:modalTrap={{ initialFocus: '.office-close-btn' }}>
     <header class="office-head">
       <div class="office-file">
         <span class="office-file-icon">

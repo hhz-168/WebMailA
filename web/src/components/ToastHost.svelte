@@ -5,7 +5,7 @@
 
 <div class="toast-host" aria-live="polite" aria-atomic="false">
   {#each toastItems as toast (toast.id)}
-    <div class="toast {toast.tone}" role="status">
+    <div class="toast {toast.tone}" role={toast.tone === 'error' ? 'alert' : 'status'}>
       <span class="toast-icon" aria-hidden="true">
         {#if toast.tone === 'success'}
           <Check size={14} strokeWidth={2.6} />
@@ -21,6 +21,19 @@
           <span>{toast.detail}</span>
         {/if}
       </div>
+      {#if toast.action}
+        <button
+          type="button"
+          class="toast-action"
+          onclick={() => {
+            const run = toast.action?.run
+            dismissToast(toast.id)
+            void run?.()
+          }}
+        >
+          {toast.action.label}
+        </button>
+      {/if}
       <button type="button" class="toast-close" onclick={() => dismissToast(toast.id)} aria-label="關閉通知">
         <X size={13} strokeWidth={2.4} />
       </button>
@@ -111,6 +124,24 @@
     font-weight: 500;
     color: rgba(246, 240, 228, 0.62);
     overflow-wrap: anywhere;
+  }
+
+  .toast-action {
+    flex: none;
+    align-self: center;
+    padding: 5px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 800;
+    color: #ffe2b0;
+    background: rgba(255, 226, 176, 0.14);
+    border: 1px solid rgba(255, 226, 176, 0.35);
+    transition: background-color 0.14s var(--ease);
+  }
+
+  .toast-action:hover {
+    background: rgba(255, 226, 176, 0.28);
+    color: #fff;
   }
 
   .toast-close {

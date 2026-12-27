@@ -41,6 +41,7 @@
     firstName,
     folderLabel,
     formatFullDate,
+    formatInviteWhen,
     formatRelative,
     formatShortDate,
     previewText
@@ -50,6 +51,7 @@
   import { safeLabelColor } from '@/lib/labels'
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
+  import { modalTrap } from '@/lib/modal'
 
   interface Props {
     thread: ThreadDetail | null
@@ -371,73 +373,6 @@
       if (rsvp === 'declined') return 'DECLINED'
     }
     return fallback
-  }
-
-  /** Instant for a naive wall-clock time in an IANA zone (Intl offset trick). */
-  function zonedInstant(naiveIso: string, timeZone: string): Date | null {
-    const m = naiveIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/)
-    if (!m) return null
-    const asUtc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])
-    try {
-      const fmt = new Intl.DateTimeFormat('en-US', {
-        timeZone,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hourCycle: 'h23'
-      })
-      const offsetAt = (ts: number) => {
-        const parts = Object.fromEntries(fmt.formatToParts(new Date(ts)).map((x) => [x.type, x.value]))
-        const zonedAsUtc = Date.UTC(
-          +parts.year,
-          +parts.month - 1,
-          +parts.day,
-          +parts.hour % 24,
-          +parts.minute,
-          +parts.second
-        )
-        return zonedAsUtc - ts
-      }
-      let instant = asUtc - offsetAt(asUtc)
-      instant = asUtc - offsetAt(instant)
-      return new Date(instant)
-    } catch {
-      return null
-    }
-  }
-
-  function formatInviteWhen(inv: CalendarInvite): string {
-    const fmtDate = (d: Date) =>
-      new Intl.DateTimeFormat('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short' }).format(d)
-    const fmtTime = (d: Date) =>
-      new Intl.DateTimeFormat('zh-TW', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)
-    if (inv.allDay) {
-      const start = inv.dtstart
-      const end = inv.dtend
-      return end && end !== start ? `${start} ～ ${end}（全天）` : `${start}（全天）`
-    }
-    const toInstant = (value: string | null | undefined): Date | null => {
-      if (!value) return null
-      if (value.endsWith('Z')) return new Date(value)
-      if (inv.timezone && inv.timezone !== 'UTC') return zonedInstant(value, inv.timezone)
-      return new Date(value)
-    }
-    const start = toInstant(inv.dtstart)
-    if (!start || Number.isNaN(start.getTime())) return inv.dtstart
-    const end = toInstant(inv.dtend)
-    let text = `${fmtDate(start)} ${fmtTime(start)}`
-    if (end && !Number.isNaN(end.getTime())) {
-      text += fmtDate(end) === fmtDate(start) ? ` ～ ${fmtTime(end)}` : ` ～ ${fmtDate(end)} ${fmtTime(end)}`
-    }
-    const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
-    if (inv.timezone && inv.timezone !== localTz) {
-      const wall = inv.dtstart.replace('T', ' ').slice(0, 16)
-      text += `（原時區 ${inv.timezone} ${wall}）`
-    }
-    return text
   }
 
   // ---- DKIM/SPF/DMARC badges ----
@@ -855,7 +790,7 @@
                         <div><dt>收件人</dt><dd>{msg.to.map(contactLabel).join('、') || '（無）'}</dd></div>
                         {#if msg.cc.length > 0}<div><dt>副本</dt><dd>{msg.cc.map(contactLabel).join('、')}</dd></div>{/if}
                         {#if msg.bcc.length > 0}<div><dt>密件副本</dt><dd>{msg.bcc.map(contactLabel).join('、')}</dd></div>{/if}
-                        <div><dt>日期</dt><dd>{formatFullDate(msg.date)}</dd></div>
+                        <div><dt>日期</dt><dd>{formatFullDate(msg.date)}{#if msg.dateSuspect}<span class="date-suspect">（寄件者日期異常，已改用伺服器接收時間）</span>{/if}</dd></div>
                         {#if msg.auth}
                           <div>
                             <dt>驗證</dt>
@@ -974,7 +909,7 @@
                     </section>
                   {/if}
 
-                  <MarkdownView markdown={msg.bodyMd} />
+                  <MarkdownView markdown={msg.bodyMd} blockRemoteImages resetKey={msg.id} />
 
                   {#if msg.attachments.length > 0}
                     <div class="attachments">
@@ -1104,6 +1039,7 @@
         role="dialog"
         aria-modal="true"
         aria-label="轉寄原始郵件"
+        use:modalTrap={{ initialFocus: 'input:not([disabled])' }}
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => {
           if (e.key === 'Escape' && !forwardBusy && !isImeComposing(e)) forwardTarget = null
@@ -2629,6 +2565,11 @@
     color: var(--ink-2);
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .date-suspect {
+    margin-left: 6px;
+    font-size: 11px;
+    color: var(--ember-deep);
   }
   .invite-rrule {
     display: block;

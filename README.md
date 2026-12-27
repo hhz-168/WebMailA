@@ -105,7 +105,15 @@ networks:
 
 > 想對照原始 `onlyoffice/documentserver` 的資源與效能數據，請見 `../onlyoffice-lite/README.md`。
 
-> 若從區網其他裝置連線，請在兩個 `.env` 把 `ONLYOFFICE_PUBLIC_URL` 改成 `http://<你的電腦 IP>:8082`，並確認防火牆放行 8080／8082。
+#### 區網存取（預設不開放，請先讀完本段）
+
+WebMailA 的 API **沒有身分驗證**：任何能連到該埠的人都能讀寫整個郵件庫。因此 `docker-compose.yml` 預設只把埠綁在 `127.0.0.1`（`127.0.0.1:${WEBMAIL_PORT:-8080}:8080`），區網其他裝置連不進來，這是刻意的安全預設。
+
+若確定要在區網其他裝置使用，必須同時完成以下設定，且**僅限可信區網**（家中網路、且你信任連上該網路的每一台裝置），或放在**有身分驗證的反向代理**（例如 Caddy／nginx + Basic Auth、Cloudflare Access）後面；不要直接把埠暴露到網際網路：
+
+1. 把 `docker-compose.yml` 的 ports 改為 `"0.0.0.0:${WEBMAIL_PORT:-8080}:8080"`（或綁你區網網卡的 IP）。
+2. 在 `.env` 設定 `WEBMAIL_ALLOWED_HOSTS=<你的電腦區網 IP 或主機名>`（逗號分隔可多個）。這是 Host 允許清單、不是身分驗證；沒設的話區網請求會被 403 拒絕，設了也只是允許該 Host 連入，任何連得到埠的人仍可讀寫郵件。
+3. 在兩個 `.env` 把 `WEBMAIL_PUBLIC_URL` 與 `ONLYOFFICE_PUBLIC_URL` 改成 `http://<你的電腦 IP>:8080`／`:8082`，並確認防火牆只放行區網來源。OnlyOffice 的 8082 埠同理：檢查 `../onlyoffice-lite/docker-compose.yml` 的 ports 是否也綁 `127.0.0.1`，要區網使用 Office 編輯時才一併放寬。
 
 > 專案結構：WebMailA（本專案）與 `onlyoffice-lite`（獨立共用服務）各自是獨立的 Git 專案，位於同層目錄。`onlyoffice-lite` 的 `.env`、`target/` 與 `WebMailA` 的 `.env`、`data/`、`target/`、`web/node_modules/`、`web/dist/` 都已列入 `.gitignore`，不會進版控。
 
@@ -113,7 +121,7 @@ networks:
 
 ```powershell
 docker build -t webmaila:local .
-docker run --rm -p 8080:8080 -v webmaila-data:/data webmaila:local
+docker run --rm -p 127.0.0.1:8080:8080 -v webmaila-data:/data webmaila:local
 ```
 
 此模式仍可完整使用郵件功能；Office 附件會顯示「OnlyOffice 未連線」並提供下載。
@@ -130,6 +138,8 @@ docker run --rm -p 8080:8080 -v webmaila-data:/data webmaila:local
 | `WEBMAIL_PUBLIC_URL` | WebMailA 對外網址 | `http://localhost:8080` |
 | `WEBMAIL_DATA_DIR` | 郵件庫資料目錄 | `./data` |
 | `WEBMAIL_STATIC_DIR` | 建置後的前端 `dist` 目錄 | `./web/dist` |
+| `WEBMAIL_HOST` | 伺服器綁定位址（預設 `127.0.0.1`；Docker 內為 `0.0.0.0`，由 compose 的埠映射決定暴露範圍）。API 無身分驗證，綁非 loopback 前請讀「區網存取」 | `127.0.0.1` |
+| `WEBMAIL_ALLOWED_HOSTS` | localhost 以外允許的 Host（逗號分隔）。區網／反向代理存取必填；這是 Host 允許清單，不是身分驗證 | `192.168.1.10,mail.example.com` |
 
 未設定 `WEBMAIL_ONLYOFFICE_PUBLIC_URL` 與 `WEBMAIL_ONLYOFFICE_JWT_SECRET` 時，Office 附件可正常下載，點擊開啟會看到 Docker Compose 設定指引。
 
@@ -145,6 +155,8 @@ data/
    ├─ attachments/<email-id>/...   # 原始附件（OnlyOffice 回寫的也是這份檔案）
    └─ media/...                    # 示範信件圖片
 ```
+
+> `.md` 檔是程式產出的郵件庫格式，**請勿在外部直接編輯**（front matter 被改壞會讓該封信在重建 index 時被略過，內文與 index 的 snippet 也會不一致）。要備份請整包備份 `data/`。若 `index.json` 與其 `.bak` 都損壞、程式拒絕啟動，可用 `WEBMAIL_REBUILD_INDEX=1` 啟動一次：程式會先把損壞的 index 改名保留，再從 vault 的 `.md` front matter 重建 index（標籤定義名稱可能退回 id、伺服器資料夾清單需重新同步發現）；平時也可用 `POST /api/vault/rebuild-index`（需 `{"confirm":true}`，重建前會備份目前 index）。啟動時掃描到的孤兒 `.md`、補回的缺失 `.md` 與缺失附件數會顯示在介面上方警告條與 `/api/health` 的 `vaultHealth`，不會靜默忽略。
 
 範例 Markdown 檔：
 

@@ -25,6 +25,8 @@
   import { attachmentExt, formatFileSize } from '@/lib/format'
   import { copyText, downloadAttachment, downloadUpload, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { modalTrap } from '@/lib/modal'
+  import { isImeComposing } from '@/lib/ime'
   import {
     CSV_EXTS,
     MAX_SHEET_COLS,
@@ -474,7 +476,7 @@
 
   // ---------- Lifecycle ----------
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
       close()
       return
@@ -525,7 +527,7 @@
     if (e.target === e.currentTarget) close()
   }}
 >
-  <div class="viewer-modal" role="dialog" aria-modal="true" aria-label={`附件檢視：${attachment.name}`}>
+  <div class="viewer-modal" role="dialog" aria-modal="true" aria-label={`附件檢視：${attachment.name}`} use:modalTrap={{ initialFocus: '.viewer-close-btn' }}>
     <header class="viewer-head">
       <div class="viewer-file">
         <span class="viewer-file-icon">

@@ -1,4 +1,4 @@
-import type { Contact, Email, ThreadSummary } from './types'
+import type { CalendarInvite, Contact, Email, ThreadSummary } from './types'
 
 const WEEKDAYS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六']
 
@@ -38,17 +38,26 @@ export function formatFullDate(value: string): string {
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]} ${time}`
 }
 
-export function formatShortDate(value: string): string {
+export function formatShortDate(value: string, now: Date = new Date()): string {
   const d = parseDate(value)
   if (Number.isNaN(d.getTime())) return ''
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  const time = `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  // A different year (past or future) must be visible: a forged
+  // 2030 date reading as plain "6月15日" hides exactly what matters.
+  return d.getFullYear() === now.getFullYear() ? time : `${d.getFullYear()}年${time}`
 }
 
 export function formatRelative(value: string, now: Date = new Date()): string {
   const d = parseDate(value)
   if (Number.isNaN(d.getTime())) return ''
   const diff = now.getTime() - d.getTime()
-  if (diff < 0) return formatShortDate(value)
+  if (diff < 0) {
+    // Future mail (sender clock skew or forgery): same-day shows the
+    // time, anything further shows the date with its year.
+    return sameLocalDay(d, now)
+      ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+      : formatShortDate(value, now)
+  }
   const mins = Math.floor(diff / 60_000)
   if (mins < 1) return '剛剛'
   if (mins < 60) return `${mins} 分鐘前`
@@ -279,3 +288,103 @@ export const KEYBOARD_HINTS: Array<{ keys: string; label: string }> = [
   { keys: '⌘K', label: '命令面板' },
   { keys: '?', label: '快捷鍵說明' }
 ]
+
+/** Instant for a naive wall-clock time in an IANA zone (Intl offset trick),
+ * or in a fixed `UTC±HH:MM` offset (custom VTIMEZONE zones). Null when the
+ * zone name is not recognised — callers must name it, not guess. */
+export function zonedInstant(naiveIso: string, timeZone: string): Date | null {
+  const m = naiveIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/)
+  if (!m) return null
+  const asUtc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])
+  const offset = timeZone.match(/^UTC([+-])(\d{2}):(\d{2})$/)
+  if (offset) {
+    const sign = offset[1] === '-' ? -1 : 1
+    return new Date(asUtc - sign * (+offset[2] * 60 + +offset[3]) * 60_000)
+  }
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    })
+    const offsetAt = (ts: number) => {
+      const parts = Object.fromEntries(fmt.formatToParts(new Date(ts)).map((x) => [x.type, x.value]))
+      const zonedAsUtc = Date.UTC(
+        +parts.year,
+        +parts.month - 1,
+        +parts.day,
+        +parts.hour % 24,
+        +parts.minute,
+        +parts.second
+      )
+      return zonedAsUtc - ts
+    }
+    let instant = asUtc - offsetAt(asUtc)
+    instant = asUtc - offsetAt(instant)
+    return new Date(instant)
+  } catch {
+    return null
+  }
+}
+
+function inviteInstant(value: string | null | undefined, timeZone: string | null | undefined): Date | null {
+  if (!value) return null
+  if (value.endsWith('Z')) return new Date(value)
+  if (timeZone && timeZone !== 'UTC') return zonedInstant(value, timeZone)
+  return new Date(value)
+}
+
+/** Display string for a calendar invite's start/end.
+ * DTEND may carry its own time zone; all-day DTEND is exclusive (the
+ * day after the last day), so it displays as end-1. An unrecognised
+ * zone is named with the wall time instead of being silently treated
+ * as local time. */
+export function formatInviteWhen(inv: CalendarInvite): string {
+  const fmtDate = (d: Date) =>
+    new Intl.DateTimeFormat('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short' }).format(d)
+  const fmtTime = (d: Date) =>
+    new Intl.DateTimeFormat('zh-TW', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)
+  if (inv.allDay) {
+    const start = inv.dtstart
+    let displayEnd: string | null = null
+    if (inv.dtend && inv.dtend > start) {
+      const endDate = new Date(`${inv.dtend}T00:00:00Z`)
+      if (!Number.isNaN(endDate.getTime())) {
+        endDate.setUTCDate(endDate.getUTCDate() - 1)
+        displayEnd = endDate.toISOString().slice(0, 10)
+      }
+    }
+    return displayEnd && displayEnd > start ? `${start} ～ ${displayEnd}（全天）` : `${start}（全天）`
+  }
+  const endZone = inv.dtendTimezone ?? inv.timezone
+  const start = inviteInstant(inv.dtstart, inv.timezone)
+  if (!start || Number.isNaN(start.getTime())) {
+    // Unrecognised zone (or unparseable value): show the wall time
+    // and name the zone rather than pretending it is local.
+    const wall = inv.dtstart.replace('T', ' ').slice(0, 16)
+    const endWall = inv.dtend ? ` ～ ${inv.dtend.replace('T', ' ').slice(0, 16)}` : ''
+    return inv.timezone ? `${wall}${endWall}（時區 ${inv.timezone}，無法換算）` : `${wall}${endWall}`
+  }
+  const end = inviteInstant(inv.dtend, endZone)
+  let text = `${fmtDate(start)} ${fmtTime(start)}`
+  if (end && !Number.isNaN(end.getTime())) {
+    text += fmtDate(end) === fmtDate(start) ? ` ～ ${fmtTime(end)}` : ` ～ ${fmtDate(end)} ${fmtTime(end)}`
+  } else if (inv.dtend && endZone && endZone !== inv.timezone) {
+    text += ` ～ ${inv.dtend.replace('T', ' ').slice(0, 16)}（結束時區 ${endZone}，無法換算）`
+  }
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
+  if (inv.timezone && inv.timezone !== localTz && inv.timezone !== 'UTC') {
+    const wall = inv.dtstart.replace('T', ' ').slice(0, 16)
+    text += `（原時區 ${inv.timezone} ${wall}）`
+  }
+  if (endZone && inv.timezone && endZone !== inv.timezone && inv.dtend) {
+    const wall = inv.dtend.replace('T', ' ').slice(0, 16)
+    text += `（結束原時區 ${endZone} ${wall}）`
+  }
+  return text
+}

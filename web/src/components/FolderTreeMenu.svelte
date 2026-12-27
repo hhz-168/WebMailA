@@ -93,7 +93,15 @@
       top = pos.top
       ready = true
     }
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
     requestAnimationFrame(() => searchEl?.focus())
+    return () => {
+      const active = document.activeElement
+      const focusInsideOrLost =
+        !active || active === document.body || menuEl?.contains(active as Node)
+      if (focusInsideOrLost && previouslyFocused?.isConnected) previouslyFocused.focus()
+    }
   })
 
   $effect(() => {

@@ -340,6 +340,29 @@ export const api = {
     return res.text()
   },
 
+  /** Import one .eml file as a local-only inbox message. */
+  async importEml(file: File): Promise<import('./types').ImportEmlResult> {
+    const form = new FormData()
+    form.append('file', file, file.name || 'message.eml')
+    let res: Response
+    try {
+      res = await fetch(apiUrl('/api/emails/import-eml'), { method: 'POST', body: form })
+    } catch {
+      throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+    }
+    if (!res.ok) {
+      let message = `匯入失敗（HTTP ${res.status}）`
+      try {
+        const data = (await res.json()) as { error?: string }
+        if (data?.error) message = data.error
+      } catch {
+        // ignore
+      }
+      throw new ApiError(message, res.status)
+    }
+    return (await res.json()) as import('./types').ImportEmlResult
+  },
+
   createLabel(name: string, color: string): Promise<LabelInfo> {
     return request<LabelInfo>('/api/labels', {
       method: 'POST',

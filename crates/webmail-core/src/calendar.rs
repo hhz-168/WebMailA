@@ -155,14 +155,269 @@ fn mailto_email(value: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).trim().to_string()
+    let decoded = String::from_utf8_lossy(&out).trim().to_string();
+    // Percent-decoding must not smuggle CR/LF (or other controls /
+    // structural characters) into an address that is later echoed into
+    // an RSVP .ics: `org@example.com%0D%0AATTENDEE...` would otherwise
+    // inject whole content lines. Such an "address" is rejected whole.
+    if decoded
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | ';' | ':' | ',' | '\\' | '(' | ')' | '[' | ']'))
+    {
+        return String::new();
+    }
+    decoded
+}
+
+/// Strip characters that must never appear inside an address written
+/// into a generated .ics line (defense in depth for organizer/attendee
+/// values that arrived via stored data rather than this parser).
+fn sanitize_ics_email(email: &str) -> String {
+    email
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '<' | '>' | '"' | ';' | ':' | ',' | '\\' | '(' | ')' | '[' | ']')
+        })
+        .collect()
+}
+
+/// Outlook/Exchange writes Windows time-zone names as TZID instead of
+/// IANA names. Map the common ones so the UI can convert with Intl;
+/// anything unmapped is kept verbatim and named, never guessed.
+fn windows_tz_to_iana(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Dateline Standard Time" => "Etc/GMT+12",
+        "UTC-11" => "Etc/GMT+11",
+        "Aleutian Standard Time" | "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "Marquesas Standard Time" => "Pacific/Marquesas",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "UTC-09" => "Etc/GMT+9",
+        "Pacific Standard Time (Mexico)" => "America/Tijuana",
+        "UTC-08" => "Etc/GMT+8",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "US Mountain Standard Time" => "America/Phoenix",
+        "Mountain Standard Time (Mexico)" => "America/Mazatlan",
+        "Mountain Standard Time" => "America/Denver",
+        "Yukon Standard Time" => "America/Whitehorse",
+        "Central America Standard Time" => "America/Guatemala",
+        "Central Standard Time" => "America/Chicago",
+        "Easter Island Standard Time" => "Pacific/Easter",
+        "Central Standard Time (Mexico)" => "America/Mexico_City",
+        "Canada Central Standard Time" => "America/Regina",
+        "SA Pacific Standard Time" => "America/Bogota",
+        "Eastern Standard Time (Mexico)" => "America/Cancun",
+        "Eastern Standard Time" => "America/New_York",
+        "Haiti Standard Time" => "America/Port-au-Prince",
+        "Cuba Standard Time" => "America/Havana",
+        "US Eastern Standard Time" => "America/Indiana/Indianapolis",
+        "Turks And Caicos Standard Time" => "America/Grand_Turk",
+        "Paraguay Standard Time" => "America/Asuncion",
+        "Atlantic Standard Time" => "America/Halifax",
+        "Venezuela Standard Time" => "America/Caracas",
+        "Central Brazilian Standard Time" => "America/Cuiaba",
+        "SA Western Standard Time" => "America/La_Paz",
+        "Pacific SA Standard Time" => "America/Santiago",
+        "Newfoundland Standard Time" => "America/St_Johns",
+        "Tocantins Standard Time" => "America/Araguaina",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "SA Eastern Standard Time" => "America/Cayenne",
+        "Argentina Standard Time" => "America/Argentina/Buenos_Aires",
+        "Montevideo Standard Time" => "America/Montevideo",
+        "Magallanes Standard Time" => "America/Punta_Arenas",
+        "Saint Pierre Standard Time" => "America/Miquelon",
+        "Bahia Standard Time" => "America/Bahia",
+        "UTC-02" => "Etc/GMT+2",
+        "Azores Standard Time" => "Atlantic/Azores",
+        "Cape Verde Standard Time" => "Atlantic/Cape_Verde",
+        "UTC" | "GMT Standard Time" => "Europe/London",
+        "Greenwich Standard Time" => "Atlantic/Reykjavik",
+        "Sao Tome Standard Time" => "Africa/Sao_Tome",
+        "Morocco Standard Time" => "Africa/Casablanca",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Romance Standard Time" => "Europe/Paris",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "W. Central Africa Standard Time" => "Africa/Lagos",
+        "Jordan Standard Time" => "Asia/Amman",
+        "GTB Standard Time" => "Europe/Bucharest",
+        "Middle East Standard Time" => "Asia/Beirut",
+        "Egypt Standard Time" => "Africa/Cairo",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "Syria Standard Time" => "Asia/Damascus",
+        "West Bank Standard Time" => "Asia/Hebron",
+        "South Africa Standard Time" => "Africa/Johannesburg",
+        "FLE Standard Time" => "Europe/Kyiv",
+        "Israel Standard Time" => "Asia/Jerusalem",
+        "South Sudan Standard Time" => "Africa/Juba",
+        "Kaliningrad Standard Time" => "Europe/Kaliningrad",
+        "Sudan Standard Time" => "Africa/Khartoum",
+        "Libya Standard Time" => "Africa/Tripoli",
+        "Namibia Standard Time" => "Africa/Windhoek",
+        "Arabic Standard Time" => "Asia/Baghdad",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Arab Standard Time" => "Asia/Riyadh",
+        "Belarus Standard Time" => "Europe/Minsk",
+        "Russian Standard Time" => "Europe/Moscow",
+        "E. Africa Standard Time" => "Africa/Nairobi",
+        "Iran Standard Time" => "Asia/Tehran",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Astrakhan Standard Time" => "Europe/Astrakhan",
+        "Azerbaijan Standard Time" => "Asia/Baku",
+        "Russia Time Zone 3" => "Europe/Samara",
+        "Mauritius Standard Time" => "Indian/Mauritius",
+        "Saratov Standard Time" => "Europe/Saratov",
+        "Georgian Standard Time" => "Asia/Tbilisi",
+        "Volgograd Standard Time" => "Europe/Volgograd",
+        "Caucasus Standard Time" => "Asia/Yerevan",
+        "Afghanistan Standard Time" => "Asia/Kabul",
+        "West Asia Standard Time" => "Asia/Tashkent",
+        "Ekaterinburg Standard Time" => "Asia/Yekaterinburg",
+        "Pakistan Standard Time" => "Asia/Karachi",
+        "Qyzylorda Standard Time" => "Asia/Qyzylorda",
+        "India Standard Time" => "Asia/Kolkata",
+        "Sri Lanka Standard Time" => "Asia/Colombo",
+        "Nepal Standard Time" => "Asia/Kathmandu",
+        "Central Asia Standard Time" => "Asia/Almaty",
+        "Bangladesh Standard Time" => "Asia/Dhaka",
+        "Omsk Standard Time" => "Asia/Omsk",
+        "Myanmar Standard Time" => "Asia/Yangon",
+        "SE Asia Standard Time" => "Asia/Bangkok",
+        "Altai Standard Time" => "Asia/Barnaul",
+        "W. Mongolia Standard Time" => "Asia/Hovd",
+        "North Asia Standard Time" => "Asia/Krasnoyarsk",
+        "N. Central Asia Standard Time" => "Asia/Novosibirsk",
+        "Tomsk Standard Time" => "Asia/Tomsk",
+        "China Standard Time" => "Asia/Shanghai",
+        "North Asia East Standard Time" => "Asia/Irkutsk",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "W. Australia Standard Time" => "Australia/Perth",
+        "Taipei Standard Time" => "Asia/Taipei",
+        "Ulaanbaatar Standard Time" => "Asia/Ulaanbaatar",
+        "Aus Central W. Standard Time" => "Australia/Eucla",
+        "Transbaikal Standard Time" => "Asia/Chita",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "North Korea Standard Time" => "Asia/Pyongyang",
+        "Korea Standard Time" => "Asia/Seoul",
+        "Yakutsk Standard Time" => "Asia/Yakutsk",
+        "Cen. Australia Standard Time" => "Australia/Adelaide",
+        "AUS Central Standard Time" => "Australia/Darwin",
+        "E. Australia Standard Time" => "Australia/Brisbane",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "West Pacific Standard Time" => "Pacific/Port_Moresby",
+        "Tasmania Standard Time" => "Australia/Hobart",
+        "Vladivostok Standard Time" => "Asia/Vladivostok",
+        "Lord Howe Standard Time" => "Australia/Lord_Howe",
+        "Bougainville Standard Time" => "Pacific/Bougainville",
+        "Russia Time Zone 10" => "Asia/Srednekolymsk",
+        "Magadan Standard Time" => "Asia/Magadan",
+        "Norfolk Standard Time" => "Pacific/Norfolk",
+        "Sakhalin Standard Time" => "Asia/Sakhalin",
+        "Central Pacific Standard Time" => "Pacific/Guadalcanal",
+        "Russia Time Zone 11" => "Asia/Kamchatka",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        "UTC+12" => "Etc/GMT-12",
+        "Fiji Standard Time" => "Pacific/Fiji",
+        "Chatham Islands Standard Time" => "Pacific/Chatham",
+        "UTC+13" => "Etc/GMT-13",
+        "Tonga Standard Time" => "Pacific/Tongatapu",
+        "Samoa Standard Time" => "Pacific/Apia",
+        "Line Islands Standard Time" => "Pacific/Kiritimati",
+        _ => return None,
+    })
+}
+
+/// Normalise a TZID for storage: strip a leading `/` (some generators),
+/// map Windows names to IANA, and resolve a custom TZID through its
+/// VTIMEZONE fixed offset (`UTC+09:00`) when the payload declares one.
+/// Unrecognised names pass through verbatim.
+fn normalize_tzid(raw: &str, vtimezone_offsets: &[(String, String)]) -> String {
+    let name = raw.trim().trim_matches('"').trim_start_matches('/').trim();
+    if let Some(iana) = windows_tz_to_iana(name) {
+        return iana.to_string();
+    }
+    if name.contains('/') || name == "UTC" {
+        return name.to_string();
+    }
+    if let Some((_, offset)) = vtimezone_offsets.iter().find(|(tzid, _)| tzid == name) {
+        return offset.clone();
+    }
+    name.to_string()
+}
+
+/// Extract `TZID -> UTC±HH:MM` from VTIMEZONE components (STANDARD
+/// offset preferred; DST transition rules are not evaluated, so this
+/// is a fixed-offset approximation used only for custom TZIDs that
+/// have no IANA name).
+fn vtimezone_offsets(props: &[IcsProperty]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut current_tzid: Option<String> = None;
+    let mut in_vtimezone = false;
+    let mut component = String::new();
+    let mut standard: Option<String> = None;
+    let mut daylight: Option<String> = None;
+    let format_offset = |value: &str| -> Option<String> {
+        let v = value.trim();
+        let (sign, rest) = match v.strip_prefix('-') {
+            Some(rest) => ('-', rest),
+            None => ('+', v.strip_prefix('+').unwrap_or(v)),
+        };
+        if rest.len() >= 4 && rest.bytes().take(4).all(|b| b.is_ascii_digit()) {
+            Some(format!("UTC{sign}{}:{}", &rest[0..2], &rest[2..4]))
+        } else {
+            None
+        }
+    };
+    for prop in props {
+        match prop.name.as_str() {
+            "BEGIN" if prop.value.eq_ignore_ascii_case("VTIMEZONE") => {
+                in_vtimezone = true;
+                current_tzid = None;
+                standard = None;
+                daylight = None;
+            }
+            "END" if prop.value.eq_ignore_ascii_case("VTIMEZONE") && in_vtimezone => {
+                if let Some(tzid) = current_tzid.take() {
+                    if let Some(offset) = standard.take().or_else(|| daylight.take()) {
+                        out.push((tzid, offset));
+                    }
+                }
+                in_vtimezone = false;
+            }
+            "BEGIN" if in_vtimezone => component = prop.value.trim().to_ascii_uppercase(),
+            "TZID" if in_vtimezone && component.is_empty() => {
+                current_tzid = Some(prop.value.trim().trim_matches('"').to_string());
+            }
+            "TZOFFSETTO" if in_vtimezone => {
+                if let Some(offset) = format_offset(&prop.value) {
+                    if component == "DAYLIGHT" {
+                        daylight = Some(offset);
+                    } else {
+                        standard = Some(offset);
+                    }
+                }
+            }
+            "END" if in_vtimezone => component.clear(),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Convert an iCalendar DATE / DATE-TIME value into the stored ISO form.
-/// Returns (iso, timezone, all_day).
-fn convert_datetime(prop: &IcsProperty) -> (String, Option<String>, bool) {
+/// Returns (iso, timezone, all_day). The timezone is normalised
+/// (Windows TZID -> IANA, custom TZID -> its VTIMEZONE fixed offset);
+/// unrecognised names are kept verbatim.
+fn convert_datetime(
+    prop: &IcsProperty,
+    vtimezone_offsets: &[(String, String)],
+) -> (String, Option<String>, bool) {
     let value = prop.value.trim();
-    let tzid = prop.param("TZID").map(|s| s.trim().trim_matches('"').to_string());
+    let tzid = prop
+        .param("TZID")
+        .map(|s| normalize_tzid(s, vtimezone_offsets));
     let is_date = prop
         .param("VALUE")
         .map(|v| v.eq_ignore_ascii_case("DATE"))
@@ -255,6 +510,7 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
         dtstart_raw: None,
         dtend_raw: None,
         timezone: None,
+        dtend_timezone: None,
         all_day: false,
         location: String::new(),
         organizer: None,
@@ -265,6 +521,7 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
         rsvp: None,
         superseded: false,
     };
+    let tz_offsets = vtimezone_offsets(&props);
     let mut in_event = false;
     // Nested components (VALARM etc.) carry their own DESCRIPTION /
     // SUMMARY-like properties that must not overwrite the event's.
@@ -293,15 +550,18 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
             "STATUS" => invite.status = truncate_chars(prop.value.trim().to_ascii_uppercase(), 32),
             "RRULE" => invite.rrule = Some(truncate_chars(prop.value.trim().to_string(), 1000)),
             "DTSTART" => {
-                let (iso, tz, all_day) = convert_datetime(prop);
+                let (iso, tz, all_day) = convert_datetime(prop, &tz_offsets);
                 invite.dtstart = iso;
                 invite.timezone = tz;
                 invite.all_day = all_day;
                 invite.dtstart_raw = Some(prop.raw_line.clone());
             }
             "DTEND" => {
-                let (iso, _, _) = convert_datetime(prop);
+                // DTEND may carry a different TZID than DTSTART; keep
+                // its own zone or the end instant is silently wrong.
+                let (iso, tz, _) = convert_datetime(prop, &tz_offsets);
                 invite.dtend = Some(iso);
+                invite.dtend_timezone = tz;
                 invite.dtend_raw = Some(prop.raw_line.clone());
             }
             "ORGANIZER" => {
@@ -358,6 +618,7 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
     invite.dtstart_raw = invite.dtstart_raw.map(|v| truncate_chars(v, 500));
     invite.dtend_raw = invite.dtend_raw.map(|v| truncate_chars(v, 500));
     invite.timezone = invite.timezone.map(|v| truncate_chars(v, 100));
+    invite.dtend_timezone = invite.dtend_timezone.map(|v| truncate_chars(v, 100));
     if invite.uid.is_empty() && invite.summary.is_empty() && invite.dtstart.is_empty() {
         return None;
     }
@@ -394,23 +655,27 @@ pub fn build_rsvp_ics(invite: &CalendarInvite, me: &Contact, partstat: &str) -> 
         format!("SEQUENCE:{}", invite.sequence),
         format!("DTSTAMP:{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
     ];
+    // Raw DTSTART/DTEND lines are echoed verbatim (the organizer's
+    // zone/form must round-trip), but never let a stored value smuggle
+    // extra content lines into the reply.
+    let single_line = |raw: &str| raw.chars().filter(|c| *c != '\r' && *c != '\n').collect::<String>();
     if let Some(raw) = &invite.dtstart_raw {
-        lines.push(raw.clone());
+        lines.push(single_line(raw));
     }
     if let Some(raw) = &invite.dtend_raw {
-        lines.push(raw.clone());
+        lines.push(single_line(raw));
     }
     if !invite.summary.is_empty() {
         lines.push(format!("SUMMARY:{}", escape_text(&invite.summary)));
     }
     if let Some(org) = &invite.organizer {
         if org.name.trim().is_empty() {
-            lines.push(format!("ORGANIZER:mailto:{}", org.email));
+            lines.push(format!("ORGANIZER:mailto:{}", sanitize_ics_email(&org.email)));
         } else {
             lines.push(format!(
                 "ORGANIZER;CN={}:mailto:{}",
                 org.name.trim().chars().map(|c| if c.is_control() || matches!(c, '"' | ';' | ':' | ',') { ' ' } else { c }).collect::<String>(),
-                org.email
+                sanitize_ics_email(&org.email)
             ));
         }
     }
@@ -418,12 +683,12 @@ pub fn build_rsvp_ics(invite: &CalendarInvite, me: &Contact, partstat: &str) -> 
     if cn.is_empty() {
         lines.push(format!(
             "ATTENDEE;PARTSTAT={partstat}:mailto:{}",
-            me.email.trim()
+            sanitize_ics_email(&me.email)
         ));
     } else {
         lines.push(format!(
             "ATTENDEE;CN={cn};PARTSTAT={partstat}:mailto:{}",
-            me.email.trim()
+            sanitize_ics_email(&me.email)
         ));
     }
     lines.push("END:VEVENT".to_string());
@@ -584,6 +849,67 @@ END:VCALENDAR\r\n";
         let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:evt-bad\nDTSTART:20261340T256060Z\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
         let inv = parse_calendar_invite(ics, None).unwrap();
         assert_eq!(inv.dtstart, "20261340T256060Z");
+    }
+
+
+    #[test]
+    fn dtend_keeps_its_own_timezone() {
+        let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:u1\nDTSTART;TZID=America/New_York:20270115T100000\nDTEND;TZID=Asia/Taipei:20270116T000000\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(inv.dtend_timezone.as_deref(), Some("Asia/Taipei"));
+        assert_eq!(inv.dtend.as_deref(), Some("2027-01-16T00:00:00"));
+        // RSVP still echoes the original lines verbatim.
+        let me = Contact::new("Ming", "ming@example.com");
+        let rsvp = build_rsvp_ics(&inv, &me, "ACCEPTED");
+        assert!(rsvp.contains("DTSTART;TZID=America/New_York:20270115T100000"));
+        assert!(rsvp.contains("DTEND;TZID=Asia/Taipei:20270116T000000"));
+    }
+
+    #[test]
+    fn windows_tzid_maps_to_iana_and_custom_tzid_uses_vtimezone_offset() {
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u2\nDTSTART;TZID=Eastern Standard Time:20270115T100000\nDTEND;TZID=Eastern Standard Time:20270115T110000\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(inv.dtend_timezone.as_deref(), Some("America/New_York"));
+
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Customized Time Zone\nBEGIN:STANDARD\nDTSTART:16011104T020000\nTZOFFSETFROM:+0900\nTZOFFSETTO:+0900\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:u3\nDTSTART;TZID=Customized Time Zone:20270115T100000\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.timezone.as_deref(), Some("UTC+09:00"));
+
+        // Unrecognised TZID with no VTIMEZONE: kept verbatim so the UI
+        // can name it instead of pretending to convert.
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u4\nDTSTART;TZID=Mars/Olympus:20270115T100000\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.timezone.as_deref(), Some("Mars/Olympus"));
+    }
+
+    #[test]
+    fn organizer_percent_encoded_crlf_cannot_inject_rsvp_lines() {
+        let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:u5\nDTSTART:20270115T100000Z\nSUMMARY:meet\nORGANIZER:mailto:org@example.com%0D%0AATTENDEE;PARTSTAT=ACCEPTED:mailto:victim@example.com%0D%0AX-INJECTED:yes\nATTENDEE:mailto:ming@example.com\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert!(inv.organizer.is_none(), "control-char address must be rejected: {:?}", inv.organizer);
+        let me = Contact::new("Ming", "ming@example.com");
+        let rsvp = build_rsvp_ics(&inv, &me, "ACCEPTED");
+        assert!(!rsvp.lines().any(|l| l.starts_with("X-INJECTED")));
+        assert!(!rsvp.contains("victim@example.com"));
+    }
+
+    #[test]
+    fn rsvp_ics_sanitizes_stored_email_fields() {
+        // Even if a stored invite somehow carries a poisoned organizer
+        // address, the generated .ics must stay single-line per field.
+        let mut inv = parse_calendar_invite(INVITE, Some("REQUEST")).unwrap();
+        inv.organizer = Some(Contact::new(
+            "Org",
+            "org@example.com\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:victim@example.com",
+        ));
+        let me = Contact::new("Ming", "ming@example.com");
+        let rsvp = build_rsvp_ics(&inv, &me, "ACCEPTED");
+        assert!(
+            !rsvp.lines().any(|l| l.starts_with("ATTENDEE;PARTSTAT=ACCEPTED:mailto:victim")),
+            "{rsvp}"
+        );
     }
 
 }

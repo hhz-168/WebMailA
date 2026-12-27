@@ -21,6 +21,7 @@
   import { api } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
+  import { modalTrap } from '@/lib/modal'
   import { folderPathsEqual } from '@/lib/folderOps'
   import { saveWarning } from '@/lib/settingsGuard'
 
@@ -28,9 +29,32 @@
     onClose: () => void
     onSaved: (settings: SettingsPublic) => Promise<void> | void
     onSynced: (report: SyncReport) => Promise<void> | void
+    onImported?: () => void
   }
 
-  let { onClose, onSaved, onSynced }: Props = $props()
+  let { onClose, onSaved, onSynced, onImported }: Props = $props()
+  let importingEml = $state(false)
+
+  async function handleImportEml(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file || importingEml) return
+    importingEml = true
+    try {
+      const result = await api.importEml(file)
+      if (result.added > 0) {
+        pushToast('已匯入 .eml 郵件', 'success', result.warnings.join('；') || '已存入收件匣（本機郵件，不會同步回伺服器）')
+        onImported?.()
+      } else {
+        pushToast('這封郵件已存在', 'info', '相同郵件已在郵件庫中，未重複匯入')
+      }
+    } catch (err) {
+      pushToast('匯入 .eml 失敗', 'error', err instanceof Error ? err.message : String(err))
+    } finally {
+      importingEml = false
+    }
+  }
 
   interface Preset {
     id: string
@@ -515,7 +539,7 @@
     if (e.target === e.currentTarget) requestClose()
   }}
 >
-  <section class="settings-panel" role="dialog" aria-modal="true" aria-label="帳號與 IMAP/SMTP 設定">
+  <section class="settings-panel" role="dialog" aria-modal="true" aria-label="帳號與 IMAP/SMTP 設定" use:modalTrap={{ initialFocus: '.settings-body input:not([disabled])' }}>
     <header class="settings-head">
       <div class="head-left">
         <span class="head-icon"><Settings size={17} strokeWidth={2.1} /></span>
@@ -850,6 +874,26 @@
             <Send size={13} />
             一般建議：<code>SSL/TLS</code> 用 465 埠、<code>STARTTLS</code> 用 587 埠。若未設定 SMTP，傳送仍會把郵件存到「已寄出」資料夾（純本機模式）。
           </p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Inbox size={16} /></span>
+            <div>
+              <h3>匯入 .eml 檔案</h3>
+              <p>把單封 .eml 郵件匯入收件匣，成為本機郵件（不會同步回伺服器）。重複郵件會自動略過，上限 50MB。</p>
+            </div>
+          </div>
+          <label class="btn btn-outline" style="cursor: pointer; align-self: flex-start">
+            {importingEml ? '匯入中…' : '選擇 .eml 檔案'}
+            <input
+              type="file"
+              accept=".eml,message/rfc822"
+              style="display: none"
+              disabled={importingEml}
+              onchange={(e) => void handleImportEml(e)}
+            />
+          </label>
         </section>
 
       {/if}

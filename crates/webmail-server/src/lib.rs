@@ -38,6 +38,11 @@ pub struct AppState {
     /// send two METHOD:REPLY mails for the same invite; the second
     /// request observes the recorded RSVP state and becomes a no-op.
     pub rsvp_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-attachment OnlyOffice callback locks: callbacks for one
+    /// attachment are downloaded + stored in arrival order, so a slow
+    /// stale download cannot finish after (and overwrite) a newer
+    /// save. Keyed by `email_id/attachment_id`.
+    pub office_locks: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -46,7 +51,13 @@ impl AppState {
             .timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { store, http, sync: Arc::new(SyncCoordinator::new()), rsvp_lock: Arc::new(tokio::sync::Mutex::new(())) }
+        Self {
+            store,
+            http,
+            sync: Arc::new(SyncCoordinator::new()),
+            rsvp_lock: Arc::new(tokio::sync::Mutex::new(())),
+            office_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
     }
 }
 
@@ -344,6 +355,8 @@ fn api_router() -> Router<AppState> {
         .route("/labels/{id}", put(update_label).delete(delete_label))
         .route("/threads", get(list_threads))
         .route("/threads/{id}", get(get_thread))
+        .route("/emails/import-eml", post(import_eml).layer(DefaultBodyLimit::max(50 * 1024 * 1024)))
+        .route("/vault/rebuild-index", post(rebuild_index))
         .route("/emails/bulk", post(bulk))
         .route("/emails/bulk-query", post(bulk_query))
         .route("/emails/send", post(send_mail))
@@ -532,6 +545,7 @@ fn enriched_sync_status(state: &AppState) -> webmail_core::idle::SyncStatus {
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    let vault_health = state.store.vault_health();
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -539,7 +553,92 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "idle": enriched_sync_status(&state),
         // Boolean only: never disclose the vault's absolute path here.
         "vaultConfigured": true,
+        // Startup data-aging scan (orphan .md, healed/missing files,
+        // index loaded from backup). Counts + warnings, no paths.
+        "vaultHealth": vault_health,
+        "warnings": vault_health.warnings,
     }))
+}
+
+/// Import one uploaded .eml file as a local-only inbox message.
+/// Same poison-mail caps as IMAP import; duplicates (same
+/// Message-ID + content) are skipped, same-ID different content is
+/// kept as a second message.
+async fn import_eml(State(state): State<AppState>, mut multipart: Multipart) -> Response {
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let file_name = field.file_name().map(|s| s.to_string());
+                if file_name.is_none() && field.name() != Some("file") {
+                    continue;
+                }
+                let bytes = match field.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return error_json(
+                            err.status(),
+                            format!("讀取上傳內容失敗（可能超過 50MB 上限）：{err}"),
+                        )
+                    }
+                };
+                if bytes.is_empty() {
+                    return error_json(StatusCode::BAD_REQUEST, "上傳的 .eml 檔案是空的");
+                }
+                let Some(msg) = mailio::parse_eml_bytes(&bytes) else {
+                    return error_json(
+                        StatusCode::BAD_REQUEST,
+                        "無法解析這個檔案，請確認它是有效的 .eml（RFC 822）郵件",
+                    );
+                };
+                let warnings = msg.warnings.clone();
+                return match state.store.import_incoming(vec![msg]) {
+                    Ok(report) => (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "added": report.added,
+                            "updated": report.updated,
+                            "skipped": report.skipped,
+                            "warnings": warnings,
+                        })),
+                    )
+                        .into_response(),
+                    Err(err) => store_error_response(err),
+                };
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return error_json(err.status(), format!("上傳格式錯誤（可能超過大小上限）：{err}"))
+            }
+        }
+    }
+    error_json(StatusCode::BAD_REQUEST, "沒有收到上傳的 .eml 檔案")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RebuildIndexRequest {
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Rebuild index.json from vault .md front matter (recovery path).
+/// Requires explicit confirm; the current index is backed up first.
+async fn rebuild_index(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<RebuildIndexRequest>,
+) -> Response {
+    if !req.confirm {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "重建 index 需要 confirm: true（重建前會先備份目前的 index.json）",
+        );
+    }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.rebuild_index_from_vault(true)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => store_error_response(err),
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("重建工作失敗：{err}")),
+    }
 }
 
 async fn bootstrap(State(state): State<AppState>) -> Json<Bootstrap> {
@@ -2186,6 +2285,22 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
         }
     }
 
+    // The callback reference is bound to the editor session's
+    // document key. A signed payload naming a different key is a
+    // late/duplicate callback from an older session: acknowledge it
+    // idempotently (error 0, so the Document Server stops retrying)
+    // without letting it overwrite newer edits.
+    if let Some(expected_key) = &claims.doc_key {
+        let payload_key = payload.get("key").and_then(Value::as_str);
+        if payload_key != Some(expected_key.as_str()) {
+            eprintln!(
+                "[onlyoffice] 忽略舊工作階段的 callback（附件 {}）：payload key 與開啟時的文件 key 不符",
+                claims.attachment_id
+            );
+            return Ok(());
+        }
+    }
+
     // Status and download URL come ONLY from the signed payload. The
     // unsigned JSON body is never trusted for either (an attacker who can
     // reach this endpoint must not be able to point the download at an
@@ -2202,12 +2317,30 @@ async fn handle_office_callback(state: &AppState, ref_token: &str, headers: &Hea
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|u| !u.is_empty())
-                .ok_or_else(|| "callback 簽章 payload 缺少下載網址".to_string())?;
-            let bytes = download_office_result(url).await?;
+                .ok_or_else(|| "callback 簽章 payload 缺少下載網址".to_string())?
+                .to_string();
+            // Serialize download + store per attachment: without this,
+            // a slow stale download finishing after a fast newer save
+            // would overwrite it (arrival order must win).
+            let lock = {
+                let mut locks = state.office_locks.lock().unwrap_or_else(|e| e.into_inner());
+                if locks.len() > 4096 {
+                    locks.clear();
+                }
+                locks
+                    .entry(format!("{}/{}", claims.email_id, claims.attachment_id))
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+            let _guard = lock.lock().await;
+            let bytes = download_office_result(&url).await?;
             if bytes.is_empty() {
                 return Err("編輯結果是空檔案，拒絕覆寫原附件".to_string());
             }
-            state.store.store_office_result(&claims, &bytes).map_err(|e| format!("寫回附件失敗：{e}"))?;
+            state
+                .store
+                .store_office_result(&claims, &bytes, status)
+                .map_err(|e| format!("寫回附件失敗：{e}"))?;
             Ok(())
         }
         // 1 = editing, 4 = closed without changes.
@@ -2746,8 +2879,9 @@ mod tests {
         let cb_url = session.config["editorConfig"]["callbackUrl"].as_str().unwrap().to_string();
         let cb_path = cb_url.strip_prefix("http://webmail:8080").unwrap().to_string();
 
-        // Signed payload has status but NO url; body tries to inject one.
-        let token = encode(&Header::new(Algorithm::HS256), &json!({"status": 2}), &EncodingKey::from_secret(secret.as_bytes())).unwrap();
+        // Signed payload has status + the session doc key but NO url;
+        // body tries to inject one.
+        let token = encode(&Header::new(Algorithm::HS256), &json!({"status": 2, "key": session.doc_key}), &EncodingKey::from_secret(secret.as_bytes())).unwrap();
         let req = Request::builder()
             .method("POST")
             .uri(&cb_path)
@@ -2767,6 +2901,41 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(body_json(resp).await["error"], 1);
+    }
+
+    #[tokio::test]
+    async fn office_callback_with_stale_doc_key_is_idempotently_ignored() {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "callback-test-secret-r4";
+        let cfg = OnlyOfficeConfig { public_url: "http://localhost:8082".into(), backend_url: "http://webmail:8080".into(), jwt_secret: secret.into() };
+        let store = Arc::new(Store::open(dir.path(), Some(cfg), true).unwrap());
+        let app = build_router(store.clone(), None);
+        let session = store.create_editor_session("m-q4-2", "att-q4-2-1", None).unwrap();
+        let cb_url = session.config["editorConfig"]["callbackUrl"].as_str().unwrap().to_string();
+        let cb_path = cb_url.strip_prefix("http://webmail:8080").unwrap().to_string();
+        let (_, _, path) = store.attachment("m-q4-2", "att-q4-2-1").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Late callback from an older session: signed payload names a
+        // different document key. It must be acknowledged with
+        // error 0 (so the Document Server stops retrying) and must
+        // not touch the attachment — even though its URL is hostile.
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &json!({"status": 2, "key": "deadbeef-stale-key", "url": "http://169.254.169.254/x"}),
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri(&cb_path)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"status": 2, "key": "deadbeef-stale-key", "token": token}).to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(body_json(resp).await["error"], 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "stale callback must not overwrite");
     }
 
     #[tokio::test]
@@ -3311,6 +3480,92 @@ mod tests {
         }
         server.abort();
         assert!(enabled, "embedded IDLE supervisor never reported enabled");
+    }
+
+    #[tokio::test]
+    async fn health_vault_warnings_import_eml_and_rebuild() {
+        let (dir, state) = test_state();
+        // Orphan .md planted before a fresh open is reported in health.
+        std::fs::write(
+            dir.path().join("vault/mail/inbox/orphan-y.md"),
+            "---\nid: \"orphan-y\"\n---\n\norphan\n",
+        )
+        .unwrap();
+        drop(state);
+        let store = Arc::new(Store::open(dir.path(), None, true).unwrap());
+        let app = build_router(store, None);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let health = body_json(resp).await;
+        assert_eq!(health["vaultHealth"]["orphanMd"], 1);
+        assert_eq!(health["vaultHealth"]["indexFromBackup"], false);
+        assert!(!health["warnings"].as_array().unwrap().is_empty());
+
+        // Import a .eml via multipart.
+        let boundary = "----webmaila-test-boundary";
+        let eml = "From: Alice <alice@example.com>\r\nTo: alex.lin@webmaila.app\r\nSubject: Server EML test\r\nMessage-ID: <server-eml-1@example.com>\r\nDate: Thu, 25 Dec 2026 10:00:00 +0800\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nserver eml body\r\n";
+        let multipart = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.eml\"\r\nContent-Type: message/rfc822\r\n\r\n{eml}\r\n--{boundary}--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/emails/import-eml")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(multipart.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 201);
+        let report = body_json(resp).await;
+        assert_eq!(report["added"], 1);
+        // Again: deduped.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/emails/import-eml")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(multipart))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 201);
+        assert_eq!(body_json(resp).await["skipped"], 1);
+        // It is searchable in the inbox.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/threads?folder=inbox&q=Server%20EML%20test&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page = body_json(resp).await;
+        assert_eq!(page["total"], 1);
+
+        // Rebuild requires confirm, then succeeds with a backup name.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/vault/rebuild-index")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/vault/rebuild-index")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"confirm": true}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let report = body_json(resp).await;
+        assert!(report["rebuilt"].as_u64().unwrap() > 50);
+        assert!(report["backupFile"].as_str().unwrap().contains("pre-rebuild"));
     }
 
 }

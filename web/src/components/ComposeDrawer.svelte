@@ -35,6 +35,7 @@
   import { api, apiUrl, attachmentUrl, uploadAttachment, uploadUrl } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
+  import { modalTrap } from '@/lib/modal'
   import { isPreviewableAttachment } from '@/lib/attachmentPreview'
   import {
     editorHtmlToMarkdown,
@@ -105,6 +106,8 @@
   let touched = $state(false)
   let sending = $state(false)
   let saving = $state(false)
+  let lastSavedAt = $state<Date | null>(null)
+  let saveFailed = $state(false)
   let closing = $state(false)
   let errorMessage = $state('')
   let uploading = $state(0)
@@ -210,6 +213,7 @@
 
   function markTouched() {
     touched = true
+    saveFailed = false
     errorMessage = ''
     scheduleAutoSave()
   }
@@ -804,6 +808,13 @@
       else editorEl?.focus()
       return
     }
+    if (!subject.trim()) {
+      const ok = window.confirm('這封郵件沒有主旨，確定要直接寄出嗎？')
+      if (!ok) {
+        document.querySelector<HTMLInputElement>('.subject-field input')?.focus()
+        return
+      }
+    }
     sending = true
     try {
       const result = await api.send({
@@ -856,6 +867,8 @@
         attachmentIds: attachments.map((a) => a.id)
       })
       draftId = saved.id
+      lastSavedAt = new Date()
+      saveFailed = false
       snapshotBaseline()
       if (autoSaveTimer) {
         clearTimeout(autoSaveTimer)
@@ -872,6 +885,7 @@
       return true
     } catch (err) {
       saving = false
+      saveFailed = true
       errorMessage = (err as Error).message || '草稿儲存失敗'
       return false
     }
@@ -1021,6 +1035,7 @@
     role="dialog"
     aria-modal="true"
     aria-label={title}
+    use:modalTrap
     ondragover={handleDragOver}
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
@@ -1409,6 +1424,17 @@
         <span class="send-hint" aria-hidden="true"><span class="kbd">{submitHint}</span> 傳送</span>
       </div>
       <div class="foot-right">
+        <span class="draft-save-state" role="status" aria-live="polite">
+          {#if saving}
+            草稿儲存中…
+          {:else if touched}
+            有未儲存變更，將自動儲存草稿
+          {:else if saveFailed}
+            草稿儲存失敗
+          {:else if lastSavedAt}
+            草稿已儲存 {lastSavedAt.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+          {/if}
+        </span>
         <span class="char-count">{bodyMd.length} 字</span>
         {#if draftId}
           <button type="button" class="text-btn danger" onclick={discardDraft} disabled={sending || closing || saving}>捨棄草稿</button>
@@ -2259,6 +2285,18 @@
     align-items: center;
     gap: 8px;
     flex: none;
+  }
+
+  .draft-save-state {
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .draft-save-state:empty {
+    display: none;
   }
 
   .char-count {

@@ -4,6 +4,7 @@
   import type { Contact } from '@/lib/types'
   import Avatar from './Avatar.svelte'
   import { isImeComposing } from '@/lib/ime'
+  import { modalTrap } from '@/lib/modal'
 
   interface Props {
     contacts: Contact[]
@@ -158,7 +159,21 @@
     if (e.target === e.currentTarget) onClose()
   }}
 >
-  <section class="palette" role="dialog" aria-modal="true" aria-label="指令面板">
+  <section
+    class="palette"
+    role="dialog"
+    aria-modal="true"
+    aria-label="指令面板"
+    use:modalTrap={{ initialFocus: 'input' }}
+    onkeydown={(e) => {
+      // Esc must close even if focus left the input (e.g. after a
+      // mouse click on an item); the input handler owns the rest.
+      if (e.key === 'Escape' && !isImeComposing(e) && e.target !== inputEl) {
+        e.preventDefault()
+        onClose()
+      }
+    }}
+  >
     <div class="palette-input-row">
       <Search size={17} strokeWidth={2} class="palette-search-icon" />
       <input
@@ -188,6 +203,7 @@
             {@const Icon = entry.item.icon}
             <button
               type="button"
+              tabindex="-1"
               class="palette-item"
               class:active={entry.index === safeActive}
               onmouseenter={() => (active = entry.index)}

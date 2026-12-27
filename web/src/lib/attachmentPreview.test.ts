@@ -3,6 +3,7 @@ import {
   DOCX_ALLOWED_ATTR,
   DOCX_ALLOWED_TAGS,
   parseDelimited,
+  previewModeFor,
   sanitizeDocxHtml
 } from './attachmentPreview'
 
@@ -58,5 +59,15 @@ describe('parseDelimited', () => {
       ['a', 'b,c'],
       ['1', '']
     ])
+  })
+})
+
+describe('executable attachments never preview', () => {
+  it('ignores a lying kind/MIME for executable extensions', () => {
+    expect(previewModeFor('invoice.pdf.exe', 'pdf')).toBe('none')
+    expect(previewModeFor('archive.zip.exe', 'other')).toBe('none')
+    expect(previewModeFor('run.bat', 'text')).toBe('none')
+    expect(previewModeFor('invoice.exe.pdf', 'pdf')).toBe('pdf')
+    expect(previewModeFor('photo.png', 'image')).toBe('image')
   })
 })

@@ -1,17 +1,19 @@
 <script lang="ts">
-  import { CheckCircle2, CircleAlert, Command, Menu, Search, Settings, X } from '@lucide/svelte'
+  import { CheckCircle2, CircleAlert, Command, Menu, RefreshCw, Search, Settings, X } from '@lucide/svelte'
   import BrandMark from './BrandMark.svelte'
   import Avatar from './Avatar.svelte'
   import type { AppInfo, Contact } from '@/lib/types'
   import { MOD_KEY } from '@/lib/format'
   import { isImeComposing } from '@/lib/ime'
   import { searchQueryWarnings } from '@/lib/searchQuery'
+  import type { SyncUi } from '@/lib/syncUi'
 
   interface Props {
     account: Contact
     appInfo: AppInfo
     searchQuery?: string
     connection?: 'online' | 'offline'
+    syncUi?: SyncUi
     onOpenPalette: () => void
     onOpenSidebar: () => void
     onOpenSettings: () => void
@@ -23,6 +25,7 @@
     appInfo,
     searchQuery = $bindable(''),
     connection = 'online',
+    syncUi = { kind: 'local', label: 'Markdown 已同步', detail: '' },
     onOpenPalette,
     onOpenSidebar,
     onOpenSettings
@@ -129,14 +132,24 @@
 
   <div class="topbar-right">
     <div class="status-group">
-      <span class="status-pill" class:offline={connection === 'offline'} title={appInfo.vaultDir}>
-        {#if connection === 'offline'}
+      <span
+        class="status-pill sync-pill"
+        class:offline={syncUi.kind === 'offline'}
+        class:sync-error={syncUi.kind === 'error'}
+        class:syncing={syncUi.kind === 'syncing'}
+        title={syncUi.detail || appInfo.vaultDir}
+        role="status"
+        aria-live="polite"
+        data-sync-kind={syncUi.kind}
+      >
+        {#if syncUi.kind === 'offline' || syncUi.kind === 'error'}
           <CircleAlert size={13} />
-          後端離線
+        {:else if syncUi.kind === 'syncing'}
+          <RefreshCw size={13} class="spinning" />
         {:else}
           <CheckCircle2 size={13} />
-          Markdown 已同步
         {/if}
+        {syncUi.label}
       </span>
       <span
         class="status-pill office-pill"
@@ -410,8 +423,18 @@
   }
 
   .status-pill.offline {
-    color: var(--rose);
-    background: rgba(180, 72, 90, 0.1);
+    color: #8f2f3f;
+    background: rgba(180, 72, 90, 0.14);
+  }
+
+  .status-pill.sync-error {
+    color: #8a4a12;
+    background: rgba(196, 106, 27, 0.16);
+  }
+
+  .status-pill.syncing {
+    color: var(--forest);
+    background: var(--forest-soft);
   }
 
   .office-pill {

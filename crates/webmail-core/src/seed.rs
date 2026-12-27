@@ -237,6 +237,7 @@ impl SeedCtx {
             subject: spec.subject,
             snippet,
             date: spec.date,
+            date_suspect: false,
             read: spec.read,
             starred: spec.starred,
             important: spec.important,

@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte'
   import { validateFolderName } from '@/lib/folderOps'
   import { isImeComposing } from '@/lib/ime'
+  import { modalTrap } from '@/lib/modal'
 
   interface Props {
     title: string
@@ -80,6 +81,7 @@
     aria-modal="true"
     tabindex="-1"
     aria-label={title}
+    use:modalTrap={{ initialFocus: '.fnd-input' }}
     onclick={(e) => e.stopPropagation()}
     onkeydown={(e) => e.stopPropagation()}
   >

@@ -54,6 +54,8 @@ pub struct IncomingMessage {
     pub cc: Vec<Contact>,
     pub subject: String,
     pub date: DateTime<Utc>,
+    /// Sender Date header was implausible; `date` is INTERNALDATE/now.
+    pub date_suspect: bool,
     pub read: bool,
     pub starred: bool,
     /// Custom IMAP keywords on the server copy (label sync: $WMA1-*,
@@ -78,6 +80,10 @@ pub struct IncomingMessage {
     /// Non-fatal import warnings (oversized attachment skipped etc.).
     /// The message still imports and the sync cursor still advances.
     pub warnings: Vec<String>,
+    /// Imported from a local .eml file: no server location, no
+    /// account stamp, never queued for flag write-back and never
+    /// treated as synced mail (no .eml re-fetch from a server).
+    pub local_only: bool,
 }
 
 /// Import caps for poison mail: one message must not bloat the index,
@@ -173,25 +179,96 @@ impl SyncReport {
 // ---------------------------------------------------------------------------
 // IMAP
 // ---------------------------------------------------------------------------
+/// Per-read IMAP timeout. Without it a half-open connection (server
+/// greeted, then went silent — NAT drop, dead host) blocks LOGIN /
+/// FETCH / IDLE-DONE forever, holding the sync lock and wedging every
+/// later sync. 60s of *silence* between reads is far beyond a healthy
+/// server's behaviour even mid-FETCH of a large mailbox (data streams
+/// continuously), and IDLE waits set their own shorter wake timeout.
+pub(crate) const IMAP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Stream wrapper that guarantees a read timeout is always armed.
+///
+/// The imap crate exposes `SetReadTimeout` on the boxed connection but
+/// no write timeout (writes are small commands; APPEND is the only
+/// large one), and its IDLE `wait_while` *clears* the read timeout to
+/// `None` when it returns — after which the handle's Drop writes DONE
+/// and reads the tagged response with no timeout at all, hanging
+/// forever on a half-open connection. Translating `None` back to the
+/// default here keeps every phase bounded, IDLE included, while the
+/// crate's own short IDLE wake timeout still passes through.
+struct TimeoutStream {
+    inner: imap::Connection,
+    default_timeout: Duration,
+}
+
+impl std::io::Read for TimeoutStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Write for TimeoutStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl imap::extensions::idle::SetReadTimeout for TimeoutStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
+        self.inner
+            .set_read_timeout(Some(timeout.unwrap_or(self.default_timeout)))
+    }
+}
+
 pub(crate) fn connect_imap(settings: &AccountSettings) -> Result<imap::Session<imap::Connection>, String> {
+    connect_imap_with_timeout(settings, IMAP_READ_TIMEOUT)
+}
+
+fn connect_imap_with_timeout(
+    settings: &AccountSettings,
+    read_timeout: Duration,
+) -> Result<imap::Session<imap::Connection>, String> {
     let host = settings.imap_host.trim();
     if host.is_empty() {
         return Err("尚未填寫 IMAP 伺服器".to_string());
+    }
+    let username = settings.login_username();
+    if username.is_empty() {
+        return Err("尚未填寫帳號電子郵件".to_string());
     }
     let mode = match settings.imap_security.as_str() {
         "starttls" => ConnectionMode::StartTls,
         "none" => ConnectionMode::Plaintext,
         _ => ConnectionMode::Tls,
     };
+    // ClientBuilder owns TCP connect + TLS + greeting and offers no
+    // timeout knob for that phase; the read timeout is armed on the
+    // stream immediately afterwards, before LOGIN, so a server that
+    // greets then goes silent fails (and releases the sync lock)
+    // instead of hanging. `into_inner` discards the greeting read
+    // buffer: a compliant server sends nothing more before LOGIN.
     let client = ClientBuilder::new(host, settings.imap_port)
         .mode(mode)
         .tls_kind(TlsKind::Rust)
         .connect()
         .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
-    let username = settings.login_username();
-    if username.is_empty() {
-        return Err("尚未填寫帳號電子郵件".to_string());
-    }
+    let stream = client
+        .into_inner()
+        .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
+    let mut stream = TimeoutStream {
+        inner: stream,
+        default_timeout: read_timeout,
+    };
+    use imap::extensions::idle::SetReadTimeout as _;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
+    let client = imap::Client::new(Box::new(stream) as imap::Connection);
     client
         .login(&username, &settings.password)
         .map_err(|(e, _)| format!("IMAP 登入失敗（{username}）：{e}。{IMAP_TIMEOUT_NOTE}"))
@@ -645,12 +722,42 @@ fn sync_account_key(settings: &AccountSettings) -> String {
 }
 
 fn load_sync_state(store: &Store, account: &str) -> SyncState {
-    let loaded = std::fs::read(sync_state_path(store))
-        .ok()
-        .and_then(|raw| parse_sync_state(&raw));
+    // A damaged sync-state silently resetting the incremental cursors
+    // costs a full re-fetch (dedupe keeps the vault correct), but it
+    // must not be silent: repeated resets are how a corrupt file or a
+    // failing disk first shows up.
+    let loaded = match std::fs::read(sync_state_path(store)) {
+        Ok(raw) => match parse_sync_state(&raw) {
+            Some(state) => Some(state),
+            None => {
+                eprintln!(
+                    "[webmaila] sync-state.json 無法解析，增量同步游標已重置（下次同步將重新抓取最近郵件，本機郵件不受影響）"
+                );
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            eprintln!(
+                "[webmaila] sync-state.json 無法讀取（{err}），增量同步游標已重置（本機郵件不受影響）"
+            );
+            None
+        }
+    };
     match loaded {
         Some(state) if state.account == account => state,
-        _ => SyncState {
+        Some(state) => {
+            eprintln!(
+                "[webmaila] sync-state.json 屬於其他帳號（{}），增量同步游標已重置",
+                state.account
+            );
+            SyncState {
+                account: account.to_string(),
+                folders: std::collections::HashMap::new(),
+                updated_at: String::new(),
+            }
+        }
+        None => SyncState {
             account: account.to_string(),
             folders: std::collections::HashMap::new(),
             updated_at: String::new(),
@@ -2413,11 +2520,17 @@ pub fn parse_fetched_message(
         .map(normalize_message_id)
         .map(|s| truncate_chars(s, 1000))
         .filter(|s| !s.is_empty());
-    let dedupe_key = message_id.clone().unwrap_or_else(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(raw);
-        format!("raw-{}", hex::encode(&hasher.finalize()[..16]))
-    });
+    // Message-IDs are matched case-insensitively everywhere else
+    // (References threading already is), so the dedupe key is too:
+    // `<CaseID@x>` and `<caseid@x>` are the same message, not two.
+    let dedupe_key = message_id
+        .as_ref()
+        .map(|mid| mid.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(raw);
+            format!("raw-{}", hex::encode(&hasher.finalize()[..16]))
+        });
 
     let subject = truncate_chars(
         parsed.subject().map(|s| s.trim().to_string()).unwrap_or_default(),
@@ -2432,11 +2545,14 @@ pub fn parse_fetched_message(
     let to = parsed.to().map(contacts_from_list).unwrap_or_default();
     let cc = parsed.cc().map(contacts_from_list).unwrap_or_default();
 
-    let date = parsed
-        .date()
-        .and_then(|d| Utc.timestamp_opt(d.to_timestamp(), 0).single())
-        .or(internal_date)
-        .unwrap_or_else(Utc::now);
+    let (date, date_suspect) = sane_message_date(
+        parsed
+            .date()
+            .and_then(|d| Utc.timestamp_opt(d.to_timestamp(), 0).single()),
+        raw_header_year(raw),
+        internal_date,
+        Utc::now(),
+    );
 
     let references = parsed
         .references()
@@ -2606,6 +2722,7 @@ pub fn parse_fetched_message(
         cc,
         subject,
         date,
+        date_suspect,
         read: seen,
         starred: flagged,
         keywords: keywords
@@ -2623,7 +2740,32 @@ pub fn parse_fetched_message(
         auth,
         account_key: None,
         warnings,
+        local_only: false,
     })
+}
+
+/// Parse a user-uploaded .eml file as a local-only message for the
+/// inbox. Same poison-mail caps as IMAP import (attachment count /
+/// size, subject/recipient truncation, HTML nesting degrade).
+pub fn parse_eml_bytes(raw: &[u8]) -> Option<IncomingMessage> {
+    // Reject non-mail uploads: a real .eml starts with an RFC 822
+    // header block containing at least one well-known header.
+    let head = &raw[..raw.len().min(64 * 1024)];
+    let head_text = String::from_utf8_lossy(head);
+    let has_mail_header = head_text.lines().take_while(|line| !line.trim().is_empty()).any(|line| {
+        line.split_once(':').is_some_and(|(key, _)| {
+            matches!(
+                key.trim().to_ascii_lowercase().as_str(),
+                "from" | "subject" | "date" | "message-id" | "to" | "mime-version" | "content-type"
+            )
+        })
+    });
+    if !has_mail_header {
+        return None;
+    }
+    let mut msg = parse_fetched_message(raw, "", "inbox", false, false, Vec::new(), None, None, None)?;
+    msg.local_only = true;
+    Some(msg)
 }
 
 fn contacts_from_list(list: AddressList<'_>) -> Vec<Contact> {
@@ -2653,6 +2795,110 @@ fn contacts_from_list(list: AddressList<'_>) -> Vec<Contact> {
 
 fn normalize_message_id(raw: &str) -> String {
     raw.trim().trim_start_matches('<').trim_end_matches('>').trim().to_string()
+}
+
+/// How far ahead of the server's INTERNALDATE a sender Date may be
+/// before it stops being clock skew and starts being a pin-to-top
+/// forgery. Two days covers badly set sender clocks and time zones.
+const DATE_FUTURE_TOLERANCE_SECS: i64 = 2 * 24 * 60 * 60;
+
+/// Decide the stored date for an incoming message. The sender's Date
+/// header is untrusted: a far-future date would pin the mail to the
+/// top of every list forever, and lenient parsers turn absurd years
+/// (0001, 9999) into plausible-looking ones. Implausible header dates
+/// fall back to the server INTERNALDATE (or now) and are flagged.
+/// Returns (date, suspect).
+fn sane_message_date(
+    header_date: Option<DateTime<Utc>>,
+    header_year: Option<i64>,
+    internal_date: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> (DateTime<Utc>, bool) {
+    // The server clock is not fully trusted either, but it is the
+    // arrival evidence we have; only a wildly future INTERNALDATE is
+    // replaced by local now.
+    let arrival = match internal_date {
+        Some(internal) if internal.timestamp() <= now.timestamp() + DATE_FUTURE_TOLERANCE_SECS => {
+            internal
+        }
+        _ => now,
+    };
+    let Some(header) = header_date else {
+        return (arrival, false);
+    };
+    let year_implausible = header_year
+        .map(|year| !(1970..=2100).contains(&year))
+        .unwrap_or(false);
+    let reference = arrival;
+    let future_implausible =
+        header.timestamp() > reference.timestamp() + DATE_FUTURE_TOLERANCE_SECS;
+    let past_implausible = header.timestamp() < 0;
+    if year_implausible || future_implausible || past_implausible {
+        (arrival, true)
+    } else {
+        (header, false)
+    }
+}
+
+/// The year of the raw `Date:` header, if recognisable. The parsed
+/// date alone cannot reveal `0001` (lenient parsers map it to 2001),
+/// so the raw header is checked for absurd years directly. The year
+/// is located relative to the month name so a `+0800` zone or a
+/// two-digit obsolete year is not mistaken for it.
+fn raw_header_year(raw: &[u8]) -> Option<i64> {
+    let text = String::from_utf8_lossy(raw);
+    let mut value = String::new();
+    let mut in_date = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            break; // end of headers
+        }
+        if line.starts_with([' ', '\t']) {
+            if in_date {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        in_date = line
+            .split(':')
+            .next()
+            .map(|name| name.trim().eq_ignore_ascii_case("date"))
+            .unwrap_or(false);
+        if in_date {
+            if let Some((_, rest)) = line.split_once(':') {
+                value = rest.trim().to_string();
+            }
+        }
+    }
+    if value.is_empty() {
+        return None;
+    }
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let tokens: Vec<&str> = value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let month_idx = tokens.iter().position(|t| {
+        MONTHS.contains(&t.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase().as_str())
+    })?;
+    // Year follows the month: `15 Jan 2027` or `Jan 15 2027`; an
+    // obsolete two-digit year (`15 Jan 99`) maps per RFC 5322.
+    for token in tokens.iter().skip(month_idx + 1).take(2) {
+        let token = token.trim_matches(|c: char| !c.is_ascii_digit());
+        if token.len() == 4 {
+            return token.parse::<i64>().ok();
+        }
+    }
+    let year_token = tokens.get(month_idx + 2).or_else(|| tokens.get(month_idx + 1))?;
+    let year_token = year_token.trim_matches(|c: char| !c.is_ascii_digit());
+    if year_token.len() == 2 {
+        let yy: i64 = year_token.parse().ok()?;
+        return Some(if yy < 50 { 2000 + yy } else { 1900 + yy });
+    }
+    None
 }
 
 fn extension_for_mime(mime: &str) -> &'static str {
@@ -3433,7 +3679,37 @@ pub fn send_via_smtp_calendar(
     transport
         .send(&message)
         .map(|_| ())
-        .map_err(|e| format!("SMTP 寄送失敗：{e}"))
+        .map_err(|e| smtp_send_error_message(&e))
+}
+
+/// Classify an SMTP send failure for the user.
+///
+/// The dangerous case is a connection drop *after* the DATA terminator
+/// but before the server's 250: the mail may already be queued, and a
+/// blind resend duplicates it. lettre does not report the phase, but
+/// its error kinds separate the cases that matter:
+/// - transient/permanent = the server answered with a 4xx/5xx reply
+///   (e.g. RCPT rejected): definitively not delivered, safe to retry.
+/// - connection error = never got a session: not delivered.
+/// - network/timeout/response-parse error mid-session: ambiguous —
+///   the DATA may have been accepted. Say so plainly and tell the
+///   user not to resend blindly (the draft is retained, and resending
+///   from the same draft reuses the same Message-ID).
+fn smtp_send_error_message(err: &lettre::transport::smtp::Error) -> String {
+    if err.is_permanent() || err.is_transient() {
+        return format!("SMTP 伺服器拒絕寄送（郵件未寄出）：{err}");
+    }
+    let display = err.to_string();
+    let ambiguous = err.is_timeout()
+        || err.is_response()
+        || display.starts_with("network error");
+    if ambiguous {
+        format!(
+            "SMTP 連線在寄送過程中中斷，郵件可能已寄出，請勿直接重寄；請先向收件人確認，或稍後檢查寄件備份後再決定是否重寄（草稿已保留，重寄將沿用相同 Message-ID）。原始錯誤：{err}"
+        )
+    } else {
+        format!("SMTP 寄送失敗（郵件未寄出）：{err}")
+    }
 }
 
 fn contact_to_mailbox(c: &Contact) -> Result<Mailbox, String> {
@@ -3894,7 +4170,7 @@ JVBERi0xLjQ=\r\n\
                 Contact::new("", "a..b@example.com"),
             ],
             cc: vec![], bcc: vec![], subject: "x".into(), snippet: String::new(),
-            date: Utc::now(), read: true, starred: false, important: false,
+            date: Utc::now(), date_suspect: false, read: true, starred: false, important: false,
             labels: vec![], attachments: vec![], category: "primary".into(),
             cover: None, message_id: Some("x@example.com".into()),
             imap_uid: None, uid_validity: None, imap_folder: None,
@@ -3966,6 +4242,243 @@ JVBERi0xLjQ=\r\n\
         let mut d = a.clone();
         d.username = "other@example.com".into();
         assert_ne!(base, sync_account_key(&d));
+    }
+
+
+    fn r4_parse(raw: &[u8], internal: Option<DateTime<Utc>>) -> IncomingMessage {
+        parse_fetched_message(raw, "INBOX", "inbox", false, false, vec![], internal, Some(1), Some(1))
+            .expect("parse")
+    }
+
+    #[test]
+    fn future_sender_date_falls_back_to_internaldate_and_is_flagged() {
+        let internal = Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap();
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: future\r\nDate: Sat, 15 Jun 2030 10:00:00 +0800\r\nMessage-ID: <future@x>\r\n\r\nbody";
+        let msg = r4_parse(raw, Some(internal));
+        assert_eq!(msg.date, internal, "2030 sender date must not pin the mail");
+        assert!(msg.date_suspect);
+
+        // Within clock-skew tolerance of INTERNALDATE: kept as-is.
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: skew\r\nDate: Sun, 20 Dec 2026 20:00:00 +0800\r\nMessage-ID: <skew@x>\r\n\r\nbody";
+        let msg = r4_parse(raw, Some(internal));
+        assert!(!msg.date_suspect);
+        assert_eq!(msg.date.timestamp(), internal.timestamp() + 12 * 3600);
+    }
+
+    #[test]
+    fn absurd_sender_years_are_flagged_not_leniently_mapped() {
+        let internal = Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap();
+        for date in [
+            "Mon, 01 Jan 0001 00:00:00 +0000",
+            "Fri, 31 Dec 9999 23:59:59 +0000",
+            "Fri, 01 Jan 1960 00:00:00 +0000",
+        ] {
+            let raw = format!(
+                "From: a@example.com\r\nTo: b@example.com\r\nSubject: d\r\nDate: {date}\r\nMessage-ID: <d@x>\r\n\r\nbody"
+            );
+            let msg = r4_parse(raw.as_bytes(), Some(internal));
+            assert!(msg.date_suspect, "{date} must be flagged");
+            assert_eq!(msg.date, internal, "{date}");
+        }
+        // Obsolete two-digit year is legitimate old mail, and the
+        // +0800 zone must not be mistaken for the year.
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: old\r\nDate: Fri, 15 Jan 99 10:00:00 +0800\r\nMessage-ID: <old@x>\r\n\r\nbody";
+        let msg = r4_parse(raw, Some(internal));
+        assert!(!msg.date_suspect);
+        assert_eq!(msg.date.format("%Y").to_string(), "1999");
+    }
+
+    #[test]
+    fn dedupe_key_is_case_normalised_message_id_preserved() {
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: case\r\nDate: Fri, 25 Dec 2026 10:00:00 +0800\r\nMessage-ID: <CaseID@X>\r\n\r\nbody";
+        let msg = r4_parse(raw, None);
+        assert_eq!(msg.dedupe_key, "caseid@x");
+        assert_eq!(msg.message_id.as_deref(), Some("CaseID@X"));
+    }
+
+    #[test]
+    fn imap_silent_login_times_out_instead_of_hanging() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let _ = stream.write_all(b"* OK silent\r\n");
+                    let mut buf = [0u8; 4096];
+                    // Swallow LOGIN, never reply (half-open server).
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let mut settings = AccountSettings::default();
+        settings.email = "ming@example.com".into();
+        settings.username = "ming@example.com".into();
+        settings.password = "probe".into();
+        settings.imap_host = "127.0.0.1".into();
+        settings.imap_port = port;
+        settings.imap_security = "none".into();
+        let started = std::time::Instant::now();
+        let err = connect_imap_with_timeout(&settings, Duration::from_millis(300))
+            .err()
+            .expect("silent LOGIN must fail, not hang");
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(err.contains("登入失敗"), "{err}");
+    }
+
+    #[test]
+    fn timeout_stream_clearing_timeout_rearms_default() {
+        use imap::extensions::idle::SetReadTimeout as _;
+        use std::io::Read as _;
+        // A connected socket nobody writes to: reads block until the
+        // armed timeout fires. The imap IDLE handle clears the timeout
+        // to None after wait_while; the wrapper must translate that
+        // back to the default instead of blocking forever on DONE.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+            drop(stream);
+        });
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        let mut stream = TimeoutStream {
+            inner: Box::new(tcp) as imap::Connection,
+            default_timeout: Duration::from_millis(300),
+        };
+        stream.set_read_timeout(None).unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 16];
+        let result = stream.read(&mut buf);
+        assert!(result.is_err(), "read must time out, got {result:?}");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    fn r4_fake_smtp(mode: &'static str) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut log = Vec::new();
+            writer.write_all(b"220 fake ESMTP\r\n").unwrap();
+            let mut rcpt = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                log.push(line.trim().to_string());
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    writer.write_all(b"250-fake\r\n250 OK\r\n").unwrap();
+                } else if upper.starts_with("RCPT TO") {
+                    rcpt += 1;
+                    if mode == "rcpt-reject-2nd" && rcpt == 2 {
+                        writer.write_all(b"550 no such user\r\n").unwrap();
+                    } else {
+                        writer.write_all(b"250 OK\r\n").unwrap();
+                    }
+                } else if upper.starts_with("DATA") {
+                    writer.write_all(b"354 go\r\n").unwrap();
+                    loop {
+                        let mut l = String::new();
+                        if reader.read_line(&mut l).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if l == ".\r\n" || l == ".\n" {
+                            break;
+                        }
+                    }
+                    log.push("<DATA-COMPLETE>".into());
+                    if mode == "drop-after-data" {
+                        let _ = writer.shutdown(std::net::Shutdown::Both);
+                        return log;
+                    }
+                    writer.write_all(b"250 queued\r\n").unwrap();
+                } else if upper.starts_with("QUIT") {
+                    writer.write_all(b"221 bye\r\n").unwrap();
+                    break;
+                } else {
+                    writer.write_all(b"250 OK\r\n").unwrap();
+                }
+            }
+            log
+        });
+        (port, handle)
+    }
+
+    fn r4_smtp_email() -> Email {
+        let mut email: Email = serde_json::from_value(serde_json::json!({})).unwrap();
+        email.id = "m-r4".into();
+        email.from = Contact::new("Ming", "ming@example.com");
+        email.to = vec![Contact::new("", "rcpt@example.com")];
+        email.subject = "probe".into();
+        email.body_md = "hello".into();
+        email.message_id = Some("r4-1@example.com".into());
+        email
+    }
+
+    fn r4_smtp_settings(port: u16) -> AccountSettings {
+        let mut s = AccountSettings::default();
+        s.email = "ming@example.com".into();
+        s.username = "ming@example.com".into();
+        s.password = String::new();
+        s.smtp_host = "127.0.0.1".into();
+        s.smtp_port = port;
+        s.smtp_security = "none".into();
+        s
+    }
+
+    #[test]
+    fn smtp_drop_after_data_is_reported_as_possibly_sent() {
+        let (port, handle) = r4_fake_smtp("drop-after-data");
+        let err = send_via_smtp(&r4_smtp_settings(port), &r4_smtp_email(), None, &[])
+            .err()
+            .expect("drop after DATA must error");
+        let log = handle.join().unwrap();
+        assert!(log.iter().any(|l| l == "<DATA-COMPLETE>"), "{log:?}");
+        assert!(err.contains("可能已寄出"), "{err}");
+        assert!(err.contains("請勿直接重寄"), "{err}");
+    }
+
+    #[test]
+    fn smtp_rcpt_rejection_is_not_ambiguous() {
+        let (port, handle) = r4_fake_smtp("rcpt-reject-2nd");
+        let mut email = r4_smtp_email();
+        email.to.push(Contact::new("", "bad@example.com"));
+        let err = send_via_smtp(&r4_smtp_settings(port), &email, None, &[])
+            .err()
+            .expect("RCPT rejection must error");
+        let _ = handle.join().unwrap();
+        assert!(err.contains("未寄出"), "{err}");
+        assert!(!err.contains("可能已寄出"), "RCPT 550 must not be reported ambiguous: {err}");
+    }
+
+    #[test]
+    fn corrupt_sync_state_resets_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), None, false).unwrap();
+        std::fs::write(dir.path().join("sync-state.json"), b"torn{").unwrap();
+        let state = load_sync_state(&store, "acct-a");
+        assert_eq!(state.account, "acct-a");
+        assert!(state.folders.is_empty());
+        // Valid state for another account also resets (never reuse
+        // another account's UID cursors).
+        std::fs::write(
+            dir.path().join("sync-state.json"),
+            br#"{"account":"acct-b","folders":{"INBOX":{"uidValidity":1,"lastUid":42}},"updatedAt":""}"#,
+        )
+        .unwrap();
+        let state = load_sync_state(&store, "acct-a");
+        assert!(state.folders.is_empty());
+        let state = load_sync_state(&store, "acct-b");
+        assert_eq!(state.folders["INBOX"].last_uid, 42);
     }
 
 }

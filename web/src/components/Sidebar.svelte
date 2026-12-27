@@ -296,7 +296,9 @@
     editor = { mode: 'create' }
     editorName = ''
     editorColor = nextLabelColor(labels)
-    requestAnimationFrame(() => editorInputEl?.focus())
+    // Double rAF: the popover is visibility:hidden until its own
+    // placement frame runs; focusing in the first frame is a no-op.
+    requestAnimationFrame(() => requestAnimationFrame(() => editorInputEl?.focus()))
   }
 
   function openEditLabel(label: LabelInfo, anchor?: HTMLElement | null) {
@@ -304,7 +306,7 @@
     editor = { mode: 'edit', label }
     editorName = label.name
     editorColor = label.color
-    requestAnimationFrame(() => editorInputEl?.focus())
+    requestAnimationFrame(() => requestAnimationFrame(() => editorInputEl?.focus()))
   }
 
   $effect(() => {
@@ -968,7 +970,7 @@
     font-weight: 750;
     letter-spacing: 0.13em;
     text-transform: uppercase;
-    color: rgba(244, 238, 226, 0.42);
+    color: rgba(244, 238, 226, 0.68);
   }
 
   .side-section-head {
@@ -1455,6 +1457,22 @@
     display: inline-flex;
   }
 
+  /* Touch: no hover, no right-click — keep a permanent edit entry.
+     Delete stays inside the editor so a stray tap cannot remove a
+     label; only the edit (pencil) button is shown. */
+  @media (hover: none) {
+    .label-row-actions {
+      display: inline-flex;
+    }
+    .label-row-actions .label-row-btn.danger {
+      display: none;
+    }
+    .label-row-btn {
+      width: 28px;
+      height: 28px;
+    }
+  }
+
   .label-row-btn {
     display: inline-flex;
     align-items: center;
@@ -1478,7 +1496,7 @@
     padding: 4px 10px 6px;
     font-size: 11px;
     line-height: 1.6;
-    color: rgba(244, 238, 226, 0.42);
+    color: rgba(244, 238, 226, 0.68);
   }
 
   .label-editor {

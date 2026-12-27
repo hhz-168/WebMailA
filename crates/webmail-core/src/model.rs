@@ -166,8 +166,16 @@ pub struct CalendarInvite {
     pub dtstart_raw: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dtend_raw: Option<String>,
+    /// Zone `dtstart` is expressed in (IANA name when recognised; a
+    /// Windows TZID is mapped to IANA at parse time, an unrecognised
+    /// TZID is kept verbatim so the UI can name it instead of guessing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Zone `dtend` is expressed in, when DTEND carried its own TZID
+    /// (it may differ from DTSTART's). `None` on invites stored before
+    /// this field existed: readers then fall back to `timezone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtend_timezone: Option<String>,
     #[serde(default)]
     pub all_day: bool,
     #[serde(default)]
@@ -564,6 +572,12 @@ pub struct Email {
     pub snippet: String,
     #[serde(default = "default_date")]
     pub date: DateTime<Utc>,
+    /// True when the sender's Date header was implausible (far future /
+    /// absurd year) and `date` was replaced by the server INTERNALDATE
+    /// (or arrival time), so a forged future date cannot pin the mail
+    /// to the top of the list forever.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub date_suspect: bool,
     #[serde(default)]
     pub read: bool,
     #[serde(default)]
@@ -803,6 +817,63 @@ pub struct AppInfo {
     pub demo: bool,
 }
 
+/// Data-aging scan taken at startup: vault files that no longer line
+/// up with the index. Surfaced in bootstrap/health and as a UI warning
+/// strip instead of being silently ignored, so a damaged or externally
+/// edited vault is visible before it turns into data loss.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultHealth {
+    /// `.md` files under vault/mail with no index entry (orphans).
+    #[serde(default)]
+    pub orphan_md: usize,
+    /// Index entries whose `.md` was missing at startup and was
+    /// rewritten from the index (heal).
+    #[serde(default)]
+    pub missing_md_healed: usize,
+    /// Attachments listed in the index whose file is gone.
+    #[serde(default)]
+    pub missing_attachments: usize,
+    /// The index was loaded from `index.json.bak` because the primary
+    /// was missing/corrupt/empty.
+    #[serde(default)]
+    pub index_from_backup: bool,
+    /// Human-readable warning lines (empty when healthy).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl VaultHealth {
+    pub fn refresh_warnings(&mut self) {
+        let mut warnings = Vec::new();
+        if self.index_from_backup {
+            warnings.push(
+                "index.json 無法使用，已用備份 index.json.bak 載入；最近的變更可能遺失，請檢查 data 目錄"
+                    .to_string(),
+            );
+        }
+        if self.orphan_md > 0 {
+            warnings.push(format!(
+                "郵件庫有 {} 個 .md 檔不在 index 中（孤兒檔，未刪除）；可能是外部編輯或 index 損壞，可用重建 index 找回",
+                self.orphan_md
+            ));
+        }
+        if self.missing_md_healed > 0 {
+            warnings.push(format!(
+                "啟動時有 {} 封郵件的 .md 檔缺失，已由 index 補回",
+                self.missing_md_healed
+            ));
+        }
+        if self.missing_attachments > 0 {
+            warnings.push(format!(
+                "有 {} 個附件檔案缺失（index 有記錄但檔案不在郵件庫中），下載會失敗",
+                self.missing_attachments
+            ));
+        }
+        self.warnings = warnings;
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
@@ -811,6 +882,8 @@ pub struct Bootstrap {
     pub labels: Vec<LabelInfo>,
     pub contacts: Vec<Contact>,
     pub app: AppInfo,
+    #[serde(default)]
+    pub vault_health: VaultHealth,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

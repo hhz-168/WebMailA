@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { computePopoverPosition, swallowNextClick } from '@/lib/popover'
+  import { isImeComposing } from '@/lib/ime'
 
   export interface ContextMenuItem {
     id: string
@@ -42,16 +43,40 @@
     top = pos.top
   }
 
+  // The element that had focus before the menu opened (usually the
+  // mail row); closing the menu hands focus back to it instead of
+  // dropping the keyboard user at <body>.
+  const previouslyFocused =
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+
+  function focusItem(index: number) {
+    focusIndex = index
+    menuEl?.querySelectorAll<HTMLButtonElement>('.ctx-item')[index]?.focus()
+  }
+
   function focusFirst() {
     const first = items.findIndex((i) => !i.disabled)
-    focusIndex = first
-    menuEl?.querySelectorAll<HTMLButtonElement>('.ctx-item')[first]?.focus()
+    if (first >= 0) focusItem(first)
   }
 
   onMount(() => {
     positionMenu()
     ready = true
-    focusFirst()
+    // rAF: focus() while the menu is still visibility:hidden (the
+    // ready flag has not flushed to the DOM yet) is a silent no-op,
+    // which left keyboard focus on the row behind the menu and made
+    // ArrowDown/Enter act on the list instead of the menu.
+    requestAnimationFrame(() => focusFirst())
+    return () => {
+      const active = document.activeElement
+      const focusInsideOrLost =
+        !active || active === document.body || menuEl?.contains(active as Node)
+      if (focusInsideOrLost && previouslyFocused?.isConnected) {
+        previouslyFocused.focus()
+      }
+    }
   })
 
   // Reused with new coordinates (right-click elsewhere while open):
@@ -78,7 +103,7 @@
       }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
         // Close only the menu; global Esc must not also close the reader.
         event.preventDefault()
         event.stopPropagation()
@@ -108,18 +133,44 @@
     if (enabled.length === 0) return
     const pos = enabled.indexOf(focusIndex)
     const next = enabled[(pos + delta + enabled.length) % enabled.length]
-    focusIndex = next
-    menuEl?.querySelectorAll<HTMLButtonElement>('.ctx-item')[next]?.focus()
+    focusItem(next)
+  }
+
+  // Enter/Space on a focused button also fires a native click; guard
+  // so the explicit key handler + native activation pick only once.
+  let picked = false
+  function pick(id: string) {
+    if (picked) return
+    picked = true
+    onPick(id)
   }
 
   function onMenuKeydown(event: KeyboardEvent) {
+    if (isImeComposing(event)) return
     if (event.key === 'ArrowDown') {
       event.preventDefault()
       moveFocus(1)
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
       moveFocus(-1)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      focusFirst()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      const enabled = items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0)
+      if (enabled.length > 0) focusItem(enabled[enabled.length - 1])
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      // Buttons activate natively on Enter/Space; handle explicitly so
+      // the pick works even if focus tracking and DOM focus diverged,
+      // and Space does not scroll the list behind the menu.
+      const item = items[focusIndex]
+      if (item && !item.disabled) {
+        event.preventDefault()
+        pick(item.id)
+      }
     } else if (event.key === 'Tab') {
+      event.preventDefault()
       onClose()
     }
   }
@@ -146,7 +197,7 @@
       aria-disabled={item.disabled || undefined}
       title={item.disabled ? item.reason : undefined}
       onclick={() => {
-        if (!item.disabled) onPick(item.id)
+        if (!item.disabled) pick(item.id)
       }}
       onmouseenter={() => (focusIndex = i)}
     >
@@ -192,7 +243,7 @@
   }
 
   .ctx-item:hover:not(.is-disabled),
-  .ctx-item:focus-visible:not(.is-disabled) {
+  .ctx-item:focus:not(.is-disabled) {
     background: rgba(30, 91, 72, 0.09);
     outline: none;
   }

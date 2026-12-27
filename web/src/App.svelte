@@ -30,6 +30,7 @@
     SettingsPublic,
     SortMode,
     SyncReport,
+    SyncStatus,
     ImapFolderInfo,
     ThreadDetail,
     ThreadSummary,
@@ -55,6 +56,11 @@
     threadQuickActions,
     toggleChecked,
     canQueueToggle,
+    shouldConfirmBulk,
+    bulkConfirmMessage,
+    isUndoableBulk,
+    undoGroups,
+    type UndoGroup,
     toggleActionFor,
     toggleFamilyOf,
     type ToggleFamily
@@ -72,6 +78,8 @@
   import { createSeqGate } from './lib/seqGate'
   import { subscribeMutations, type MutationKind } from './lib/crossTab'
   import { isImeComposing } from './lib/ime'
+  import { modalTrap } from './lib/modal'
+  import { deriveSyncUi } from './lib/syncUi'
 
   interface ComposeState {
     key: number
@@ -150,7 +158,18 @@
   let boot = $state<Bootstrap | null>(null)
   let bootError = $state('')
   let connection = $state<'online' | 'offline'>('online')
+  // Truthful sync pill: last polled IMAP sync status + whether the
+  // poll itself is failing (backend unreachable). See lib/syncUi.ts.
+  let syncSnapshot = $state<SyncStatus | null>(null)
+  let syncPollFailed = $state(false)
+  const syncUi = $derived(
+    deriveSyncUi({ status: syncSnapshot, pollFailed: syncPollFailed, connection })
+  )
   let listError = $state('')
+  // Vault data-aging warnings from bootstrap (orphan .md, missing
+  // attachments, index loaded from backup). Dismissible per session,
+  // but never silently hidden on load.
+  let vaultWarningsDismissed = $state(false)
 
   // Sparse list: length == totalThreads, null = page not loaded yet. The
   // virtual list renders placeholders for null slots and asks for the page
@@ -432,6 +451,9 @@
   async function pollSyncStatus(isBaseline = false) {
     try {
       const status = await api.syncStatus()
+      syncSnapshot = status
+      syncPollFailed = false
+      connection = 'online'
       if (isBaseline || !syncBaselineReady) {
         lastSeenSyncAt = status.lastSyncAt
         syncBaselineReady = true
@@ -462,7 +484,10 @@
         }
       }
     } catch {
-      // Backend briefly unreachable; the next poll retries.
+      // Backend unreachable: the pill must say so instead of keeping
+      // the last "已同步" claim. The next poll retries and, on
+      // success, restores the real state automatically.
+      syncPollFailed = true
     }
   }
 
@@ -973,20 +998,20 @@
     return boot?.labels.find((l) => l.id === id)?.name ?? id
   }
 
-  function toastBulk(action: BulkAction, label: string | undefined, count: number) {
+  function toastBulk(action: BulkAction, label: string | undefined, count: number, undo?: () => Promise<void>) {
     const n = Math.max(1, count)
     switch (action) {
       case 'archive':
-        pushToast(`已封存 ${n} 個對話`, 'success', '郵件已移至「封存」，Markdown 檔仍在郵件庫中')
+        pushToast(`已封存 ${n} 個對話`, 'success', '郵件已移至「封存」，Markdown 檔仍在郵件庫中', undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'trash':
-        pushToast(`已將 ${n} 個對話移至垃圾桶`, 'success', '需要時可以從垃圾桶還原')
+        pushToast(`已將 ${n} 個對話移至垃圾桶`, 'success', '需要時可以從垃圾桶還原', undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'delete':
         pushToast(`已永久刪除 ${n} 個對話`, 'success', '相關 Markdown 檔已從郵件庫移除')
         break
       case 'junk':
-        pushToast(`已將 ${n} 個對話移至垃圾郵件`, 'info')
+        pushToast(`已將 ${n} 個對話移至垃圾郵件`, 'info', undefined, undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'inbox':
         pushToast(`已將 ${n} 個對話移至收件匣`, 'success')
@@ -1082,6 +1107,65 @@
     void performBulk(next.ids, fresh, toggleActionFor(next.family, fresh), undefined, next.opts)
   }
 
+  /**
+   * Undo an archive/trash/junk (or a move) by moving every email back
+   * to the folder its thread came from, using the same bulk/move APIs.
+   * Partial failure is reported as an error with counts, never as
+   * success; the list is refreshed either way so the user sees where
+   * the mail actually is.
+   */
+  async function undoMove(groups: UndoGroup[], count: number) {
+    // Wait briefly for an in-flight bulk op instead of failing the
+    // undo because the user clicked 復原 quickly.
+    for (let i = 0; i < 20 && bulkBusy; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    if (bulkBusy) {
+      pushToast('復原未完成', 'error', '上一項操作仍在處理中，請到垃圾桶／封存手動移回')
+      return
+    }
+    bulkBusy = true
+    let restored = 0
+    let failed = 0
+    let firstError = ''
+    try {
+      for (const group of groups) {
+        try {
+          const result =
+            group.folder === 'inbox'
+              ? await api.bulk(group.emailIds, 'inbox')
+              : group.folder.startsWith('imap:')
+                ? await api.moveToFolder(group.emailIds, group.folder.slice(5), group.folder)
+                : await api.moveToFolder(group.emailIds, null, group.folder)
+          restored += result.updated
+          const errors = result.errors ?? []
+          if (errors.length > 0) {
+            failed += errors.length
+            firstError ||= errors[0]
+          } else if (result.updated < group.emailIds.length) {
+            failed += group.emailIds.length - result.updated
+          }
+        } catch (err) {
+          failed += group.emailIds.length
+          firstError ||= (err as Error).message
+        }
+      }
+    } finally {
+      bulkBusy = false
+    }
+    await refreshAll({ closeIfMissing: false })
+    reconcileSelectionSummaries()
+    if (failed > 0) {
+      pushToast(
+        restored > 0 ? `只復原了 ${restored} 封，其餘 ${failed} 封未移回` : '復原失敗，郵件未移回',
+        'error',
+        firstError || '請到垃圾桶／封存手動移回'
+      )
+    } else {
+      pushToast(`已復原 ${count} 個對話`, 'success', '郵件已移回原位置')
+    }
+  }
+
   async function performBulk(
     ids: string[],
     summaryHint: ThreadSummary | null,
@@ -1121,6 +1205,13 @@
       return
     }
     const count = ids.length
+    if (shouldConfirmBulk(action, count)) {
+      const ok = window.confirm(bulkConfirmMessage(action, count))
+      if (!ok) {
+        drainQueuedToggles()
+        return
+      }
+    }
     if (action === 'delete') {
       const ok = window.confirm(
         `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`
@@ -1143,6 +1234,22 @@
         searchActive: Boolean(debouncedQuery)
       })
     const neighbour = removesOpened ? nextThreadCandidate(threads, selectedThreadId, ids) : null
+    // Capture origins before the move for the undo toast. Only offer
+    // undo when every moved email is accounted for; a partial undo
+    // that silently leaves some mail behind would be worse than none.
+    const undoPool: ThreadSummary[] = [
+      ...checkedSummaries,
+      ...(summaryHint ? [summaryHint] : []),
+      ...(readerSummary ? [readerSummary] : []),
+      ...baseSummaries,
+      ...threads.filter((t): t is ThreadSummary => t !== null)
+    ]
+    const groups = isUndoableBulk(action) ? undoGroups(ids, undoPool) : []
+    const undoCovered = groups.reduce((sum, g) => sum + g.emailIds.length, 0)
+    const undo =
+      groups.length > 0 && undoCovered >= emailIds.length
+        ? () => undoMove(groups, count)
+        : undefined
     bulkBusy = true
     try {
       const bulkResult = await api.bulk(emailIds, action, label)
@@ -1194,7 +1301,7 @@
         } else closeReader()
       }
       if (opts?.toast !== false) {
-        toastBulk(action, label, count)
+        toastBulk(action, label, count, undo)
       }
     } catch (err) {
       pushToast('操作失敗', 'error', (err as Error).message)
@@ -1427,6 +1534,8 @@
           selectThread(neighbour)
         } else closeReader()
       }
+      const moveGroups = undoGroups(threadIds, summaries)
+      const moveCovered = moveGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
       pushToast(
         `已將 ${result.updated} 封郵件移至「${targetLabel}」`,
         'success',
@@ -1434,7 +1543,11 @@
           ? '目標資料夾原本未同步，已自動加入同步清單並完成首次同步'
           : result.serverMoved
             ? '已同步搬移伺服器上的郵件，標籤與已讀/星號不受影響'
-            : undefined
+            : undefined,
+        undefined,
+        moveGroups.length > 0 && moveCovered >= emailIds.length
+          ? { label: '復原', run: () => undoMove(moveGroups, threadIds.length) }
+          : undefined
       )
       void loadServerFolders()
     } catch (err) {
@@ -2376,6 +2489,7 @@
           appInfo={boot.app}
           bind:searchQuery
           {connection}
+          {syncUi}
           onOpenPalette={() => (paletteOpen = true)}
           onOpenSidebar={toggleSidebar}
           onOpenSettings={() => (settingsOpen = true)}
@@ -2406,6 +2520,16 @@
           }}
           onRefresh={() => void manualRefresh()}
         />
+
+        {#if boot.vaultHealth && boot.vaultHealth.warnings.length > 0 && !vaultWarningsDismissed}
+          <div class="offline-strip vault-strip" role="alert">
+            <CircleAlert size={15} />
+            <span title={boot.vaultHealth.warnings.join('\n')}>
+              郵件庫警告：{boot.vaultHealth.warnings.join('；')}
+            </span>
+            <button type="button" onclick={() => (vaultWarningsDismissed = true)}>知道了</button>
+          </div>
+        {/if}
 
         {#if listError}
           <div class="offline-strip" role="alert">
@@ -2565,6 +2689,7 @@
       onClose={() => (settingsOpen = false)}
       onSaved={handleSettingsSaved}
       onSynced={handleMailSynced}
+      onImported={() => void refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })}
     />
   {/if}
 
@@ -2692,7 +2817,7 @@
         if (e.target === e.currentTarget) shortcutsOpen = false
       }}
     >
-      <section class="shortcut-modal" role="dialog" aria-modal="true" aria-label="鍵盤快捷鍵">
+      <section class="shortcut-modal" role="dialog" aria-modal="true" aria-label="鍵盤快捷鍵" use:modalTrap={{ initialFocus: '.shortcut-close' }}>
         <header class="shortcut-head">
           <div class="shortcut-head-text">
             <span class="shortcut-head-icon"><Command size={16} strokeWidth={2.2} /></span>

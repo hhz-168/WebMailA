@@ -30,8 +30,17 @@ export function fileExtLower(name: string): string {
   return name.slice(i + 1).toLowerCase()
 }
 
+/** Executable extensions never preview, whatever kind/MIME claims.
+ * Keep in sync with `EXECUTABLE_EXTS` in `crates/webmail-core/src/store.rs`. */
+const EXECUTABLE_EXTS = new Set([
+  'exe', 'dll', 'msi', 'com', 'scr', 'bat', 'cmd', 'vbs', 'vbe', 'jse', 'wsf', 'wsh', 'ps1',
+  'psm1', 'jar', 'apk', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'run', 'hta', 'cpl', 'inf',
+  'reg', 'lnk', 'scf', 'gadget', 'msc', 'msp', 'mst', 'pif', 'application', 'xbap', 'xaml'
+])
+
 export function previewModeFor(name: string, kind?: string): PreviewMode {
   const ext = fileExtLower(name)
+  if (EXECUTABLE_EXTS.has(ext)) return 'none'
   if (ext === 'pdf' || kind === 'pdf') return 'pdf'
   if (ext === 'docx') return 'docx'
   if (SHEET_EXTS.has(ext)) return 'sheet'

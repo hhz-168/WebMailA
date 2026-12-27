@@ -450,3 +450,59 @@ export const MAX_QUEUED_TOGGLES = 4
 export function canQueueToggle(queueLength: number): boolean {
   return queueLength < MAX_QUEUED_TOGGLES
 }
+
+/**
+ * Large destructive-ish batches (select-all then archive/trash/junk)
+ * ask first: one stray click on a whole loaded page must not move
+ * dozens of conversations before the user notices. Permanent delete
+ * always confirms regardless of count (handled at the call site).
+ */
+export const BULK_CONFIRM_THRESHOLD = 20
+
+export function shouldConfirmBulk(action: BulkAction, count: number): boolean {
+  return (
+    count > BULK_CONFIRM_THRESHOLD &&
+    (action === 'archive' || action === 'trash' || action === 'junk')
+  )
+}
+
+export function bulkConfirmMessage(action: BulkAction, count: number): string {
+  const verb =
+    action === 'archive' ? '封存' : action === 'trash' ? '移至垃圾桶' : '移至垃圾郵件'
+  return `確定要將選取的 ${count} 個對話${verb}嗎？完成後可用通知上的「復原」移回原位置。`
+}
+
+/** Actions whose toast offers one-click undo back to the origin folder. */
+export function isUndoableBulk(action: BulkAction): boolean {
+  return action === 'archive' || action === 'trash' || action === 'junk'
+}
+
+export interface UndoGroup {
+  /** Origin folder local id (latestFolder before the move). */
+  folder: string
+  emailIds: string[]
+}
+
+/**
+ * Group the moved emails by the folder each thread came from, so undo
+ * returns every thread to its own origin instead of dumping a mixed
+ * selection into the inbox. Threads without a known summary are
+ * omitted; the caller must not offer undo when groups do not cover
+ * every moved email.
+ */
+export function undoGroups(
+  threadIds: string[],
+  summaries: ThreadSummary[]
+): UndoGroup[] {
+  const byId = new Map(summaries.map((t) => [t.id, t]))
+  const groups = new Map<string, string[]>()
+  for (const id of threadIds) {
+    const summary = byId.get(id)
+    if (!summary) continue
+    const folder = summary.latestFolder || 'inbox'
+    const list = groups.get(folder) ?? []
+    list.push(...summary.emailIds)
+    groups.set(folder, list)
+  }
+  return [...groups.entries()].map(([folder, emailIds]) => ({ folder, emailIds }))
+}

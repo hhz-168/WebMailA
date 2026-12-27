@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ImageOff } from '@lucide/svelte'
   import { copyText, openExternal } from '@/lib/api'
   import { lazyMedia } from '@/lib/lazy'
   import { renderMarkdown } from '@/lib/markdown'
@@ -7,10 +8,21 @@
     markdown: string
     class?: string
     lazy?: boolean
+    /** Block third-party images until the user loads them for this message. */
+    blockRemoteImages?: boolean
+    /** Identity of the message; changing it re-blocks remote images. */
+    resetKey?: string
   }
-  let { markdown, class: className = '', lazy = true }: Props = $props()
+  let { markdown, class: className = '', lazy = true, blockRemoteImages = false, resetKey = '' }: Props = $props()
 
-  const html = $derived(renderMarkdown(markdown, { lazyImages: lazy }))
+  // Per-message opt-in: loadedFor remembers which message the user
+  // approved, so switching messages blocks remote images again.
+  let loadedFor = $state<string | null>(null)
+  const remoteAllowed = $derived(!blockRemoteImages || loadedFor === resetKey)
+  const html = $derived(
+    renderMarkdown(markdown, { lazyImages: lazy, blockRemoteImages: !remoteAllowed })
+  )
+  const blockedCount = $derived((html.match(/data-remote-src=/g) ?? []).length)
 
   function handleClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null
@@ -50,6 +62,60 @@
   }
 </script>
 
+{#if blockedCount > 0}
+  <div class="remote-img-banner" role="status">
+    <ImageOff size={15} strokeWidth={2} />
+    <span>已封鎖 {blockedCount} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。</span>
+    <button type="button" onclick={() => (loadedFor = resetKey)}>載入遠端圖片</button>
+  </div>
+{/if}
 <div class="md-body {className}" onclick={handleClick} use:lazyMedia={lazy}>
   {@html html}
 </div>
+
+<style>
+  .remote-img-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 0 0 14px;
+    padding: 9px 12px;
+    border-radius: 11px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: rgba(196, 149, 43, 0.13);
+    border: 1px solid rgba(196, 149, 43, 0.35);
+  }
+
+  .remote-img-banner span {
+    flex: 1;
+    min-width: 180px;
+  }
+
+  .remote-img-banner button {
+    flex: none;
+    padding: 5px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--forest);
+    background: rgba(255, 255, 255, 0.75);
+    border: 1px solid rgba(30, 91, 72, 0.35);
+  }
+
+  .remote-img-banner button:hover {
+    background: #fff;
+  }
+
+  :global(.md-body img.remote-img-blocked) {
+    min-width: 120px;
+    min-height: 44px;
+    border: 1px dashed rgba(20, 33, 26, 0.3);
+    border-radius: 8px;
+    background: rgba(20, 33, 26, 0.05);
+    color: var(--muted);
+    font-size: 11px;
+  }
+</style>

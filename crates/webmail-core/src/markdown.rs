@@ -515,6 +515,9 @@ pub fn render_email_markdown(email: &Email) -> String {
     out.push_str(&format!("bcc: {}\n", yaml_contacts(&email.bcc)));
     out.push_str(&format!("subject: {}\n", yaml_string(&email.subject)));
     out.push_str(&format!("date: {}\n", yaml_string(&email.date.to_rfc3339())));
+    if email.date_suspect {
+        out.push_str("date_suspect: true\n");
+    }
     out.push_str(&format!("read: {}\n", email.read));
     out.push_str(&format!("starred: {}\n", email.starred));
     out.push_str(&format!("important: {}\n", email.important));

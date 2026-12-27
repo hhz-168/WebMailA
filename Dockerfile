@@ -6,7 +6,8 @@ FROM node:24-bookworm-slim AS web-builder
 WORKDIR /app
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./web/
-RUN corepack pnpm --dir web install --frozen-lockfile
+RUN --mount=type=cache,target=/pnpm-store \
+    corepack pnpm --dir web install --frozen-lockfile --store-dir /pnpm-store
 COPY web ./web
 RUN corepack pnpm --dir web build
 

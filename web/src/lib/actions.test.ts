@@ -17,7 +17,11 @@ import {
   toggleActionFor,
   toggleChecked,
   toggleFamilyOf,
-  canQueueToggle
+  canQueueToggle,
+  bulkConfirmMessage,
+  isUndoableBulk,
+  shouldConfirmBulk,
+  undoGroups
 } from './actions'
 import type { ThreadSummary } from './types'
 
@@ -460,5 +464,48 @@ describe('toggle queue logic', () => {
     expect(canQueueToggle(0)).toBe(true)
     expect(canQueueToggle(3)).toBe(true)
     expect(canQueueToggle(4)).toBe(false)
+  })
+})
+
+describe('bulk confirm threshold', () => {
+  it('confirms archive/trash/junk only above the threshold', () => {
+    expect(shouldConfirmBulk('archive', 20)).toBe(false)
+    expect(shouldConfirmBulk('archive', 21)).toBe(true)
+    expect(shouldConfirmBulk('trash', 100)).toBe(true)
+    expect(shouldConfirmBulk('junk', 21)).toBe(true)
+  })
+  it('never confirms reversible flag actions', () => {
+    expect(shouldConfirmBulk('markRead', 500)).toBe(false)
+    expect(shouldConfirmBulk('star', 500)).toBe(false)
+    expect(shouldConfirmBulk('inbox', 500)).toBe(false)
+  })
+  it('message names the count and destination', () => {
+    expect(bulkConfirmMessage('trash', 42)).toContain('42')
+    expect(bulkConfirmMessage('trash', 42)).toContain('垃圾桶')
+    expect(bulkConfirmMessage('archive', 21)).toContain('封存')
+  })
+})
+
+describe('undo groups', () => {
+  it('only archive/trash/junk are undoable', () => {
+    expect(isUndoableBulk('archive')).toBe(true)
+    expect(isUndoableBulk('trash')).toBe(true)
+    expect(isUndoableBulk('junk')).toBe(true)
+    expect(isUndoableBulk('delete')).toBe(false)
+    expect(isUndoableBulk('markRead')).toBe(false)
+  })
+  it('groups emails by origin folder', () => {
+    const summaries = [
+      thread({ id: 'a', latestFolder: 'inbox', emailIds: ['e1', 'e2'] }),
+      thread({ id: 'b', latestFolder: 'imap:專案', emailIds: ['e3'] }),
+      thread({ id: 'c', latestFolder: 'inbox', emailIds: ['e4'] })
+    ]
+    expect(undoGroups(['a', 'b', 'c'], summaries)).toEqual([
+      { folder: 'inbox', emailIds: ['e1', 'e2', 'e4'] },
+      { folder: 'imap:專案', emailIds: ['e3'] }
+    ])
+  })
+  it('omits unknown threads so caller can refuse partial undo', () => {
+    expect(undoGroups(['missing'], [])).toEqual([])
   })
 })

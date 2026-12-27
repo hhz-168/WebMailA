@@ -25,6 +25,7 @@
   import { LABEL_COLORS, exactLabel, filterLabels, nextLabelColor, safeLabelColor } from '@/lib/labels'
   import { popover } from '@/lib/popover'
   import { isImeComposing } from '@/lib/ime'
+  import { pushToast } from '@/lib/toast.svelte'
 
   interface Props {
     labels: LabelInfo[]
@@ -132,12 +133,15 @@
   }
 
   function toggleLabelMenu() {
-    if (labelBlocked) return
+    if (labelBlocked) {
+      pushToast(labelBlocked, 'info')
+      return
+    }
     labelMenuOpen = !labelMenuOpen
     if (labelMenuOpen) {
       labelQuery = ''
       newLabelColor = nextLabelColor(labels)
-      requestAnimationFrame(() => labelSearchEl?.focus())
+      requestAnimationFrame(() => requestAnimationFrame(() => labelSearchEl?.focus()))
     }
   }
 
@@ -190,7 +194,8 @@
     aria-disabled={blocked !== null}
     aria-pressed={active || undefined}
     onclick={() => {
-      if (!blocked) run(action)
+      if (blocked) pushToast(blocked, 'info')
+      else run(action)
     }}
     title={blocked ?? title}
   >
@@ -281,7 +286,8 @@
       aria-disabled={moveBlocked !== null}
       aria-haspopup="menu"
       onclick={(e) => {
-        if (!moveBlocked) onMoveTo(e.currentTarget as HTMLElement)
+        if (moveBlocked) pushToast(moveBlocked, 'info')
+        else onMoveTo(e.currentTarget as HTMLElement)
       }}
       title={moveBlocked ?? '移動到其他資料夾'}
     >
@@ -437,7 +443,8 @@
       class:is-disabled={refreshing}
       aria-disabled={refreshing}
       onclick={() => {
-        if (!refreshing) onRefresh()
+        if (refreshing) pushToast('重新整理中…', 'info')
+        else onRefresh()
       }}
       title={refreshing ? '重新整理中…' : '重新整理'}
       aria-label="重新整理"

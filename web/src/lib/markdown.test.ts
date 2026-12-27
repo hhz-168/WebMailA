@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  isRemoteImageUrl,
   MARKDOWN_ALLOWED_ATTR,
   MARKDOWN_ALLOWED_TAGS,
   renderMarkdown
@@ -58,5 +59,40 @@ describe.skipIf(typeof document === 'undefined')('renderMarkdown (DOM)', () => {
   it('neutralizes javascript: links', () => {
     const html = renderMarkdown('[x](javascript:alert(1))')
     expect(html).not.toContain('javascript:')
+  })
+})
+
+
+describe('isRemoteImageUrl', () => {
+  it('flags third-party http/https/protocol-relative images', () => {
+    expect(isRemoteImageUrl('https://tracker.example/pixel.gif')).toBe(true)
+    expect(isRemoteImageUrl('http://example.com/a.png')).toBe(true)
+    expect(isRemoteImageUrl('//cdn.example.com/a.png')).toBe(true)
+  })
+  it('keeps local inline (CID via /api) and data images unblocked', () => {
+    expect(isRemoteImageUrl('/api/emails/e1/attachments/a1')).toBe(false)
+    expect(isRemoteImageUrl('data:image/png;base64,iVBORw0KGgo=')).toBe(false)
+    expect(isRemoteImageUrl('')).toBe(false)
+  })
+  it('treats the Tauri loopback API base as local', () => {
+    expect(isRemoteImageUrl('http://127.0.0.1:54321/api/emails/e1/attachments/a1', 'http://127.0.0.1:54321')).toBe(false)
+    expect(isRemoteImageUrl('http://127.0.0.1:54321.evil.example/api/x', 'http://127.0.0.1:54321')).toBe(true)
+  })
+})
+
+describe.skipIf(typeof document === 'undefined')('renderMarkdown remote image blocking (DOM)', () => {
+  it('parks remote images in data-remote-src and keeps local ones lazy', () => {
+    const html = renderMarkdown(
+      '![remote](https://example.com/a.png)\n\n![inline](/api/emails/e1/attachments/a1)',
+      { blockRemoteImages: true }
+    )
+    expect(html).toContain('data-remote-src="https://example.com/a.png"')
+    expect(html).not.toContain('data-src="https://example.com/a.png"')
+    expect(html).toContain('data-src="/api/emails/e1/attachments/a1"')
+  })
+  it('does not block when the option is off', () => {
+    const html = renderMarkdown('![remote](https://example.com/a.png)')
+    expect(html).toContain('data-src="https://example.com/a.png"')
+    expect(html).not.toContain('data-remote-src')
   })
 })

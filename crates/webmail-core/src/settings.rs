@@ -60,7 +60,20 @@ pub struct AccountSettings {
     pub smtp_port: u16,
     /// tls | starttls | none
     pub smtp_security: String,
+    /// Unknown fields found in settings.json (e.g. written by a newer
+    /// version). Preserved verbatim on save instead of being silently
+    /// dropped; never exposed through the API.
+    #[serde(skip)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
+
+/// Keys this version knows; anything else in settings.json is kept in
+/// `AccountSettings::extra` across saves.
+pub const KNOWN_SETTINGS_KEYS: &[&str] = &[
+    "name", "email", "username", "password", "imapHost", "imapPort",
+    "imapSecurity", "imapFolder", "imapFolders", "syncLimit", "autoSync",
+    "smtpHost", "smtpPort", "smtpSecurity",
+];
 
 impl Default for AccountSettings {
     fn default() -> Self {
@@ -79,6 +92,7 @@ impl Default for AccountSettings {
             smtp_host: String::new(),
             smtp_port: DEFAULT_SMTP_PORT,
             smtp_security: "tls".to_string(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -548,6 +562,7 @@ mod tests {
             smtp_host: "smtp.example.com".into(),
             smtp_port: 1587,
             smtp_security: "starttls".into(),
+            extra: serde_json::Map::new(),
         }
     }
 

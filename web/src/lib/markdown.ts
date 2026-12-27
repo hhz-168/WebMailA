@@ -1,6 +1,6 @@
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { apiUrl } from './api'
+import { apiUrl, getApiBase } from './api'
 
 const marked = new Marked({
   gfm: true,
@@ -45,12 +45,36 @@ export const MARKDOWN_ALLOWED_ATTR = [
 ]
 
 /**
+ * True for images that would contact a third-party server when loaded
+ * (http/https/protocol-relative), i.e. tracking pixels and remote
+ * illustrations in incoming mail. Local inline (CID) images are served
+ * from `/api/…` by our own backend and are NOT remote; `data:` images
+ * are already inline. The Tauri loopback API base counts as local too.
+ */
+export function isRemoteImageUrl(raw: string, apiBase = ''): boolean {
+  const src = raw.trim()
+  if (!src) return false
+  if (src.startsWith('/api/') || src.startsWith('data:') || src.startsWith('blob:')) return false
+  if (apiBase && src.startsWith(`${apiBase}/api/`)) return false
+  return /^https?:\/\//i.test(src) || src.startsWith('//')
+}
+
+/**
  * Sanitize Markdown → HTML for the reading pane / composer preview. Images are rewritten to
  * `data-src` so the viewport IntersectionObserver decides when to fetch them; nothing is
  * requested for illustrations that are still outside the visible reading area.
+ *
+ * With `blockRemoteImages`, remote (third-party) images are parked in
+ * `data-remote-src` with no `src`/`data-src` at all, so neither the
+ * browser nor the lazy loader can fetch them until the user opts in
+ * for that message. Local `/api/` inline images load as before.
  */
-export function renderMarkdown(md: string, options?: { lazyImages?: boolean }): string {
+export function renderMarkdown(
+  md: string,
+  options?: { lazyImages?: boolean; blockRemoteImages?: boolean }
+): string {
   const lazy = options?.lazyImages !== false
+  const blockRemote = options?.blockRemoteImages === true
   const raw = markdownToHtml(md)
 
   // `class` is not allowed through the sanitizer, but fenced code blocks
@@ -88,7 +112,12 @@ export function renderMarkdown(md: string, options?: { lazyImages?: boolean }): 
     img.setAttribute('loading', 'lazy')
     img.setAttribute('decoding', 'async')
     img.setAttribute('draggable', 'false')
-    if (lazy) {
+    if (blockRemote && isRemoteImageUrl(img.getAttribute('src') ?? '', getApiBase())) {
+      img.setAttribute('data-remote-src', src)
+      img.removeAttribute('src')
+      img.setAttribute('class', 'remote-img-blocked')
+      img.setAttribute('title', '遠端圖片已封鎖，點上方「載入遠端圖片」顯示')
+    } else if (lazy) {
       img.setAttribute('data-src', src)
       img.removeAttribute('src')
     } else {

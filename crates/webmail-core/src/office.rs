@@ -61,12 +61,20 @@ impl OnlyOfficeConfig {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
     }
 
-    pub fn sign_ref(&self, typ: &str, email_id: &str, attachment_id: &str, ttl_secs: i64) -> Result<String, OfficeError> {
+    pub fn sign_ref(
+        &self,
+        typ: &str,
+        email_id: &str,
+        attachment_id: &str,
+        ttl_secs: i64,
+        doc_key: Option<&str>,
+    ) -> Result<String, OfficeError> {
         let claims = RefClaims {
             typ: typ.to_string(),
             email_id: email_id.to_string(),
             attachment_id: attachment_id.to_string(),
             exp: Self::now_secs() + ttl_secs,
+            doc_key: doc_key.map(|k| k.to_string()),
         };
         encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key()).map_err(|e| OfficeError::Signing(e.to_string()))
     }
@@ -112,12 +120,22 @@ pub struct RefClaims {
     #[serde(rename = "attachmentId")]
     pub attachment_id: String,
     pub exp: i64,
+    /// Document key of the editor session this reference was issued
+    /// for (callback references only). A callback whose signed payload
+    /// key differs is a late/duplicate from an older session and must
+    /// not overwrite newer edits. `None` on references issued before
+    /// this field existed (accepted for in-flight sessions only).
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "docKey")]
+    pub doc_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorSession {
     pub config: Value,
+    /// Document key embedded in the config; also bound into the
+    /// callback reference so stale callbacks can be recognised.
+    pub doc_key: String,
     pub can_edit: bool,
     pub file_type: String,
     pub doc_type: String,
@@ -164,8 +182,8 @@ pub fn build_editor_session(
     hasher.update(format!("{}|{}|{}|{}|{}", email_id, attachment.id, attachment.size, version_stamp, mode).as_bytes());
     let key = hex::encode(&hasher.finalize()[..16]);
 
-    let dl_token = cfg.sign_ref("download", email_id, &attachment.id, DOWNLOAD_TTL_SECS)?;
-    let cb_token = cfg.sign_ref("callback", email_id, &attachment.id, CALLBACK_TTL_SECS)?;
+    let dl_token = cfg.sign_ref("download", email_id, &attachment.id, DOWNLOAD_TTL_SECS, None)?;
+    let cb_token = cfg.sign_ref("callback", email_id, &attachment.id, CALLBACK_TTL_SECS, Some(&key))?;
 
     let mut config = json!({
         "documentType": doc_type,
@@ -210,6 +228,7 @@ pub fn build_editor_session(
 
     Ok(EditorSession {
         config,
+        doc_key: key,
         can_edit,
         file_type: ext,
         doc_type: doc_type.to_string(),
@@ -281,14 +300,15 @@ mod tests {
     #[test]
     fn ref_tokens_roundtrip_and_reject_wrong_type() {
         let c = cfg();
-        let dl = c.sign_ref("download", "m-1", "att-1", 60).unwrap();
+        let dl = c.sign_ref("download", "m-1", "att-1", 60, None).unwrap();
         let claims = c.verify_ref(&dl, "download").unwrap();
         assert_eq!(claims.email_id, "m-1");
         assert!(c.verify_ref(&dl, "callback").is_err());
 
-        let cb = c.sign_ref("callback", "m-1", "att-1", 60).unwrap();
+        let cb = c.sign_ref("callback", "m-1", "att-1", 60, Some("doc-key-1")).unwrap();
         let claims = c.verify_ref(&cb, "callback").unwrap();
         assert_eq!(claims.attachment_id, "att-1");
+        assert_eq!(claims.doc_key.as_deref(), Some("doc-key-1"));
     }
 
     #[test]
