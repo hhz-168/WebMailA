@@ -14,13 +14,14 @@
   --muted: #55665b;
   --faint: #5f6f64;
   --forest: #1e5b48;
+  --forest-solid: #1e5b48;
   --forest-bright: #2a7a62;
   --forest-deep: #13271f;
   --forest-deeper: #0d1c16;
   --forest-soft: #e6f0e9;
   --forest-mist: #f0f6f2;
   --ember: #f26b3a;
-  --ember-deep: #d95324;
+  --ember-deep: #bf3f0e;
   --ember-soft: #fce8dc;
   --gold: #c4952b;
   --rose: #b4485a;
@@ -32,12 +33,44 @@
   --surface: #fcfaf6;
   --card: #fffefb;
   --card-strong: #ffffff;
-  --line: rgba(20, 33, 26, 0.09);
-  --line-strong: rgba(20, 33, 26, 0.16);
-  --line-soft: rgba(20, 33, 26, 0.055);
+  --line: rgba(var(--ink-rgb), 0.09);
+  --line-strong: rgba(var(--ink-rgb), 0.16);
+  --line-soft: rgba(var(--ink-rgb), 0.055);
 
-  --shadow-xs: 0 1px 2px rgba(20, 33, 26, 0.05);
-  --shadow-sm: 0 8px 22px -12px rgba(20, 33, 26, 0.22);
+  /* RGB triplets so translucent washes flip with the theme instead of
+     staying ink-on-dark / cream-on-light. */
+  --ink-rgb: 20, 33, 26;
+  --forest-rgb: 30, 91, 72;
+  --forest-bright-rgb: 42, 122, 98;
+  --ember-rgb: 242, 107, 58;
+  --rose-rgb: 180, 72, 90;
+  --gold-rgb: 196, 149, 43;
+  --surface-rgb: 252, 250, 246;
+  --card-rgb: 255, 254, 251;
+  --paper-rgb: 247, 243, 236;
+  --linen-rgb: 237, 231, 219;
+
+  /* Semantic colours that used to be hard-coded per component. */
+  --input-bg: #ffffff;
+  --menu-bg: #fffdf8;
+  --danger: #b3372a;
+  --danger-deep: #991b1b;
+  --danger-bg: #fdf3f4;
+  --warn-text: #92400e;
+  --warn-bg: #fff7ea;
+  --success: #1c7a45;
+  --success-deep: #14532d;
+  --star: #c98a12;
+  --tag-tint: 10%;
+  --sidebar-1: #183026;
+  --sidebar-2: #11241c;
+  --sidebar-3: #0c1a14;
+  --md-text: #2a352f;
+  --md-code-text: #194a3b;
+  --selection: rgba(242, 107, 58, 0.24);
+
+  --shadow-xs: 0 1px 2px rgba(var(--ink-rgb), 0.05);
+  --shadow-sm: 0 8px 22px -12px rgba(var(--ink-rgb), 0.22);
   --shadow-md: 0 22px 48px -22px rgba(13, 30, 22, 0.32);
   --shadow-lg: 0 46px 100px -34px rgba(8, 22, 16, 0.48);
 
@@ -55,6 +88,79 @@
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
   color-scheme: light;
+}
+
+/* ==========================================================================
+   Dark theme — same deep-forest identity, surfaces flipped. The sidebar
+   and modal header bands were already dark in light mode; here the
+   paper/card surfaces join them. Text colours target WCAG AA on
+   --surface/--card. Resolved by lib/theme.svelte.ts (+ the pre-paint
+   script in index.html) onto <html data-theme="dark">.
+   ========================================================================== */
+:root[data-theme='dark'] {
+  --ink: #e9f1ea;
+  --ink-2: #ccdacd;
+  --ink-3: #b2c2b5;
+  --muted: #a3b5a6;
+  --faint: #93a797;
+  --forest: #63b696;
+  --forest-bright: #7cc7a8;
+  --forest-deep: #0e1d16;
+  --forest-deeper: #0a1611;
+  --forest-soft: #1e352a;
+  --forest-mist: #182b21;
+  --ember: #f26b3a;
+  --ember-deep: #ffa07a;
+  --ember-soft: #3d2517;
+  --gold: #dcb45e;
+  --rose: #e293a4;
+  --sky: #84b8de;
+  --violet: #b8a6de;
+
+  --linen: #0c1611;
+  --paper: #101c15;
+  --surface: #15231b;
+  --card: #1a2b21;
+  --card-strong: #203529;
+  --line: rgba(var(--ink-rgb), 0.1);
+  --line-strong: rgba(var(--ink-rgb), 0.2);
+  --line-soft: rgba(var(--ink-rgb), 0.06);
+
+  --ink-rgb: 233, 241, 234;
+  --forest-rgb: 99, 182, 150;
+  --forest-bright-rgb: 124, 199, 168;
+  --ember-rgb: 242, 107, 58;
+  --rose-rgb: 226, 147, 164;
+  --gold-rgb: 220, 180, 94;
+  --surface-rgb: 21, 35, 27;
+  --card-rgb: 26, 43, 33;
+  --paper-rgb: 16, 28, 21;
+  --linen-rgb: 12, 22, 17;
+
+  --input-bg: #0f1b14;
+  --menu-bg: #1e3126;
+  --danger: #ff9d8a;
+  --danger-deep: #ffb4a2;
+  --danger-bg: #38201e;
+  --warn-text: #f5c177;
+  --warn-bg: #33270f;
+  --success: #5cc98a;
+  --success-deep: #8fd9ae;
+  --star: #e8b84b;
+  --tag-tint: 24%;
+  --sidebar-1: #12241b;
+  --sidebar-2: #0d1d15;
+  --sidebar-3: #08130e;
+  --md-text: #d7e2d8;
+  --md-code-text: #9fd8bc;
+  --selection: rgba(242, 107, 58, 0.38);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 8px 22px -12px rgba(0, 0, 0, 0.55);
+  --shadow-md: 0 22px 48px -22px rgba(0, 0, 0, 0.65);
+  --shadow-lg: 0 46px 100px -34px rgba(0, 0, 0, 0.75);
+
+  color-scheme: dark;
 }
 
 *,
@@ -82,9 +188,9 @@ body {
   overflow: hidden;
   background-color: var(--linen);
   background-image:
-    radial-gradient(1100px 700px at 8% -8%, rgba(42, 122, 98, 0.24), transparent 62%),
-    radial-gradient(900px 650px at 102% 108%, rgba(242, 107, 58, 0.18), transparent 58%),
-    radial-gradient(800px 500px at 78% -12%, rgba(196, 149, 43, 0.12), transparent 60%);
+    radial-gradient(1100px 700px at 8% -8%, rgba(var(--forest-bright-rgb), 0.24), transparent 62%),
+    radial-gradient(900px 650px at 102% 108%, rgba(var(--ember-rgb), 0.18), transparent 58%),
+    radial-gradient(800px 500px at 78% -12%, rgba(var(--gold-rgb), 0.12), transparent 60%);
 }
 
 /* Very subtle paper grain; lives behind the app frame and never intercepts input. */
@@ -126,7 +232,7 @@ svg {
 }
 
 ::selection {
-  background: rgba(242, 107, 58, 0.24);
+  background: var(--selection);
 }
 
 :focus-visible {
@@ -143,7 +249,7 @@ select:focus-visible {
 /* ---------- Scrollbars ---------- */
 .scroll-area {
   scrollbar-width: thin;
-  scrollbar-color: rgba(20, 33, 26, 0.22) transparent;
+  scrollbar-color: rgba(var(--ink-rgb), 0.22) transparent;
   overscroll-behavior: contain;
 }
 
@@ -157,14 +263,14 @@ select:focus-visible {
 }
 
 .scroll-area::-webkit-scrollbar-thumb {
-  background: rgba(20, 33, 26, 0.17);
+  background: rgba(var(--ink-rgb), 0.17);
   border-radius: 999px;
   border: 3px solid transparent;
   background-clip: padding-box;
 }
 
 .scroll-area::-webkit-scrollbar-thumb:hover {
-  background: rgba(20, 33, 26, 0.3);
+  background: rgba(var(--ink-rgb), 0.3);
   border: 2px solid transparent;
   background-clip: padding-box;
 }
@@ -215,9 +321,9 @@ select:focus-visible {
 
 .btn-primary {
   color: #fffaf3;
-  background: linear-gradient(180deg, #2b7560 0%, var(--forest) 100%);
+  background: linear-gradient(180deg, #2b7560 0%, var(--forest-solid) 100%);
   box-shadow:
-    0 10px 22px -12px rgba(30, 91, 72, 0.7),
+    0 10px 22px -12px rgba(var(--forest-rgb), 0.7),
     inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 
@@ -238,12 +344,12 @@ select:focus-visible {
 }
 
 .btn-soft {
-  background: rgba(20, 33, 26, 0.055);
+  background: rgba(var(--ink-rgb), 0.055);
   color: var(--ink-2);
 }
 
 .btn-soft:hover:not(:disabled) {
-  background: rgba(20, 33, 26, 0.095);
+  background: rgba(var(--ink-rgb), 0.095);
   color: var(--ink);
 }
 
@@ -255,17 +361,17 @@ select:focus-visible {
 }
 
 .btn-outline:hover:not(:disabled) {
-  border-color: rgba(30, 91, 72, 0.4);
+  border-color: rgba(var(--forest-rgb), 0.4);
   color: var(--forest);
 }
 
 .btn-danger-soft {
-  color: #a2384a;
-  background: rgba(180, 72, 90, 0.1);
+  color: var(--danger);
+  background: rgba(var(--rose-rgb), 0.1);
 }
 
 .btn-danger-soft:hover:not(:disabled) {
-  background: rgba(180, 72, 90, 0.17);
+  background: rgba(var(--rose-rgb), 0.17);
 }
 
 .icon-btn {
@@ -285,7 +391,7 @@ select:focus-visible {
 }
 
 .icon-btn:hover:not(:disabled) {
-  background: rgba(20, 33, 26, 0.07);
+  background: rgba(var(--ink-rgb), 0.07);
   color: var(--ink);
 }
 
@@ -303,7 +409,7 @@ select:focus-visible {
 }
 
 .icon-btn.is-starred {
-  color: #c98a12;
+  color: var(--star);
 }
 
 .icon-btn.is-important {
@@ -349,8 +455,8 @@ select:focus-visible {
   font-weight: 700;
   line-height: 1;
   color: var(--muted);
-  background: rgba(20, 33, 26, 0.06);
-  border: 1px solid rgba(20, 33, 26, 0.08);
+  background: rgba(var(--ink-rgb), 0.06);
+  border: 1px solid rgba(var(--ink-rgb), 0.08);
 }
 
 .kbd-dark {
@@ -388,7 +494,7 @@ select:focus-visible {
 .skeleton {
   position: relative;
   overflow: hidden;
-  background: rgba(20, 33, 26, 0.075);
+  background: rgba(var(--ink-rgb), 0.075);
   border-radius: 10px;
 }
 
@@ -464,7 +570,7 @@ select:focus-visible {
 .md-body {
   font-size: 15.5px;
   line-height: 1.78;
-  color: #2a352f;
+  color: var(--md-text);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -516,7 +622,7 @@ select:focus-visible {
   color: var(--forest);
   font-weight: 600;
   text-decoration: underline;
-  text-decoration-color: rgba(30, 91, 72, 0.32);
+  text-decoration-color: rgba(var(--forest-rgb), 0.32);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
   transition:
@@ -526,7 +632,7 @@ select:focus-visible {
 
 .md-body a:hover {
   color: var(--ember-deep);
-  text-decoration-color: rgba(242, 107, 58, 0.55);
+  text-decoration-color: rgba(var(--ember-rgb), 0.55);
 }
 
 .md-body strong {
@@ -585,7 +691,7 @@ select:focus-visible {
   margin: 1.25em 0;
   padding: 14px 18px 14px 20px;
   border-radius: 0 14px 14px 0;
-  background: linear-gradient(90deg, rgba(230, 240, 233, 0.85), rgba(230, 240, 233, 0.35));
+  background: linear-gradient(90deg, rgba(var(--forest-rgb), 0.16), rgba(var(--forest-rgb), 0.06));
   border-left: 3px solid var(--forest);
   color: var(--ink-2);
 }
@@ -595,7 +701,7 @@ select:focus-visible {
 }
 
 .md-body blockquote blockquote {
-  background: rgba(255, 255, 255, 0.5);
+  background: rgba(var(--card-rgb), 0.5);
   border-left-color: var(--faint);
 }
 
@@ -604,9 +710,9 @@ select:focus-visible {
   font-size: 0.86em;
   padding: 0.16em 0.42em;
   border-radius: 6px;
-  background: rgba(30, 91, 72, 0.08);
-  color: #194a3b;
-  border: 1px solid rgba(30, 91, 72, 0.08);
+  background: rgba(var(--forest-rgb), 0.08);
+  color: var(--md-code-text);
+  border: 1px solid rgba(var(--forest-rgb), 0.08);
 }
 
 .md-body pre {
@@ -676,7 +782,7 @@ select:focus-visible {
   height: auto;
   border-radius: 16px;
   box-shadow: 0 18px 40px -26px rgba(13, 30, 22, 0.45);
-  background: linear-gradient(135deg, #e9e2d5, #f6f1e6);
+  background: var(--forest-mist);
 }
 
 .md-body img:not([src]) {
@@ -738,7 +844,7 @@ select:focus-visible {
 }
 
 .md-body tbody tr:hover {
-  background: rgba(230, 240, 233, 0.35);
+  background: rgba(var(--forest-rgb), 0.1);
 }
 
 .md-body dl {

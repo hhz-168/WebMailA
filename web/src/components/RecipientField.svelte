@@ -350,7 +350,7 @@
     padding: 3px 6px;
     border-radius: 10px;
     border: 1px solid transparent;
-    background: rgba(20, 33, 26, 0.035);
+    background: rgba(var(--ink-rgb), 0.035);
     cursor: text;
     transition:
       border-color 0.16s var(--ease),
@@ -360,12 +360,12 @@
 
   .recipient-box:focus-within {
     background: var(--card-strong);
-    border-color: rgba(30, 91, 72, 0.34);
-    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.08);
+    border-color: rgba(var(--forest-rgb), 0.34);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.08);
   }
 
   .has-error .recipient-box {
-    border-color: rgba(180, 72, 90, 0.5);
+    border-color: rgba(var(--rose-rgb), 0.5);
   }
 
   .recipient-chip {
@@ -419,7 +419,7 @@
 
   .chip-remove:hover {
     opacity: 1;
-    background: rgba(30, 91, 72, 0.14);
+    background: rgba(var(--forest-rgb), 0.14);
   }
 
   .recipient-input {

@@ -155,7 +155,7 @@
     border-radius: 15px;
     background: var(--card-strong);
     border: 1px solid var(--line);
-    box-shadow: 0 8px 20px -18px rgba(20, 33, 26, 0.3);
+    box-shadow: 0 8px 20px -18px rgba(var(--ink-rgb), 0.3);
     transition:
       border-color 0.16s var(--ease),
       box-shadow 0.16s var(--ease),
@@ -163,7 +163,7 @@
   }
 
   .attachment-card:hover {
-    border-color: rgba(30, 91, 72, 0.26);
+    border-color: rgba(var(--forest-rgb), 0.26);
     box-shadow: 0 14px 26px -20px rgba(20, 45, 34, 0.42);
     transform: translateY(-1px);
   }
@@ -177,37 +177,37 @@
     flex: none;
     border-radius: 12px;
     color: var(--ink-2);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .file-icon.doc {
-    color: #1d5a8c;
-    background: #e4eef7;
+    color: var(--sky);
+    background: color-mix(in srgb, var(--sky) 15%, transparent);
   }
 
   .file-icon.sheet {
-    color: #1c6a4f;
-    background: #e2f1e9;
+    color: var(--forest);
+    background: color-mix(in srgb, var(--forest) 14%, transparent);
   }
 
   .file-icon.slide {
-    color: #c04c23;
-    background: #fce7db;
+    color: var(--ember-deep);
+    background: var(--ember-soft);
   }
 
   .file-icon.pdf {
-    color: #a2384a;
-    background: #f8e3e7;
+    color: var(--danger);
+    background: color-mix(in srgb, var(--rose) 15%, transparent);
   }
 
   .file-icon.image {
-    color: #6a4b91;
-    background: #efe7f7;
+    color: var(--violet);
+    background: color-mix(in srgb, var(--violet) 15%, transparent);
   }
 
   .file-icon.archive {
-    color: #7c5a13;
-    background: #f5ebd2;
+    color: var(--warn-text);
+    background: color-mix(in srgb, var(--gold) 18%, transparent);
   }
 
   .file-info {
@@ -245,7 +245,7 @@
     padding: 1px 5px;
     border-radius: 5px;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .meta-dot {
@@ -283,9 +283,9 @@
   }
 
   .view-btn {
-    background: linear-gradient(180deg, #2b7560, var(--forest));
+    background: linear-gradient(180deg, #2b7560, var(--forest-solid));
     box-shadow:
-      0 8px 16px -10px rgba(30, 91, 72, 0.7),
+      0 8px 16px -10px rgba(var(--forest-rgb), 0.7),
       inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
 

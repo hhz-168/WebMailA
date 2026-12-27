@@ -9,12 +9,16 @@
     Inbox,
     KeyRound,
     Mail,
+    Monitor,
+    Moon,
+    Palette,
     RefreshCw,
     RotateCw,
     Save,
     Send,
     Server,
     Settings,
+    Sun,
     X
   } from '@lucide/svelte'
   import type { ImapFolderInfo, ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport, SyncStatus } from '@/lib/types'
@@ -25,6 +29,13 @@
   import { folderPathsEqual } from '@/lib/folderOps'
   import { saveWarning } from '@/lib/settingsGuard'
   import { confirmDialog } from '@/lib/confirm.svelte'
+  import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
+
+  const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; hint: string; icon: typeof Sun }> = [
+    { mode: 'dark', label: '深色', hint: '深綠夜間介面', icon: Moon },
+    { mode: 'light', label: '淺色', hint: '暖紙編輯風', icon: Sun },
+    { mode: 'system', label: '跟隨系統', hint: '依作業系統設定', icon: Monitor }
+  ]
 
   interface Props {
     onClose: () => void
@@ -618,6 +629,41 @@
 
         <section class="card">
           <div class="card-head">
+            <span class="card-icon forest"><Palette size={16} /></span>
+            <div>
+              <h3>外觀</h3>
+              <p>主題立即套用並記在本機；頂欄的圖示也能快速切換。</p>
+            </div>
+          </div>
+          <div class="theme-row" role="radiogroup" aria-label="外觀主題">
+            {#each THEME_OPTIONS as option (option.mode)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={themeState.mode === option.mode}
+                role="radio"
+                aria-checked={themeState.mode === option.mode}
+                onclick={() => setThemeMode(option.mode)}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if themeState.mode === option.mode}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
+          {#if themeState.mode === 'system'}
+            <p class="card-note">目前系統為{themeState.resolved === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示。</p>
+          {/if}
+        </section>
+
+        <section class="card">
+          <div class="card-head">
             <span class="card-icon forest"><Mail size={16} /></span>
             <div>
               <h3>帳號資訊</h3>
@@ -1064,7 +1110,7 @@
     overflow: hidden;
     border-radius: 24px;
     background: var(--surface);
-    border: 1px solid rgba(20, 33, 26, 0.12);
+    border: 1px solid rgba(var(--ink-rgb), 0.12);
     box-shadow:
       0 52px 110px -34px rgba(7, 21, 15, 0.66),
       0 0 0 1px rgba(255, 255, 255, 0.42) inset;
@@ -1092,7 +1138,7 @@
     color: #f8f2e7;
     background:
       radial-gradient(300px 120px at 8% 0%, rgba(72, 152, 126, 0.52), transparent 72%),
-      radial-gradient(260px 130px at 96% 110%, rgba(242, 107, 58, 0.28), transparent 70%),
+      radial-gradient(260px 130px at 96% 110%, rgba(var(--ember-rgb), 0.28), transparent 70%),
       linear-gradient(120deg, #1b3d30 0%, #11251c 100%);
   }
 
@@ -1218,8 +1264,8 @@
   }
 
   .status-chip.ready {
-    border-color: rgba(30, 91, 72, 0.22);
-    background: linear-gradient(180deg, #ffffff 0%, #f4faf6 100%);
+    border-color: rgba(var(--forest-rgb), 0.22);
+    background: linear-gradient(180deg, var(--input-bg) 0%, var(--forest-mist) 100%);
   }
 
   .status-icon {
@@ -1231,7 +1277,7 @@
     flex: none;
     border-radius: 10px;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .status-chip.ready .status-icon {
@@ -1269,7 +1315,7 @@
     font-size: 10px;
     font-weight: 750;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .badge.on {
@@ -1290,15 +1336,15 @@
   }
 
   .alert-banner {
-    color: #9d3547;
-    background: rgba(180, 72, 90, 0.1);
-    border: 1px solid rgba(180, 72, 90, 0.18);
+    color: var(--danger);
+    background: rgba(var(--rose-rgb), 0.1);
+    border: 1px solid rgba(var(--rose-rgb), 0.18);
   }
 
   .saved-banner {
     color: var(--forest);
     background: var(--forest-soft);
-    border: 1px solid rgba(30, 91, 72, 0.16);
+    border: 1px solid rgba(var(--forest-rgb), 0.16);
   }
 
   .alert-banner :global(svg),
@@ -1393,7 +1439,7 @@
     padding: 0 11px;
     border-radius: 11px;
     border: 1px solid var(--line);
-    background: rgba(20, 33, 26, 0.032);
+    background: rgba(var(--ink-rgb), 0.032);
     font-size: 13px;
     font-weight: 550;
     color: var(--ink);
@@ -1421,8 +1467,8 @@
   .field input:focus,
   .field select:focus {
     background-color: var(--card-strong);
-    border-color: rgba(30, 91, 72, 0.38);
-    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.09);
+    border-color: rgba(var(--forest-rgb), 0.38);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.09);
   }
 
   .password-wrap {
@@ -1452,13 +1498,13 @@
 
   .eye-btn:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .folder-picker {
     margin-top: 14px;
     padding-top: 12px;
-    border-top: 1px solid rgba(20, 33, 26, 0.08);
+    border-top: 1px solid rgba(var(--ink-rgb), 0.08);
   }
 
   .folder-picker-head {
@@ -1473,7 +1519,7 @@
     align-items: center;
     gap: 5px;
     padding: 5px 10px;
-    border: 1px solid rgba(20, 33, 26, 0.14);
+    border: 1px solid rgba(var(--ink-rgb), 0.14);
     border-radius: 999px;
     background: transparent;
     color: var(--ink-2);
@@ -1492,7 +1538,7 @@
     padding: 0;
     max-height: 220px;
     overflow-y: auto;
-    border: 1px solid rgba(20, 33, 26, 0.09);
+    border: 1px solid rgba(var(--ink-rgb), 0.09);
     border-radius: 10px;
   }
 
@@ -1507,7 +1553,7 @@
   }
 
   .folder-row:hover {
-    background: rgba(20, 33, 26, 0.04);
+    background: rgba(var(--ink-rgb), 0.04);
   }
 
   .folder-row.disabled {
@@ -1525,7 +1571,7 @@
     flex: none;
     padding: 1px 7px;
     border-radius: 999px;
-    background: rgba(30, 91, 72, 0.1);
+    background: rgba(var(--forest-rgb), 0.1);
     color: var(--forest);
     font-size: 10.5px;
   }
@@ -1551,7 +1597,7 @@
     gap: 6px;
     margin: 8px 0 0;
     font-size: 11.5px;
-    color: #b3261e;
+    color: var(--danger);
   }
 
   .sync-folder-rows {
@@ -1591,7 +1637,7 @@
     font-family: var(--font-mono);
     font-size: 10.5px;
     color: var(--ink-2);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .preset-row {
@@ -1607,7 +1653,7 @@
     font-size: 12px;
     font-weight: 700;
     color: var(--ink-2);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     border: 1px solid transparent;
     transition:
       background-color 0.15s var(--ease),
@@ -1616,14 +1662,14 @@
   }
 
   .preset-chip:hover {
-    background: rgba(20, 33, 26, 0.09);
+    background: rgba(var(--ink-rgb), 0.09);
     color: var(--ink);
   }
 
   .preset-chip.active {
     color: var(--forest);
     background: var(--forest-soft);
-    border-color: rgba(30, 91, 72, 0.24);
+    border-color: rgba(var(--forest-rgb), 0.24);
   }
 
   .preset-hint {
@@ -1635,8 +1681,8 @@
     border-radius: 10px;
     font-size: 11.5px;
     line-height: 1.55;
-    color: #8a5a17;
-    background: rgba(196, 149, 43, 0.12);
+    color: var(--warn-text);
+    background: rgba(var(--gold-rgb), 0.12);
   }
 
   .preset-hint :global(svg) {
@@ -1671,17 +1717,17 @@
     gap: 9px;
     padding: 9px 10px;
     border-radius: 12px;
-    background: rgba(180, 72, 90, 0.07);
-    border: 1px solid rgba(180, 72, 90, 0.14);
+    background: rgba(var(--rose-rgb), 0.07);
+    border: 1px solid rgba(var(--rose-rgb), 0.14);
   }
 
   .result-row.ok {
     background: var(--forest-soft);
-    border-color: rgba(30, 91, 72, 0.16);
+    border-color: rgba(var(--forest-rgb), 0.16);
   }
 
   .result-row.skipped {
-    background: rgba(20, 33, 26, 0.045);
+    background: rgba(var(--ink-rgb), 0.045);
     border-color: var(--line);
   }
 
@@ -1694,7 +1740,7 @@
     flex: none;
     border-radius: 9px;
     color: var(--rose);
-    background: rgba(255, 255, 255, 0.6);
+    background: rgba(var(--card-rgb), 0.6);
   }
 
   .result-row.ok .result-icon {
@@ -1745,7 +1791,7 @@
     font-size: 10.5px;
     font-weight: 700;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .sync-stats {
@@ -1760,7 +1806,7 @@
     gap: 2px;
     padding: 9px 10px;
     border-radius: 11px;
-    background: rgba(20, 33, 26, 0.04);
+    background: rgba(var(--ink-rgb), 0.04);
   }
 
   .sync-stats span {
@@ -1790,7 +1836,7 @@
     padding-left: 18px;
     font-size: 11.5px;
     line-height: 1.6;
-    color: #9d3547;
+    color: var(--danger);
   }
 
   .settings-dock {
@@ -1802,7 +1848,7 @@
     overflow-y: auto;
     padding: 12px 18px 4px;
     border-top: 1px solid var(--line);
-    background: rgba(252, 250, 246, 0.96);
+    background: rgba(var(--surface-rgb), 0.96);
   }
 
   .result-card.stale {
@@ -1815,9 +1861,9 @@
     border-radius: 999px;
     font-size: 10.5px;
     font-weight: 700;
-    color: #9d3547;
-    background: rgba(180, 72, 90, 0.1);
-    border: 1px solid rgba(180, 72, 90, 0.2);
+    color: var(--danger);
+    background: rgba(var(--rose-rgb), 0.1);
+    border: 1px solid rgba(var(--rose-rgb), 0.2);
     vertical-align: 1px;
   }
 
@@ -1830,7 +1876,7 @@
     flex-wrap: wrap;
     padding: 12px 16px;
     border-top: 1px solid var(--line);
-    background: rgba(252, 250, 246, 0.92);
+    background: rgba(var(--surface-rgb), 0.92);
     backdrop-filter: blur(14px);
   }
 
@@ -1907,9 +1953,9 @@
     width: 42px;
     height: 24px;
     padding: 0;
-    border: 1px solid rgba(20, 33, 26, 0.18);
+    border: 1px solid rgba(var(--ink-rgb), 0.18);
     border-radius: 999px;
-    background: rgba(20, 33, 26, 0.14);
+    background: rgba(var(--ink-rgb), 0.14);
     cursor: pointer;
     transition: background 0.16s var(--ease);
   }
@@ -1942,5 +1988,81 @@
 
   .idle-status.ready {
     color: var(--forest, #2e6b4f);
+  }
+
+  .theme-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+
+  .theme-choice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 13px;
+    border: 1px solid var(--line-strong);
+    background: var(--card);
+    text-align: left;
+    transition:
+      border-color 0.15s var(--ease),
+      background-color 0.15s var(--ease),
+      box-shadow 0.15s var(--ease);
+  }
+
+  .theme-choice:hover {
+    border-color: rgba(var(--forest-rgb), 0.45);
+  }
+
+  .theme-choice.selected {
+    border-color: var(--forest);
+    background: var(--forest-soft);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.12);
+  }
+
+  .theme-choice-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 10px;
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .theme-choice.selected .theme-choice-icon {
+    background: var(--card);
+  }
+
+  .theme-choice-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.3;
+  }
+
+  .theme-choice-text strong {
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+
+  .theme-choice-text span {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  :global(.theme-choice-check) {
+    flex: none;
+    color: var(--forest);
+  }
+
+  @media (max-width: 640px) {
+    .theme-row {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

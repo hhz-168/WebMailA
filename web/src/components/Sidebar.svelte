@@ -880,7 +880,7 @@
     min-height: 0;
     height: 100%;
     color: #f4eee2;
-    background: linear-gradient(178deg, #183026 0%, #11241c 46%, #0c1a14 100%);
+    background: linear-gradient(178deg, var(--sidebar-1) 0%, var(--sidebar-2) 46%, var(--sidebar-3) 100%);
     overflow: hidden;
     isolation: isolate;
   }
@@ -892,7 +892,7 @@
     z-index: -1;
     background:
       radial-gradient(320px 220px at 8% 0%, rgba(60, 139, 114, 0.36), transparent 70%),
-      radial-gradient(280px 260px at 100% 86%, rgba(242, 107, 58, 0.16), transparent 72%);
+      radial-gradient(280px 260px at 100% 86%, rgba(var(--ember-rgb), 0.16), transparent 72%);
   }
 
   .sidebar-glow::after {
@@ -1049,7 +1049,7 @@
     border-radius: 0 3px 3px 0;
     background: var(--ember);
     transform: translateY(-50%);
-    box-shadow: 0 0 12px rgba(242, 107, 58, 0.8);
+    box-shadow: 0 0 12px rgba(var(--ember-rgb), 0.8);
   }
 
   .nav-icon {
@@ -1082,7 +1082,7 @@
     font-weight: 750;
     font-variant-numeric: tabular-nums;
     color: #ffd7c4;
-    background: rgba(242, 107, 58, 0.2);
+    background: rgba(var(--ember-rgb), 0.2);
   }
 
   .nav-count.total {
@@ -1097,7 +1097,7 @@
 
   .nav-item.active .nav-count.total {
     color: var(--ink-2);
-    background: rgba(20, 33, 26, 0.09);
+    background: rgba(var(--ink-rgb), 0.09);
   }
 
   .tree-row {
@@ -1187,7 +1187,7 @@
 
   .tree-row.drop-target,
   .nav-item.drop-target {
-    background: rgba(242, 107, 58, 0.28) !important;
+    background: rgba(var(--ember-rgb), 0.28) !important;
     color: #fffaf0;
     box-shadow: inset 0 0 0 1.5px var(--ember);
   }
@@ -1283,8 +1283,8 @@
     flex: none;
     border-radius: 9px;
     color: #ffd8c2;
-    background: rgba(242, 107, 58, 0.2);
-    box-shadow: inset 0 0 0 1px rgba(242, 107, 58, 0.24);
+    background: rgba(var(--ember-rgb), 0.2);
+    box-shadow: inset 0 0 0 1px rgba(var(--ember-rgb), 0.24);
   }
 
   .vault-title {
@@ -1540,8 +1540,8 @@
   }
 
   .label-editor-input:focus {
-    border-color: rgba(242, 107, 58, 0.65);
-    box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.18);
+    border-color: rgba(var(--ember-rgb), 0.65);
+    box-shadow: 0 0 0 3px rgba(var(--ember-rgb), 0.18);
   }
 
   .label-palette {

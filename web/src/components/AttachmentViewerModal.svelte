@@ -946,11 +946,11 @@
     font-size: 11.5px;
     font-weight: 750;
     color: #fff7ea;
-    background: rgba(242, 107, 58, 0.82);
+    background: rgba(var(--ember-rgb), 0.82);
   }
 
   .office-action:hover {
-    background: rgba(242, 107, 58, 1);
+    background: rgba(var(--ember-rgb), 1);
   }
 
   .office-mark {
@@ -989,7 +989,7 @@
   }
 
   .viewer-close-btn:hover {
-    background: rgba(242, 107, 58, 0.86);
+    background: rgba(var(--ember-rgb), 0.86);
     color: #fff;
   }
 
@@ -1017,8 +1017,8 @@
     padding: 28px;
     text-align: center;
     background:
-      radial-gradient(420px 280px at 50% 36%, rgba(30, 91, 72, 0.08), transparent 70%),
-      #faf9f6;
+      radial-gradient(420px 280px at 50% 36%, rgba(var(--forest-rgb), 0.08), transparent 70%),
+      var(--surface);
   }
 
   .viewer-body.canvas-mode .state-panel {
@@ -1068,8 +1068,8 @@
   }
 
   .state-icon.error {
-    color: #a2384a;
-    background: rgba(180, 72, 90, 0.12);
+    color: var(--danger);
+    background: rgba(var(--rose-rgb), 0.12);
   }
 
   .loader-ring {
@@ -1077,7 +1077,7 @@
     height: 34px;
     margin-bottom: 6px;
     border-radius: 50%;
-    border: 3px solid rgba(30, 91, 72, 0.16);
+    border: 3px solid rgba(var(--forest-rgb), 0.16);
     border-top-color: var(--forest);
     animation: spin 0.85s linear infinite;
   }
@@ -1246,8 +1246,8 @@
     overflow-y: auto;
     padding: 22px 20px 30px;
     background:
-      radial-gradient(700px 360px at 50% 0%, rgba(30, 91, 72, 0.05), transparent 70%),
-      #eef0ec;
+      radial-gradient(700px 360px at 50% 0%, rgba(var(--forest-rgb), 0.05), transparent 70%),
+      var(--linen);
   }
 
   .doc-page {
@@ -1256,7 +1256,7 @@
     padding: 40px 46px 46px;
     border-radius: 14px;
     background: var(--card-strong);
-    border: 1px solid rgba(20, 33, 26, 0.09);
+    border: 1px solid rgba(var(--ink-rgb), 0.09);
     box-shadow: 0 26px 60px -38px rgba(20, 40, 30, 0.55);
     font-family: var(--font-ui);
     font-size: 14.5px;
@@ -1339,7 +1339,7 @@
   .md-doc :global(a) {
     color: var(--forest);
     text-decoration: underline;
-    text-decoration-color: rgba(30, 91, 72, 0.35);
+    text-decoration-color: rgba(var(--forest-rgb), 0.35);
     text-underline-offset: 2px;
   }
 
@@ -1372,7 +1372,7 @@
 
   .rich-doc :global(th),
   .md-doc :global(th) {
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     font-weight: 700;
   }
 
@@ -1382,7 +1382,7 @@
     padding: 6px 14px;
     border-left: 3px solid var(--forest);
     border-radius: 0 8px 8px 0;
-    background: rgba(30, 91, 72, 0.055);
+    background: rgba(var(--forest-rgb), 0.055);
     color: var(--ink-3);
   }
 
@@ -1403,7 +1403,7 @@
   .md-doc :global(code) {
     padding: 1px 5px;
     border-radius: 5px;
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
     font-family: var(--font-mono);
     font-size: 0.92em;
   }
@@ -1449,7 +1449,7 @@
     padding: 8px 14px;
     overflow-x: auto;
     border-bottom: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.72);
+    background: rgba(var(--paper-rgb), 0.72);
   }
 
   .sheet-tabs button {
@@ -1467,7 +1467,7 @@
 
   .sheet-tabs button:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .sheet-tabs button.active {
@@ -1498,7 +1498,7 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
-    background: #fff;
+    background: var(--card);
   }
 
   .data-table {
@@ -1513,8 +1513,8 @@
   .data-table th,
   .data-table td {
     padding: 6px 10px;
-    border-right: 1px solid rgba(20, 33, 26, 0.08);
-    border-bottom: 1px solid rgba(20, 33, 26, 0.08);
+    border-right: 1px solid rgba(var(--ink-rgb), 0.08);
+    border-bottom: 1px solid rgba(var(--ink-rgb), 0.08);
     white-space: pre-wrap;
     vertical-align: top;
     max-width: 420px;
@@ -1526,7 +1526,7 @@
     position: sticky;
     top: 0;
     z-index: 2;
-    background: #f2f0e9;
+    background: var(--paper);
     font-size: 10.5px;
     font-weight: 800;
     color: var(--ink-3);
@@ -1545,21 +1545,21 @@
     font-size: 10.5px;
     font-weight: 650;
     color: var(--faint);
-    background: #f7f5ef;
-    border-right: 1px solid rgba(20, 33, 26, 0.1);
+    background: var(--surface);
+    border-right: 1px solid rgba(var(--ink-rgb), 0.1);
   }
 
   .data-table thead .row-num {
     z-index: 3;
-    background: #ece9e1;
+    background: var(--linen);
   }
 
   .data-table tbody tr:nth-child(even) td {
-    background: #fbfaf7;
+    background: var(--card);
   }
 
   .data-table tbody tr:hover td {
-    background: #f4f8f5;
+    background: var(--forest-mist);
   }
 
   /* ---------- PPTX ---------- */
@@ -1570,8 +1570,8 @@
     overflow: auto;
     padding: 22px 16px 30px;
     background:
-      radial-gradient(700px 360px at 50% 0%, rgba(30, 91, 72, 0.06), transparent 70%),
-      #e9ebe8;
+      radial-gradient(700px 360px at 50% 0%, rgba(var(--forest-rgb), 0.06), transparent 70%),
+      var(--linen);
   }
 
   .pptx-stage {
@@ -1602,7 +1602,7 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    background: rgba(244, 244, 241, 0.86);
+    background: rgba(var(--surface-rgb), 0.86);
     backdrop-filter: blur(3px);
     color: var(--ink);
   }
@@ -1623,7 +1623,7 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: #fbfaf6;
+    background: var(--card);
   }
 
   .text-toolbar {
@@ -1633,7 +1633,7 @@
     gap: 8px;
     padding: 7px 14px;
     border-bottom: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.72);
+    background: rgba(var(--paper-rgb), 0.72);
   }
 
   .text-lang {
@@ -1678,7 +1678,7 @@
 
   .text-tool:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .text-tool.active {
@@ -1736,7 +1736,7 @@
     height: 7px;
     border-radius: 50%;
     background: var(--forest-bright);
-    box-shadow: 0 0 0 3px rgba(42, 122, 98, 0.14);
+    box-shadow: 0 0 0 3px rgba(var(--forest-bright-rgb), 0.14);
   }
 
   .foot-right {

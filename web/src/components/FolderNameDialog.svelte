@@ -165,23 +165,23 @@
     height: 38px;
     padding: 0 12px;
     border-radius: 10px;
-    border: 1px solid rgba(20, 33, 26, 0.16);
-    background: #fff;
+    border: 1px solid rgba(var(--ink-rgb), 0.16);
+    background: var(--input-bg);
     font-size: 14px;
-    color: var(--ink, #14211a);
+    color: var(--ink);
     outline: none;
   }
 
   .fnd-input:focus {
-    border-color: rgba(242, 107, 58, 0.65);
-    box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.18);
+    border-color: rgba(var(--ember-rgb), 0.65);
+    box-shadow: 0 0 0 3px rgba(var(--ember-rgb), 0.18);
   }
 
   .fnd-error {
     margin: 9px 0 0;
     font-size: 12px;
     line-height: 1.55;
-    color: #b3372a;
+    color: var(--danger);
   }
 
   .fnd-actions {
@@ -198,11 +198,11 @@
     font-size: 13px;
     font-weight: 700;
     color: var(--ink-2, #35453c);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .fnd-btn:hover:not(:disabled) {
-    background: rgba(20, 33, 26, 0.12);
+    background: rgba(var(--ink-rgb), 0.12);
   }
 
   .fnd-btn.primary {

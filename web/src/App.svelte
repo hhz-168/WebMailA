@@ -41,6 +41,7 @@
   import { KEYBOARD_HINTS, MOD_KEY, buildForwardBody, buildReplyBody, forwardSubject, replySubject } from './lib/format'
   import { api, attachmentUrl, downloadAttachment } from './lib/api'
   import { pushToast } from './lib/toast.svelte'
+  import { pushNotification, type AppNotification } from './lib/notifications.svelte'
   import {
     actionRemovesOpened,
     bulkOutcome,
@@ -447,7 +448,145 @@
     }
   }
 
+
+  // ---------- Notification center ----------
+  // Quiet by design: only new mail / invites, sync error+recovery,
+  // send failures and system warnings land here. Successful syncs and
+  // the user's own actions never notify.
+  let prevSyncKind: string | null = null
+
+  function noteSyncTransition(status: SyncStatus | null, pollFailed: boolean) {
+    const ui = deriveSyncUi({ status, pollFailed, connection })
+    const prev = prevSyncKind
+    prevSyncKind = ui.kind
+    if (prev === null) {
+      // First observation after load: surface a pre-existing error once
+      // (dedupe keeps reloads from re-notifying the same failure).
+      if (ui.kind === 'error' || ui.kind === 'offline') {
+        pushNotification({
+          kind: 'sync-error',
+          title: ui.kind === 'offline' ? '無法連線到 WebMailA 後端' : '郵件同步發生錯誤',
+          detail: ui.detail,
+          action: 'settings',
+          dedupeKey: `sync-error:${ui.detail}`
+        })
+      }
+      return
+    }
+    if (ui.kind === prev) return
+    if (ui.kind === 'error' || ui.kind === 'offline') {
+      pushNotification({
+        kind: 'sync-error',
+        title: ui.kind === 'offline' ? '無法連線到 WebMailA 後端' : '郵件同步發生錯誤',
+        detail: ui.detail,
+        action: 'settings',
+        dedupeKey: `sync-error:${ui.detail}`
+      })
+    } else if ((prev === 'error' || prev === 'offline') && (ui.kind === 'ok' || ui.kind === 'local')) {
+      pushNotification({
+        kind: 'sync-recovered',
+        title: '郵件同步已恢復',
+        detail: '與郵件伺服器的同步回到正常狀態',
+        dedupeKey: `sync-recovered:${status?.lastSyncAt ?? ''}`
+      })
+    }
+  }
+
+  /** New-mail notifications with a jump target; calendar invites get
+   *  their own kind. Own mail (sent to self) is not news. */
+  async function noteNewMail(added: number) {
+    try {
+      const page = await api.listThreadPage({ folder: 'inbox', sort: 'newest', limit: Math.min(Math.max(added, 1), 10) })
+      const me = accountEmail.toLowerCase()
+      const fresh = page.threads.filter((t) => t.unread && t.from.email.toLowerCase() !== me)
+      const shown = fresh.slice(0, 5)
+      for (const thread of shown) {
+        let invite: { summary: string } | null = null
+        try {
+          const detail = await api.getThread(thread.id)
+          const msg = detail.messages.find(
+            (m) => m.calendar && !m.calendar.superseded && m.calendar.method.toUpperCase() === 'REQUEST'
+          )
+          if (msg?.calendar) invite = { summary: msg.calendar.summary }
+        } catch {
+          // Detail lookup is best-effort; the mail notification stands.
+        }
+        if (invite) {
+          pushNotification({
+            kind: 'calendar',
+            title: `行事曆邀請：${invite.summary || thread.subject || '（無主旨）'}`,
+            detail: `${thread.from.name || thread.from.email} 邀請你參加，點擊開啟信件回覆`,
+            threadId: thread.id,
+            folder: 'inbox',
+            dedupeKey: `calendar:${thread.latestEmailId}`
+          })
+        } else {
+          pushNotification({
+            kind: 'mail',
+            title: thread.subject || '（無主旨）',
+            detail: `${thread.from.name || thread.from.email}${thread.snippet ? ` — ${thread.snippet}` : ''}`,
+            threadId: thread.id,
+            folder: 'inbox',
+            dedupeKey: `mail:${thread.latestEmailId}`
+          })
+        }
+      }
+      if (added > shown.length && shown.length > 0) {
+        pushNotification({
+          kind: 'mail',
+          title: `另外還有 ${added - shown.length} 封新信`,
+          detail: '點擊前往收件匣查看',
+          folder: 'inbox'
+        })
+      }
+      if (shown.length === 0) {
+        // New mail landed outside the inbox view we can see (or is our
+        // own): still leave a trace unless it was purely self-sent.
+        if (fresh.length === 0 && page.threads.every((t) => t.from.email.toLowerCase() === me)) return
+        pushNotification({
+          kind: 'mail',
+          title: `收到 ${added} 封新信`,
+          detail: '點擊前往收件匣查看',
+          folder: 'inbox'
+        })
+      }
+    } catch {
+      pushNotification({
+        kind: 'mail',
+        title: `收到 ${added} 封新信`,
+        detail: '點擊前往收件匣查看',
+        folder: 'inbox'
+      })
+    }
+  }
+
+  async function handleOpenNotification(notification: AppNotification) {
+    if (notification.action === 'settings') {
+      settingsOpen = true
+      return
+    }
+    if (notification.threadId) {
+      const folder = notification.folder ?? 'inbox'
+      if (activeFolder !== folder || activeLabel || searchQuery) selectFolder(folder)
+      try {
+        const page = await api.listThreadPage({ folder, sort: 'newest', limit: 100 })
+        const summary = page.threads.find((t) => t.id === notification.threadId)
+        if (summary) {
+          selectThread(summary)
+          return
+        }
+      } catch {
+        // fall through to the toast below
+      }
+      pushToast('這封信已不在收件匣', 'info', '可能已被搬移、封存或刪除')
+      return
+    }
+    if (notification.folder) selectFolder(notification.folder)
+  }
+
   let lastSeenSyncAt: string | null = null
+  let lastTotalAddedInbox = 0
+  let lastTotalChanged = 0
   let syncBaselineReady = false
 
   async function pollSyncStatus(isBaseline = false) {
@@ -456,13 +595,24 @@
       syncSnapshot = status
       syncPollFailed = false
       connection = 'online'
+      noteSyncTransition(status, false)
       if (isBaseline || !syncBaselineReady) {
         lastSeenSyncAt = status.lastSyncAt
+        lastTotalAddedInbox = status.totalAddedInbox ?? 0
+        lastTotalChanged = status.totalChanged ?? 0
         syncBaselineReady = true
         return
       }
-      if (status.lastSyncAt && status.lastSyncAt !== lastSeenSyncAt) {
-        if (status.lastAdded > 0 || (status.lastChanged ?? 0) > 0) {
+      // Diff the monotonic totals: lastAdded/lastChanged only describe
+      // the most recent sync and a poll-folder sync can overwrite them
+      // with 0 before this 10s poll runs, dropping the new-mail toast.
+      const addedInbox = Math.max(0, (status.totalAddedInbox ?? 0) - lastTotalAddedInbox)
+      const changedTotal = Math.max(0, (status.totalChanged ?? 0) - lastTotalChanged)
+      const syncMoved =
+        changedTotal > 0 ||
+        (status.lastSyncAt && status.lastSyncAt !== lastSeenSyncAt && (status.lastChanged ?? 0) > 0)
+      if (syncMoved) {
+        if (addedInbox > 0 || changedTotal > 0 || (status.lastChanged ?? 0) > 0) {
           // Refresh list + folder unread counts; reload the opened thread
           // too, since the change may be a new message inside it. Do not
           // disturb an in-progress compose. Flag-only changes (read/star/
@@ -477,12 +627,17 @@
           // silently dropping the new-mail refresh + toast.
           if (refreshed) {
             lastSeenSyncAt = status.lastSyncAt
-            if (status.lastAdded > 0) {
-              pushToast(`收到 ${status.lastAdded} 封新信`, 'success', '已透過即時推播自動同步')
+            lastTotalAddedInbox = status.totalAddedInbox ?? lastTotalAddedInbox
+            lastTotalChanged = status.totalChanged ?? lastTotalChanged
+            if (addedInbox > 0) {
+              pushToast(`收到 ${addedInbox} 封新信`, 'success', '已透過即時推播自動同步')
+              void noteNewMail(addedInbox)
             }
           }
         } else {
           lastSeenSyncAt = status.lastSyncAt
+          lastTotalAddedInbox = status.totalAddedInbox ?? lastTotalAddedInbox
+          lastTotalChanged = status.totalChanged ?? lastTotalChanged
         }
       }
     } catch {
@@ -490,6 +645,7 @@
       // the last "已同步" claim. The next poll retries and, on
       // success, restores the real state automatically.
       syncPollFailed = true
+      noteSyncTransition(syncSnapshot, true)
     }
   }
 
@@ -501,6 +657,15 @@
       if (!bootGate.isCurrent(seq)) return
       boot = data
       connection = 'online'
+      for (const warning of data.vaultHealth?.warnings ?? []) {
+        pushNotification({
+          kind: 'system',
+          title: '郵件庫警告',
+          detail: warning,
+          action: 'settings',
+          dedupeKey: `vault:${warning}`
+        })
+      }
     } catch (err) {
       // A stale failure must not overwrite a newer successful bootstrap.
       if (!bootGate.isCurrent(seq)) return
@@ -2514,6 +2679,7 @@
           onOpenPalette={() => (paletteOpen = true)}
           onOpenSidebar={toggleSidebar}
           onOpenSettings={() => (settingsOpen = true)}
+          onOpenNotification={(n) => void handleOpenNotification(n)}
         />
 
         <CommandBar
@@ -2897,7 +3063,7 @@
     height: 108px;
     margin-bottom: 16px;
     border-radius: 32px;
-    background: linear-gradient(160deg, rgba(255, 254, 251, 0.92), rgba(237, 231, 219, 0.55));
+    background: linear-gradient(160deg, rgba(var(--card-rgb), 0.92), rgba(var(--linen-rgb), 0.55));
     border: 1px solid rgba(255, 255, 255, 0.65);
     box-shadow:
       0 34px 64px -30px rgba(13, 30, 22, 0.55),
@@ -2939,7 +3105,7 @@
     margin-top: 22px;
     border-radius: 999px;
     overflow: hidden;
-    background: rgba(20, 33, 26, 0.09);
+    background: rgba(var(--ink-rgb), 0.09);
   }
 
   .boot-progress span {
@@ -2977,8 +3143,8 @@
     font-size: 11px;
     font-weight: 650;
     color: var(--ink-3);
-    background: rgba(255, 254, 251, 0.55);
-    border: 1px solid rgba(20, 33, 26, 0.08);
+    background: rgba(var(--card-rgb), 0.55);
+    border: 1px solid rgba(var(--ink-rgb), 0.08);
     backdrop-filter: blur(8px);
   }
 
@@ -2994,8 +3160,8 @@
   .boot-error-detail {
     padding: 8px 14px;
     border-radius: 10px;
-    background: rgba(180, 72, 90, 0.09);
-    border: 1px solid rgba(180, 72, 90, 0.16);
+    background: rgba(var(--rose-rgb), 0.09);
+    border: 1px solid rgba(var(--rose-rgb), 0.16);
     color: var(--rose) !important;
     font-size: 12.5px !important;
     font-weight: 600 !important;
@@ -3030,7 +3196,7 @@
     border: 1px solid rgba(255, 255, 255, 0.55);
     box-shadow:
       var(--shadow-lg),
-      0 0 0 1px rgba(20, 33, 26, 0.05);
+      0 0 0 1px rgba(var(--ink-rgb), 0.05);
     animation: fade-up 0.42s var(--ease-out);
   }
 
@@ -3050,9 +3216,9 @@
     padding: 8px 16px;
     font-size: 12px;
     font-weight: 600;
-    color: #8f2f41;
-    background: rgba(180, 72, 90, 0.09);
-    border-bottom: 1px solid rgba(180, 72, 90, 0.16);
+    color: var(--danger);
+    background: rgba(var(--rose-rgb), 0.09);
+    border-bottom: 1px solid rgba(var(--rose-rgb), 0.16);
   }
 
   .offline-strip span {
@@ -3176,7 +3342,7 @@
     padding: 18px 16px 14px 20px;
     border-bottom: 1px solid var(--line);
     background:
-      radial-gradient(380px 160px at 6% 0%, rgba(42, 122, 98, 0.1), transparent 70%),
+      radial-gradient(380px 160px at 6% 0%, rgba(var(--forest-bright-rgb), 0.1), transparent 70%),
       linear-gradient(180deg, rgba(255, 255, 255, 0.55), transparent);
   }
 
@@ -3231,7 +3397,7 @@
 
   .shortcut-close:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .shortcut-grid {
@@ -3253,7 +3419,7 @@
   }
 
   .shortcut-row:hover {
-    background: rgba(20, 33, 26, 0.04);
+    background: rgba(var(--ink-rgb), 0.04);
   }
 
   .shortcut-keys {
@@ -3297,7 +3463,7 @@
     gap: 12px;
     padding: 10px 18px;
     border-top: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.6);
+    background: rgba(var(--paper-rgb), 0.6);
     font-size: 11px;
     font-weight: 550;
     color: var(--muted);

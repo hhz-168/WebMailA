@@ -1092,8 +1092,8 @@
     min-height: 0;
     height: 100%;
     background:
-      radial-gradient(720px 420px at 92% -4%, rgba(230, 240, 233, 0.7), transparent 65%),
-      linear-gradient(180deg, #fcfaf6 0%, #faf7f1 100%);
+      radial-gradient(720px 420px at 92% -4%, rgba(var(--forest-rgb), 0.12), transparent 65%),
+      linear-gradient(180deg, var(--surface) 0%, var(--paper) 100%);
   }
 
   .reader-bar {
@@ -1103,7 +1103,7 @@
     gap: 10px;
     height: 52px;
     padding: 0 16px 0 14px;
-    background: rgba(252, 250, 246, 0.86);
+    background: rgba(var(--surface-rgb), 0.86);
     backdrop-filter: blur(16px);
     border-bottom: 1px solid var(--line);
     position: relative;
@@ -1140,7 +1140,7 @@
     margin: 0 auto;
     padding: 3px;
     border-radius: 11px;
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .reader-tabs button {
@@ -1168,7 +1168,7 @@
     color: var(--forest);
     font-weight: 750;
     background: var(--card-strong);
-    box-shadow: 0 2px 8px -3px rgba(20, 33, 26, 0.22);
+    box-shadow: 0 2px 8px -3px rgba(var(--ink-rgb), 0.22);
   }
 
   .md-tab-mark {
@@ -1242,7 +1242,7 @@
     font-size: 11px;
     font-weight: 700;
     color: var(--ink-2);
-    background: color-mix(in srgb, var(--tag-color) 11%, transparent);
+    background: color-mix(in srgb, var(--tag-color) var(--tag-tint), transparent);
   }
 
   .subject-label-dot {
@@ -1267,8 +1267,8 @@
   }
 
   .subject-chip.important {
-    color: #855c0d;
-    background: rgba(196, 149, 43, 0.17);
+    color: var(--warn-text);
+    background: rgba(var(--gold-rgb), 0.17);
   }
 
   .subject-eyebrow-date {
@@ -1359,7 +1359,7 @@
     font-size: 12px;
     font-weight: 700;
     color: var(--ink-2);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     transition:
       background-color 0.15s var(--ease),
       color 0.15s var(--ease),
@@ -1372,7 +1372,7 @@
   }
 
   .subject-action-btn:hover:not(:disabled) {
-    background: rgba(20, 33, 26, 0.095);
+    background: rgba(var(--ink-rgb), 0.095);
     color: var(--ink);
   }
 
@@ -1382,8 +1382,8 @@
 
   .subject-action-btn.primary {
     color: #fffaf3;
-    background: linear-gradient(180deg, #2b7560, var(--forest));
-    box-shadow: 0 8px 16px -10px rgba(30, 91, 72, 0.65);
+    background: linear-gradient(180deg, #2b7560, var(--forest-solid));
+    box-shadow: 0 8px 16px -10px rgba(var(--forest-rgb), 0.65);
   }
 
   .subject-action-btn.primary:hover {
@@ -1449,7 +1449,7 @@
 
   .you-chip {
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .unread-pill {
@@ -1483,11 +1483,11 @@
     font-size: 10.5px;
     font-weight: 700;
     color: var(--forest);
-    background: rgba(30, 91, 72, 0.08);
+    background: rgba(var(--forest-rgb), 0.08);
   }
 
   .details-toggle:hover {
-    background: rgba(30, 91, 72, 0.15);
+    background: rgba(var(--forest-rgb), 0.15);
   }
 
   .msg-details {
@@ -1496,7 +1496,7 @@
     margin: 9px 0 0;
     padding: 10px 12px;
     border-radius: 11px;
-    background: rgba(20, 33, 26, 0.035);
+    background: rgba(var(--ink-rgb), 0.035);
     border: 1px solid var(--line-soft);
     font-size: 11.5px;
     animation: fade-in 0.2s var(--ease);
@@ -1553,8 +1553,8 @@
     margin-bottom: 16px;
     padding: 11px 12px 11px 15px;
     border-radius: 14px;
-    background: linear-gradient(90deg, var(--ember-soft), rgba(252, 232, 220, 0.45));
-    border: 1px solid rgba(242, 107, 58, 0.18);
+    background: linear-gradient(90deg, var(--ember-soft), rgba(var(--ember-rgb), 0.1));
+    border: 1px solid rgba(var(--ember-rgb), 0.18);
   }
 
   .draft-banner div {
@@ -1566,12 +1566,12 @@
   .draft-banner strong {
     font-size: 12.5px;
     font-weight: 800;
-    color: #8f371a;
+    color: var(--ember-deep);
   }
 
   .draft-banner span {
     font-size: 11.5px;
-    color: #9b5537;
+    color: var(--ember-deep);
   }
 
   .draft-banner .btn {
@@ -1613,7 +1613,7 @@
     font-size: 10px;
     font-weight: 750;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .attachments-hint {
@@ -1646,7 +1646,7 @@
     font-size: 11.5px;
     font-weight: 650;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     transition:
       background-color 0.15s var(--ease),
       color 0.15s var(--ease);
@@ -1654,7 +1654,7 @@
 
   .inline-reply-btn:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.09);
+    background: rgba(var(--ink-rgb), 0.09);
   }
 
   /* ---------- Collapsed history ---------- */
@@ -1665,7 +1665,7 @@
     width: 100%;
     padding: 10px 12px;
     border-radius: 14px;
-    background: rgba(255, 254, 251, 0.7);
+    background: rgba(var(--card-rgb), 0.7);
     border: 1px solid var(--line);
     text-align: left;
     transition:
@@ -1676,7 +1676,7 @@
 
   .collapsed-head:hover {
     background: var(--card-strong);
-    border-color: rgba(30, 91, 72, 0.24);
+    border-color: rgba(var(--forest-rgb), 0.24);
     box-shadow: 0 10px 22px -20px rgba(20, 45, 34, 0.4);
   }
 
@@ -1736,7 +1736,7 @@
     flex: none;
     border-radius: 8px;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.045);
+    background: rgba(var(--ink-rgb), 0.045);
   }
 
   /* ---------- Quick reply ---------- */
@@ -1761,7 +1761,7 @@
     height: 38px;
     padding: 0 13px;
     border-radius: 12px;
-    background: rgba(20, 33, 26, 0.045);
+    background: rgba(var(--ink-rgb), 0.045);
     border: 1px solid transparent;
     color: var(--muted);
     text-align: left;
@@ -1773,7 +1773,7 @@
 
   .quick-reply-box:hover {
     background: var(--paper);
-    border-color: rgba(30, 91, 72, 0.24);
+    border-color: rgba(var(--forest-rgb), 0.24);
   }
 
   .quick-reply-placeholder {
@@ -1797,7 +1797,7 @@
   }
 
   .quick-reply-icon {
-    background: rgba(20, 33, 26, 0.045);
+    background: rgba(var(--ink-rgb), 0.045);
   }
 
   .reader-foot {
@@ -1817,7 +1817,7 @@
     flex: none;
     border-radius: 50%;
     background: var(--forest-bright);
-    box-shadow: 0 0 0 3px rgba(42, 122, 98, 0.12);
+    box-shadow: 0 0 0 3px rgba(var(--forest-bright-rgb), 0.12);
   }
 
   /* ---------- Raw Markdown ---------- */
@@ -1921,7 +1921,7 @@
     font-size: 11.5px;
     font-weight: 700;
     color: #fff7ea;
-    background: rgba(242, 107, 58, 0.82);
+    background: rgba(var(--ember-rgb), 0.82);
     transition:
       background-color 0.15s var(--ease),
       filter 0.15s var(--ease);
@@ -2011,7 +2011,7 @@
   .stage-ring {
     position: absolute;
     border-radius: 50%;
-    border: 1.5px dashed rgba(30, 91, 72, 0.2);
+    border: 1.5px dashed rgba(var(--forest-rgb), 0.2);
   }
 
   .ring-a {
@@ -2026,7 +2026,7 @@
     height: 216px;
     left: 10px;
     top: -11px;
-    border-color: rgba(242, 107, 58, 0.15);
+    border-color: rgba(var(--ember-rgb), 0.15);
   }
 
   .stage-sheet {
@@ -2036,8 +2036,8 @@
     gap: 8px;
     padding: 18px 18px;
     border-radius: 16px;
-    background: #fffdf8;
-    border: 1px solid rgba(20, 33, 26, 0.08);
+    background: var(--menu-bg);
+    border: 1px solid rgba(var(--ink-rgb), 0.08);
     box-shadow: 0 24px 44px -28px rgba(20, 40, 30, 0.45);
   }
 
@@ -2047,7 +2047,7 @@
     left: 28px;
     top: 42px;
     transform: rotate(-8deg);
-    background: linear-gradient(160deg, #f1eadc, #faf5eb);
+    background: linear-gradient(160deg, var(--paper), var(--surface));
   }
 
   .sheet-front {
@@ -2062,7 +2062,7 @@
   .sheet-line {
     height: 8px;
     border-radius: 999px;
-    background: rgba(20, 33, 26, 0.09);
+    background: rgba(var(--ink-rgb), 0.09);
   }
 
   .sheet-line.w-70 {
@@ -2090,8 +2090,8 @@
     margin-bottom: 4px;
     border-radius: 12px;
     color: #fffaf2;
-    background: linear-gradient(160deg, #2f7d66, var(--forest));
-    box-shadow: 0 8px 16px -8px rgba(30, 91, 72, 0.6);
+    background: linear-gradient(160deg, #2f7d66, var(--forest-solid));
+    box-shadow: 0 8px 16px -8px rgba(var(--forest-rgb), 0.6);
   }
 
   .sheet-dot {
@@ -2102,7 +2102,7 @@
     height: 12px;
     border-radius: 50%;
     background: var(--ember);
-    box-shadow: 0 0 0 4px rgba(242, 107, 58, 0.16);
+    box-shadow: 0 0 0 4px rgba(var(--ember-rgb), 0.16);
   }
 
   .stage-chip {
@@ -2132,7 +2132,7 @@
     bottom: 14px;
     color: var(--forest);
     background: var(--card-strong);
-    border: 1px solid rgba(30, 91, 72, 0.16);
+    border: 1px solid rgba(var(--forest-rgb), 0.16);
     transform: rotate(3deg);
   }
 
@@ -2167,7 +2167,7 @@
     max-width: 480px;
     width: 100%;
     border-radius: 16px;
-    background: rgba(255, 254, 251, 0.66);
+    background: rgba(var(--card-rgb), 0.66);
     border: 1px solid var(--line);
     text-align: left;
   }
@@ -2353,7 +2353,7 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
-    background: rgba(20, 33, 26, 0.42);
+    background: rgba(var(--ink-rgb), 0.42);
     backdrop-filter: blur(3px);
   }
 
@@ -2362,7 +2362,7 @@
     padding: 22px;
     border-radius: 16px;
     background: var(--card-strong, #fffdf8);
-    box-shadow: 0 24px 60px -18px rgba(20, 33, 26, 0.45);
+    box-shadow: 0 24px 60px -18px rgba(var(--ink-rgb), 0.45);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -2399,7 +2399,7 @@
     font-size: 13.5px;
     font-weight: 400;
     color: var(--ink);
-    background: #fff;
+    background: var(--input-bg);
     resize: vertical;
   }
 
@@ -2430,7 +2430,7 @@
     vertical-align: middle;
   }
   .auth-badge.pass {
-    color: #14532d;
+    color: var(--success-deep);
     background: rgba(34, 197, 94, 0.16);
   }
   .auth-badge.fail {
@@ -2438,12 +2438,12 @@
     background: #dc2626;
   }
   .auth-badge.warn {
-    color: #92400e;
+    color: var(--warn-text);
     background: rgba(245, 158, 11, 0.2);
   }
   .auth-badge.none {
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
   .auth-raw {
     display: block;
@@ -2463,7 +2463,7 @@
     border-radius: 12px;
     border: 1px solid rgba(217, 119, 6, 0.35);
     background: rgba(217, 119, 6, 0.08);
-    color: #92400e;
+    color: var(--warn-text);
     font-size: 12.5px;
     font-weight: 600;
     line-height: 1.5;
@@ -2477,7 +2477,7 @@
     border-radius: 12px;
     border: 1px solid rgba(220, 38, 38, 0.35);
     background: rgba(220, 38, 38, 0.08);
-    color: #991b1b;
+    color: var(--danger-deep);
     font-size: 12.5px;
     font-weight: 650;
     line-height: 1.5;
@@ -2486,8 +2486,8 @@
     margin-bottom: 18px;
     padding: 15px 16px;
     border-radius: 15px;
-    border: 1px solid rgba(30, 91, 72, 0.22);
-    background: linear-gradient(180deg, rgba(30, 91, 72, 0.06), rgba(30, 91, 72, 0.02));
+    border: 1px solid rgba(var(--forest-rgb), 0.22);
+    background: linear-gradient(180deg, rgba(var(--forest-rgb), 0.06), rgba(var(--forest-rgb), 0.02));
   }
   .invite-card.cancelled {
     border-color: rgba(220, 38, 38, 0.3);
@@ -2538,7 +2538,7 @@
     border-radius: 999px;
     font-size: 11px;
     font-weight: 800;
-    color: #14532d;
+    color: var(--success-deep);
     background: rgba(34, 197, 94, 0.16);
   }
   .invite-meta {
@@ -2589,7 +2589,7 @@
     gap: 5px;
     padding: 2px 8px;
     border-radius: 999px;
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
     font-size: 11.5px;
   }
   .invite-attendee em {
@@ -2604,7 +2604,7 @@
     gap: 8px;
     margin-top: 14px;
     padding-top: 12px;
-    border-top: 1px dashed rgba(30, 91, 72, 0.2);
+    border-top: 1px dashed rgba(var(--forest-rgb), 0.2);
   }
   .invite-btn {
     display: inline-flex;
@@ -2613,8 +2613,8 @@
     height: 32px;
     padding: 0 14px;
     border-radius: 9px;
-    border: 1px solid var(--line-strong, rgba(20, 33, 26, 0.18));
-    background: #fff;
+    border: 1px solid var(--line-strong, rgba(var(--ink-rgb), 0.18));
+    background: var(--card);
     font-size: 12.5px;
     font-weight: 750;
     color: var(--ink-2);
@@ -2661,6 +2661,6 @@
 
   .subject-label-remove:hover:not(:disabled) {
     opacity: 1;
-    background: rgba(20, 33, 26, 0.14);
+    background: rgba(var(--ink-rgb), 0.14);
   }
 </style>

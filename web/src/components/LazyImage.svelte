@@ -91,8 +91,8 @@
     position: relative;
     overflow: hidden;
     background:
-      radial-gradient(120% 120% at 18% 12%, rgba(255, 255, 255, 0.55), transparent 55%),
-      linear-gradient(135deg, #e7dfd0 0%, #f1ebdf 48%, #ddd4c3 100%);
+      radial-gradient(120% 120% at 18% 12%, rgba(var(--card-rgb), 0.55), transparent 55%),
+      linear-gradient(135deg, var(--linen) 0%, var(--paper) 48%, var(--linen) 100%);
     isolation: isolate;
   }
 
@@ -133,11 +133,11 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: rgba(20, 33, 26, 0.35);
+    color: rgba(var(--ink-rgb), 0.35);
     background: repeating-linear-gradient(
       -45deg,
-      rgba(20, 33, 26, 0.035),
-      rgba(20, 33, 26, 0.035) 8px,
+      rgba(var(--ink-rgb), 0.035),
+      rgba(var(--ink-rgb), 0.035) 8px,
       transparent 8px,
       transparent 16px
     );

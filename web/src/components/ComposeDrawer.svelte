@@ -34,6 +34,7 @@
   import { MOD_KEY } from '@/lib/format'
   import { api, apiUrl, attachmentUrl, uploadAttachment, uploadUrl } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
+  import { pushNotification } from '@/lib/notifications.svelte'
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { modalTrap } from '@/lib/modal'
@@ -843,6 +844,12 @@
     } catch (err) {
       sending = false
       errorMessage = (err as Error).message || '傳送失敗，請稍後再試'
+      pushNotification({
+        kind: 'send-failed',
+        title: `寄送失敗：${subject.trim() || '（無主旨）'}`,
+        detail: errorMessage,
+        action: 'settings'
+      })
     }
   }
 
@@ -1515,7 +1522,7 @@
     border-radius: 22px;
     overflow: hidden;
     background: var(--card-strong);
-    border: 1px solid rgba(20, 33, 26, 0.12);
+    border: 1px solid rgba(var(--ink-rgb), 0.12);
     box-shadow:
       0 44px 90px -28px rgba(7, 21, 15, 0.62),
       0 0 0 1px rgba(255, 255, 255, 0.4) inset;
@@ -1651,7 +1658,7 @@
 
   .cc-links button:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .cc-links button.on {
@@ -1682,7 +1689,7 @@
     padding: 0 8px;
     border-radius: 10px;
     border: 1px solid transparent;
-    background: rgba(20, 33, 26, 0.035);
+    background: rgba(var(--ink-rgb), 0.035);
     font-size: 13.5px;
     font-weight: 650;
     color: var(--ink);
@@ -1700,8 +1707,8 @@
 
   .subject-field input:focus {
     background: var(--card-strong);
-    border-color: rgba(30, 91, 72, 0.34);
-    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.08);
+    border-color: rgba(var(--forest-rgb), 0.34);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.08);
   }
 
   .editor-tabs {
@@ -1714,7 +1721,7 @@
     margin-top: 2px;
     border-top: 1px solid var(--line);
     border-bottom: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.66);
+    background: rgba(var(--paper-rgb), 0.66);
   }
 
   .format-bar {
@@ -1740,7 +1747,7 @@
   }
 
   .format-bar button:hover:not(:disabled) {
-    background: rgba(20, 33, 26, 0.075);
+    background: rgba(var(--ink-rgb), 0.075);
     color: var(--ink);
   }
 
@@ -1788,7 +1795,7 @@
 
   .source-toggle:hover:not(:disabled) {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .source-toggle.active {
@@ -1808,7 +1815,7 @@
     padding: 6px 14px;
     color: var(--muted);
     border-bottom: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.5);
+    background: rgba(var(--paper-rgb), 0.5);
   }
 
   .link-bar input {
@@ -1829,8 +1836,8 @@
   }
 
   .link-bar input:focus {
-    border-color: rgba(30, 91, 72, 0.4);
-    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.08);
+    border-color: rgba(var(--forest-rgb), 0.4);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.08);
   }
 
   .link-apply {
@@ -1840,7 +1847,7 @@
     font-size: 11.5px;
     font-weight: 750;
     color: #fff;
-    background: var(--forest);
+    background: var(--forest-solid);
     white-space: nowrap;
     transition: filter 0.14s var(--ease);
   }
@@ -1862,7 +1869,7 @@
 
   .link-cancel:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .hidden-input {
@@ -1970,7 +1977,7 @@
     padding: 5px 12px;
     border-left: 3px solid var(--forest);
     border-radius: 0 8px 8px 0;
-    background: rgba(30, 91, 72, 0.055);
+    background: rgba(var(--forest-rgb), 0.055);
     color: var(--ink-3);
   }
 
@@ -1990,7 +1997,7 @@
   .rich-editor :global(code) {
     padding: 1px 5px;
     border-radius: 5px;
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.92em;
   }
@@ -2005,7 +2012,7 @@
   .rich-editor :global(a) {
     color: var(--forest);
     text-decoration: underline;
-    text-decoration-color: rgba(30, 91, 72, 0.35);
+    text-decoration-color: rgba(var(--forest-rgb), 0.35);
     text-underline-offset: 2px;
   }
 
@@ -2041,7 +2048,7 @@
   }
 
   .rich-editor :global(th) {
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     font-weight: 700;
   }
 
@@ -2075,7 +2082,7 @@
     overflow-y: auto;
     padding: 8px 14px;
     border-top: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.5);
+    background: rgba(var(--paper-rgb), 0.5);
   }
 
   .uploading-chip {
@@ -2106,8 +2113,8 @@
   }
 
   .attachment-chip.is-inline {
-    border-color: rgba(30, 91, 72, 0.2);
-    background: linear-gradient(180deg, #ffffff 0%, #f4faf6 100%);
+    border-color: rgba(var(--forest-rgb), 0.2);
+    background: linear-gradient(180deg, var(--input-bg) 0%, var(--forest-mist) 100%);
   }
 
   .attachment-thumb {
@@ -2116,7 +2123,7 @@
     flex: none;
     border-radius: 8px;
     object-fit: cover;
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
     border: 1px solid var(--line-soft);
   }
 
@@ -2193,7 +2200,7 @@
 
   .attachment-remove:hover {
     color: var(--rose);
-    background: rgba(180, 72, 90, 0.1);
+    background: rgba(var(--rose-rgb), 0.1);
   }
 
   .drop-overlay {
@@ -2209,8 +2216,8 @@
     text-align: center;
     border-radius: 22px;
     color: var(--forest);
-    background: rgba(244, 250, 246, 0.93);
-    border: 2px dashed rgba(30, 91, 72, 0.4);
+    background: rgba(var(--surface-rgb), 0.93);
+    border: 2px dashed rgba(var(--forest-rgb), 0.4);
     backdrop-filter: blur(4px);
     pointer-events: none;
   }
@@ -2245,9 +2252,9 @@
     border-radius: 10px;
     font-size: 12px;
     font-weight: 650;
-    color: #8f2f41;
-    background: rgba(180, 72, 90, 0.1);
-    border: 1px solid rgba(180, 72, 90, 0.16);
+    color: var(--danger);
+    background: rgba(var(--rose-rgb), 0.1);
+    border: 1px solid rgba(var(--rose-rgb), 0.16);
   }
 
   .compose-foot {
@@ -2258,7 +2265,7 @@
     gap: 10px;
     padding: 10px 14px 11px 16px;
     border-top: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.55);
+    background: rgba(var(--paper-rgb), 0.55);
   }
 
   .foot-left {
@@ -2330,12 +2337,12 @@
 
   .text-btn:hover:not(:disabled) {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .text-btn.danger:hover:not(:disabled) {
     color: var(--rose);
-    background: rgba(180, 72, 90, 0.09);
+    background: rgba(var(--rose-rgb), 0.09);
   }
 
   @media (max-width: 720px) {

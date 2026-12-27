@@ -96,12 +96,12 @@
 
   .toast.error .toast-icon {
     color: #ffd0c4;
-    background: rgba(242, 107, 58, 0.24);
+    background: rgba(var(--ember-rgb), 0.24);
   }
 
   .toast.info .toast-icon {
     color: #ffe2b0;
-    background: rgba(196, 149, 43, 0.22);
+    background: rgba(var(--gold-rgb), 0.22);
   }
 
   .toast-body {
@@ -161,6 +161,10 @@
   .toast-close:hover {
     color: #fff;
     background: rgba(255, 255, 255, 0.12);
+  }
+
+  :global([data-theme='dark']) .toast {
+    border-color: rgba(255, 255, 255, 0.2);
   }
 
   @media (max-width: 720px) {

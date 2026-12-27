@@ -508,7 +508,7 @@
     height: 7px;
     border-radius: 50%;
     background: var(--ember);
-    box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.2);
+    box-shadow: 0 0 0 3px rgba(var(--ember-rgb), 0.2);
   }
 
   .selection-chip button {
@@ -519,11 +519,11 @@
     height: 21px;
     border-radius: 50%;
     color: inherit;
-    background: rgba(30, 91, 72, 0.12);
+    background: rgba(var(--forest-rgb), 0.12);
   }
 
   .selection-chip button:hover {
-    background: rgba(30, 91, 72, 0.22);
+    background: rgba(var(--forest-rgb), 0.22);
   }
 
   .cmd-btn {
@@ -545,7 +545,7 @@
 
   .cmd-btn:hover:not(.is-disabled),
   .cmd-btn.menu-open {
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
     color: var(--ink);
   }
 
@@ -572,7 +572,7 @@
 
   .cmd-danger:hover:not(.is-disabled) {
     color: var(--rose);
-    background: rgba(180, 72, 90, 0.09);
+    background: rgba(var(--rose-rgb), 0.09);
   }
 
   .cmd-btn :global(svg) {
@@ -636,7 +636,7 @@
     height: 9px;
     border-radius: 50%;
     flex: none;
-    box-shadow: 0 0 0 3px rgba(20, 33, 26, 0.05);
+    box-shadow: 0 0 0 3px rgba(var(--ink-rgb), 0.05);
   }
 
   .label-option-name {
@@ -669,7 +669,7 @@
     height: 34px;
     padding: 3px;
     border-radius: 11px;
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .view-thumb {
@@ -681,7 +681,7 @@
     border-radius: 8px;
     background: var(--card-strong);
     box-shadow:
-      0 2px 8px -2px rgba(20, 33, 26, 0.18),
+      0 2px 8px -2px rgba(var(--ink-rgb), 0.18),
       inset 0 0 0 1px var(--line-soft);
     transition: transform 0.26s var(--ease-out);
   }
@@ -732,12 +732,12 @@
   }
 
   .sort-select:hover {
-    background: rgba(20, 33, 26, 0.045);
+    background: rgba(var(--ink-rgb), 0.045);
   }
 
   .sort-select:focus-within {
     background: var(--card);
-    border-color: rgba(30, 91, 72, 0.3);
+    border-color: rgba(var(--forest-rgb), 0.3);
   }
 
   .sort-select select {
@@ -861,8 +861,8 @@
   }
 
   .label-search:focus {
-    border-color: rgba(30, 91, 72, 0.45);
-    box-shadow: 0 0 0 3px rgba(30, 91, 72, 0.12);
+    border-color: rgba(var(--forest-rgb), 0.45);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.12);
   }
 
   .label-options {
@@ -895,7 +895,7 @@
     height: 17px;
     border-radius: 50%;
     flex: none;
-    box-shadow: inset 0 0 0 1px rgba(20, 33, 26, 0.12);
+    box-shadow: inset 0 0 0 1px rgba(var(--ink-rgb), 0.12);
     transition: transform 0.12s var(--ease);
   }
 

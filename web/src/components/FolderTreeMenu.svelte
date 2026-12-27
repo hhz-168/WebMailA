@@ -259,7 +259,7 @@
     padding: 10px;
     border-radius: 15px;
     background: var(--surface, #fcfaf6);
-    border: 1px solid rgba(20, 33, 26, 0.12);
+    border: 1px solid rgba(var(--ink-rgb), 0.12);
     box-shadow: 0 24px 48px -16px rgba(5, 16, 11, 0.35);
     animation: pop-in 0.14s var(--ease-out);
     display: flex;
@@ -288,9 +288,9 @@
     height: 32px;
     padding: 0 10px;
     border-radius: 9px;
-    border: 1px solid rgba(20, 33, 26, 0.14);
-    background: #fff;
-    color: var(--muted, #6f7c73);
+    border: 1px solid rgba(var(--ink-rgb), 0.14);
+    background: var(--input-bg);
+    color: var(--muted);
   }
 
   .ftm-search input {
@@ -329,7 +329,7 @@
 
   .ftm-row:hover:not(.is-disabled),
   .ftm-row:focus-visible:not(.is-disabled) {
-    background: rgba(30, 91, 72, 0.09);
+    background: rgba(var(--forest-rgb), 0.09);
     outline: none;
   }
 
@@ -380,7 +380,7 @@
   }
 
   .ftm-error {
-    color: #b3372a;
+    color: var(--danger);
   }
 
   .ftm-foot {

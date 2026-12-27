@@ -85,8 +85,8 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--ink-2);
-    background: rgba(196, 149, 43, 0.13);
-    border: 1px solid rgba(196, 149, 43, 0.35);
+    background: rgba(var(--gold-rgb), 0.13);
+    border: 1px solid rgba(var(--gold-rgb), 0.35);
   }
 
   .remote-img-banner span {
@@ -101,20 +101,20 @@
     font-size: 12px;
     font-weight: 800;
     color: var(--forest);
-    background: rgba(255, 255, 255, 0.75);
-    border: 1px solid rgba(30, 91, 72, 0.35);
+    background: rgba(var(--card-rgb), 0.85);
+    border: 1px solid rgba(var(--forest-rgb), 0.35);
   }
 
   .remote-img-banner button:hover {
-    background: #fff;
+    background: var(--card);
   }
 
   :global(.md-body img.remote-img-blocked) {
     min-width: 120px;
     min-height: 44px;
-    border: 1px dashed rgba(20, 33, 26, 0.3);
+    border: 1px dashed rgba(var(--ink-rgb), 0.3);
     border-radius: 8px;
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     color: var(--muted);
     font-size: 11px;
   }

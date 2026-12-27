@@ -264,7 +264,7 @@
     border: 1px solid rgba(255, 255, 255, 0.22);
     box-shadow:
       0 44px 100px -30px rgba(4, 14, 9, 0.72),
-      0 0 0 1px rgba(20, 33, 26, 0.08);
+      0 0 0 1px rgba(var(--ink-rgb), 0.08);
     animation: palette-in 0.22s var(--ease-out);
   }
 
@@ -286,7 +286,7 @@
     padding: 0 14px 0 16px;
     height: 54px;
     border-bottom: 1px solid var(--line);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.5), transparent);
+    background: linear-gradient(180deg, rgba(var(--card-rgb), 0.5), transparent);
   }
 
   .palette-search-icon {
@@ -319,7 +319,7 @@
     align-items: center;
     border-radius: 6px;
     border: 1px solid var(--line-strong);
-    background: rgba(20, 33, 26, 0.035);
+    background: rgba(var(--ink-rgb), 0.035);
     font-family: var(--font-mono);
     font-size: 10px;
     font-weight: 650;
@@ -365,7 +365,7 @@
     flex: none;
     border-radius: 9px;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     transition:
       background-color 0.12s var(--ease),
       color 0.12s var(--ease);
@@ -373,7 +373,7 @@
 
   .palette-item.active .item-icon {
     color: var(--forest);
-    background: rgba(30, 91, 72, 0.13);
+    background: rgba(var(--forest-rgb), 0.13);
   }
 
   .item-text {
@@ -410,7 +410,7 @@
     align-items: center;
     border-radius: 6px;
     border: 1px solid var(--line);
-    background: rgba(255, 255, 255, 0.5);
+    background: rgba(var(--card-rgb), 0.5);
     font-family: var(--font-mono);
     font-size: 10px;
     font-weight: 650;
@@ -427,7 +427,7 @@
     font-size: 10.5px;
     font-weight: 750;
     color: var(--forest);
-    background: rgba(30, 91, 72, 0.1);
+    background: rgba(var(--forest-rgb), 0.1);
     opacity: 0;
     transition: opacity 0.12s var(--ease);
   }
@@ -454,7 +454,7 @@
     margin-bottom: 4px;
     border-radius: 14px;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .palette-empty strong {
@@ -475,7 +475,7 @@
     height: 38px;
     padding: 0 14px;
     border-top: 1px solid var(--line);
-    background: rgba(247, 243, 236, 0.6);
+    background: rgba(var(--paper-rgb), 0.6);
     font-size: 10.5px;
     font-weight: 550;
     color: var(--muted);

@@ -7,6 +7,26 @@
     <meta name="description" content="WebMailA — 以 Markdown 歸檔、為速度與專注而生的郵件客戶端。" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>WebMailA</title>
+    <script>
+      // Pre-paint theme resolution (mirrors lib/theme.svelte.ts): stamp
+      // data-theme before the stylesheet/app loads so a reload never
+      // flashes the wrong theme.
+      ;(function () {
+        var mode = 'system'
+        try {
+          mode = localStorage.getItem('webmaila.theme') || 'system'
+        } catch (e) {}
+        var dark =
+          mode === 'dark' ||
+          (mode !== 'light' &&
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches)
+        var root = document.documentElement
+        root.dataset.theme = dark ? 'dark' : 'light'
+        root.style.colorScheme = dark ? 'dark' : 'light'
+        root.style.background = dark ? '#0c1611' : '#ede7db'
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

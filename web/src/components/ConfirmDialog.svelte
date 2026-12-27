@@ -109,7 +109,7 @@
     height: 32px;
     flex: none;
     border-radius: 10px;
-    color: #b3372a;
+    color: var(--danger);
     background: rgba(180, 55, 42, 0.12);
   }
 
@@ -143,12 +143,12 @@
     font-size: 13px;
     font-weight: 700;
     color: var(--ink-2, #35453c);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
     transition: background-color 0.14s var(--ease), filter 0.14s var(--ease);
   }
 
   .confirm-btn:hover {
-    background: rgba(20, 33, 26, 0.12);
+    background: rgba(var(--ink-rgb), 0.12);
   }
 
   .confirm-btn.confirm-ok {
@@ -165,7 +165,7 @@
   }
 
   .confirm-btn:focus-visible {
-    outline: 2px solid rgba(242, 107, 58, 0.7);
+    outline: 2px solid rgba(var(--ember-rgb), 0.7);
     outline-offset: 2px;
   }
 </style>

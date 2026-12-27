@@ -1056,7 +1056,7 @@
   .list-header {
     flex: none;
     padding: 13px 16px 10px 14px;
-    background: linear-gradient(180deg, rgba(252, 250, 246, 0.96), rgba(250, 247, 241, 0.9));
+    background: linear-gradient(180deg, rgba(var(--surface-rgb), 0.96), rgba(var(--surface-rgb), 0.9));
     border-bottom: 1px solid var(--line);
   }
 
@@ -1127,7 +1127,7 @@
     margin-left: auto;
     padding: 3px;
     border-radius: 10px;
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     flex: none;
   }
 
@@ -1153,7 +1153,7 @@
     color: var(--forest);
     background: var(--card-strong);
     font-weight: 750;
-    box-shadow: 0 2px 6px -2px rgba(20, 33, 26, 0.2);
+    box-shadow: 0 2px 6px -2px rgba(var(--ink-rgb), 0.2);
   }
 
   .header-row-filters {
@@ -1196,14 +1196,14 @@
   }
 
   .filter-chip:hover {
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     color: var(--ink);
   }
 
   .filter-chip.active {
     color: var(--forest);
     background: var(--forest-soft);
-    border-color: rgba(30, 91, 72, 0.16);
+    border-color: rgba(var(--forest-rgb), 0.16);
     font-weight: 750;
   }
 
@@ -1252,13 +1252,13 @@
     font-size: 11px;
     font-weight: 700;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
     white-space: nowrap;
   }
 
   .clear-filters:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.11);
+    background: rgba(var(--ink-rgb), 0.11);
   }
 
   .list-body {
@@ -1275,7 +1275,7 @@
     height: 2px;
     z-index: 5;
     overflow: hidden;
-    background: rgba(30, 91, 72, 0.1);
+    background: rgba(var(--forest-rgb), 0.1);
   }
 
   .refresh-progress::after {
@@ -1348,14 +1348,14 @@
   }
 
   .mail-row:hover {
-    background: rgba(255, 254, 251, 0.9);
+    background: rgba(var(--card-rgb), 0.9);
     border-color: var(--line-soft);
   }
 
   .mail-row.unread {
     background: var(--card-strong);
     border-color: var(--line-soft);
-    box-shadow: 0 10px 24px -22px rgba(20, 33, 26, 0.42);
+    box-shadow: 0 10px 24px -22px rgba(var(--ink-rgb), 0.42);
   }
 
   .mail-row.unread::before {
@@ -1371,19 +1371,19 @@
 
   .mail-row.unread:hover {
     background: var(--card-strong);
-    border-color: rgba(20, 33, 26, 0.12);
+    border-color: rgba(var(--ink-rgb), 0.12);
   }
 
   .mail-row.selected {
-    background: #edf4ef;
-    border-color: rgba(30, 91, 72, 0.42);
+    background: var(--forest-soft);
+    border-color: rgba(var(--forest-rgb), 0.42);
     box-shadow:
-      0 0 0 3px rgba(30, 91, 72, 0.08),
+      0 0 0 3px rgba(var(--forest-rgb), 0.08),
       0 16px 28px -24px rgba(20, 50, 38, 0.5);
   }
 
   .mail-row.selected.unread {
-    background: linear-gradient(180deg, #ffffff 0%, #f3f8f4 100%);
+    background: linear-gradient(180deg, var(--card-strong) 0%, var(--forest-mist) 100%);
   }
 
   .row-check {
@@ -1412,7 +1412,7 @@
     border-radius: 50%;
     background: var(--ember);
     border: 2.5px solid var(--card-strong);
-    box-shadow: 0 2px 5px rgba(242, 107, 58, 0.4);
+    box-shadow: 0 2px 5px rgba(var(--ember-rgb), 0.4);
   }
 
   .mail-row:not(.unread) .row-avatar {
@@ -1457,7 +1457,7 @@
     font-size: 10px;
     font-weight: 750;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.06);
+    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .draft-chip {
@@ -1480,8 +1480,8 @@
     font-size: 10px;
     font-weight: 750;
     line-height: 18px;
-    color: #885f0d;
-    background: rgba(196, 149, 43, 0.16);
+    color: var(--warn-text);
+    background: rgba(var(--gold-rgb), 0.16);
   }
 
   .label-tag {
@@ -1495,7 +1495,7 @@
     font-size: 10.5px;
     font-weight: 700;
     color: var(--ink-3);
-    background: color-mix(in srgb, var(--tag-color) 10%, transparent);
+    background: color-mix(in srgb, var(--tag-color) var(--tag-tint), transparent);
     white-space: nowrap;
   }
 
@@ -1555,14 +1555,14 @@
     font-size: 10.5px;
     font-weight: 600;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     border: 1px solid var(--line-soft);
   }
 
   .attachment-chip.office {
     color: #1d4f3f;
-    background: rgba(30, 91, 72, 0.08);
-    border-color: rgba(30, 91, 72, 0.11);
+    background: rgba(var(--forest-rgb), 0.08);
+    border-color: rgba(var(--forest-rgb), 0.11);
   }
 
   .attachment-more {
@@ -1611,7 +1611,7 @@
   }
 
   .star-btn.is-starred {
-    color: #c98a12;
+    color: var(--star);
     opacity: 1;
     background: rgba(201, 138, 18, 0.12);
   }
@@ -1638,7 +1638,7 @@
     align-items: center;
     justify-content: center;
     gap: 1px;
-    background: rgba(252, 250, 246, 0.88);
+    background: rgba(var(--surface-rgb), 0.88);
     backdrop-filter: blur(6px);
     opacity: 0;
     visibility: hidden;
@@ -1699,12 +1699,12 @@
   }
 
   .mini-action:hover {
-    background: rgba(20, 33, 26, 0.08);
+    background: rgba(var(--ink-rgb), 0.08);
     color: var(--ink);
   }
 
   .mini-action.danger:hover:not(:disabled) {
-    background: rgba(180, 72, 90, 0.12);
+    background: rgba(var(--rose-rgb), 0.12);
     color: var(--rose);
   }
 
@@ -1715,7 +1715,7 @@
 
   .mail-row:focus-visible,
   .mail-card:focus-visible {
-    outline: 2px solid rgba(30, 91, 72, 0.55);
+    outline: 2px solid rgba(var(--forest-rgb), 0.55);
     outline-offset: 2px;
   }
 
@@ -1729,9 +1729,9 @@
     gap: 4px;
     padding: 4px;
     border-radius: 11px;
-    background: rgba(252, 250, 246, 0.88);
+    background: rgba(var(--surface-rgb), 0.88);
     backdrop-filter: blur(8px);
-    box-shadow: 0 8px 20px -10px rgba(20, 33, 26, 0.45);
+    box-shadow: 0 8px 20px -10px rgba(var(--ink-rgb), 0.45);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -1753,7 +1753,7 @@
   }
 
   mark.hit {
-    background: rgba(242, 107, 58, 0.2);
+    background: rgba(var(--ember-rgb), 0.2);
     color: inherit;
     padding: 0 2px;
     border-radius: 4px;
@@ -1779,7 +1779,7 @@
     overflow: hidden;
     background: var(--card-strong);
     border: 1px solid var(--line-soft);
-    box-shadow: 0 10px 26px -24px rgba(20, 33, 26, 0.35);
+    box-shadow: 0 10px 26px -24px rgba(var(--ink-rgb), 0.35);
     cursor: pointer;
     contain: layout style paint;
     transition:
@@ -1790,12 +1790,12 @@
 
   .mail-card:hover {
     transform: translateY(-3px);
-    border-color: rgba(20, 33, 26, 0.14);
+    border-color: rgba(var(--ink-rgb), 0.14);
     box-shadow: 0 24px 42px -26px rgba(15, 38, 28, 0.48);
   }
 
   .mail-card.unread {
-    border-color: rgba(30, 91, 72, 0.2);
+    border-color: rgba(var(--forest-rgb), 0.2);
   }
 
   .mail-card.unread::before {
@@ -1810,9 +1810,9 @@
   }
 
   .mail-card.selected {
-    border-color: rgba(30, 91, 72, 0.6);
+    border-color: rgba(var(--forest-rgb), 0.6);
     box-shadow:
-      0 0 0 3px rgba(30, 91, 72, 0.13),
+      0 0 0 3px rgba(var(--forest-rgb), 0.13),
       0 24px 42px -26px rgba(15, 38, 28, 0.48);
   }
 
@@ -1864,7 +1864,7 @@
     font-size: 10px;
     font-weight: 750;
     letter-spacing: 0.12em;
-    color: rgba(20, 33, 26, 0.35);
+    color: rgba(var(--ink-rgb), 0.35);
   }
 
   .cover-shade {
@@ -1889,7 +1889,7 @@
     width: 26px;
     height: 26px;
     border-radius: 9px;
-    background: rgba(252, 250, 246, 0.82);
+    background: rgba(var(--surface-rgb), 0.82);
     backdrop-filter: blur(8px);
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4);
     opacity: 0.72;
@@ -2087,7 +2087,7 @@
     font-size: 10.5px;
     font-weight: 650;
     color: var(--ink-3);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
     border: 1px solid var(--line-soft);
     min-width: 0;
   }
@@ -2128,7 +2128,7 @@
     margin-bottom: 10px;
     padding: 0 12px;
     border-radius: 15px;
-    background: rgba(255, 254, 251, 0.55);
+    background: rgba(var(--card-rgb), 0.55);
   }
 
   .skeleton-avatar {
@@ -2185,7 +2185,7 @@
     padding: 0 0 16px;
     border-radius: 20px;
     overflow: hidden;
-    background: rgba(255, 254, 251, 0.6);
+    background: rgba(var(--card-rgb), 0.6);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -2228,16 +2228,16 @@
     width: 104px;
     height: 104px;
     border-radius: 50%;
-    background: linear-gradient(140deg, #fffdf8, #efe6d5);
+    background: linear-gradient(140deg, var(--card), var(--paper));
     box-shadow:
-      0 24px 40px -26px rgba(20, 33, 26, 0.35),
-      inset 0 0 0 1px rgba(20, 33, 26, 0.06);
+      0 24px 40px -26px rgba(var(--ink-rgb), 0.35),
+      inset 0 0 0 1px rgba(var(--ink-rgb), 0.06);
   }
 
   .empty-orbit {
     position: absolute;
     border-radius: 50%;
-    border: 1.5px dashed rgba(30, 91, 72, 0.24);
+    border: 1.5px dashed rgba(var(--forest-rgb), 0.24);
   }
 
   .orbit-1 {
@@ -2248,7 +2248,7 @@
   .orbit-2 {
     width: 164px;
     height: 164px;
-    border-color: rgba(242, 107, 58, 0.18);
+    border-color: rgba(var(--ember-rgb), 0.18);
   }
 
   .empty-icon {
@@ -2271,7 +2271,7 @@
     right: 16px;
     top: 22px;
     background: var(--ember);
-    box-shadow: 0 4px 10px -2px rgba(242, 107, 58, 0.6);
+    box-shadow: 0 4px 10px -2px rgba(var(--ember-rgb), 0.6);
   }
 
   .dot-forest {
@@ -2385,7 +2385,7 @@
 
   .label-tag-remove:hover:not(:disabled) {
     opacity: 1;
-    background: rgba(20, 33, 26, 0.14);
+    background: rgba(var(--ink-rgb), 0.14);
   }
 
   .label-filter-chip .tag-dot {

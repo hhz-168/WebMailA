@@ -4,8 +4,10 @@ import '@fontsource-variable/fraunces'
 import './app.css'
 import App from './App.svelte'
 import { initApiBase } from './lib/api'
+import { initTheme } from './lib/theme.svelte'
 
 async function boot() {
+  initTheme()
   try {
     await initApiBase()
   } catch (err) {

@@ -284,6 +284,10 @@ export interface SyncStatus {
   lastAdded: number
   /** Any change in last sync (new/moved/read/star/label), for UI refresh. */
   lastChanged?: number
+  /** Monotonic cumulative counters; diff against a baseline (lastAdded
+   *  alone races with the next folder sync overwriting it). */
+  totalAddedInbox?: number
+  totalChanged?: number
   /** IMAP keyword label sync support; null = not probed yet. */
   labelSyncSupported?: boolean | null
   /** Local flag changes queued for server write-back. */

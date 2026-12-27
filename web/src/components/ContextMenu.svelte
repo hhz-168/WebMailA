@@ -218,7 +218,7 @@
     padding: 5px;
     border-radius: 13px;
     background: var(--surface, #fffdf8);
-    border: 1px solid var(--border, rgba(20, 33, 26, 0.12));
+    border: 1px solid var(--border, rgba(var(--ink-rgb), 0.12));
     box-shadow: 0 24px 48px -16px rgba(5, 16, 11, 0.35);
     animation: pop-in 0.14s var(--ease-out);
   }
@@ -226,7 +226,7 @@
   .ctx-sep {
     height: 1px;
     margin: 5px 8px;
-    background: var(--border, rgba(20, 33, 26, 0.1));
+    background: var(--border, rgba(var(--ink-rgb), 0.1));
   }
 
   .ctx-item {
@@ -244,12 +244,12 @@
 
   .ctx-item:hover:not(.is-disabled),
   .ctx-item:focus:not(.is-disabled) {
-    background: rgba(30, 91, 72, 0.09);
+    background: rgba(var(--forest-rgb), 0.09);
     outline: none;
   }
 
   .ctx-item.danger {
-    color: #b3372a;
+    color: var(--danger);
   }
 
   .ctx-item.danger:hover:not(.is-disabled) {

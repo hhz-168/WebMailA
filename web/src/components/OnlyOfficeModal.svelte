@@ -281,8 +281,8 @@
     flex: none;
     border-radius: 11px;
     color: #ffd9c4;
-    background: rgba(242, 107, 58, 0.2);
-    box-shadow: inset 0 0 0 1px rgba(242, 107, 58, 0.25);
+    background: rgba(var(--ember-rgb), 0.2);
+    box-shadow: inset 0 0 0 1px rgba(var(--ember-rgb), 0.25);
   }
 
   .office-file-text {
@@ -351,15 +351,15 @@
     font-size: 11.5px;
     font-weight: 750;
     color: #ffd9c4;
-    background: rgba(242, 107, 58, 0.24);
-    box-shadow: inset 0 0 0 1px rgba(242, 107, 58, 0.32);
+    background: rgba(var(--ember-rgb), 0.24);
+    box-shadow: inset 0 0 0 1px rgba(var(--ember-rgb), 0.32);
     transition:
       background-color 0.15s var(--ease),
       color 0.15s var(--ease);
   }
 
   .office-mode-btn:hover {
-    background: rgba(242, 107, 58, 0.9);
+    background: rgba(var(--ember-rgb), 0.9);
     color: #fff;
   }
 
@@ -390,7 +390,7 @@
   }
 
   .office-close-btn:hover {
-    background: rgba(242, 107, 58, 0.86);
+    background: rgba(var(--ember-rgb), 0.86);
     color: #fff;
   }
 
@@ -422,8 +422,8 @@
     padding: 24px;
     text-align: center;
     background:
-      radial-gradient(420px 280px at 50% 36%, rgba(30, 91, 72, 0.08), transparent 70%),
-      #faf9f6;
+      radial-gradient(420px 280px at 50% 36%, rgba(var(--forest-rgb), 0.08), transparent 70%),
+      var(--surface);
   }
 
   .loader-ring {
@@ -431,7 +431,7 @@
     height: 34px;
     margin-bottom: 6px;
     border-radius: 50%;
-    border: 3px solid rgba(30, 91, 72, 0.16);
+    border: 3px solid rgba(var(--forest-rgb), 0.16);
     border-top-color: var(--forest);
     animation: spin 0.85s linear infinite;
   }
@@ -479,7 +479,7 @@
     height: 7px;
     border-radius: 50%;
     background: var(--forest-bright);
-    box-shadow: 0 0 0 3px rgba(42, 122, 98, 0.14);
+    box-shadow: 0 0 0 3px rgba(var(--forest-bright-rgb), 0.14);
   }
 
   .foot-about {
@@ -512,7 +512,7 @@
     text-align: center;
     padding: 30px 36px 38px;
     background:
-      radial-gradient(520px 320px at 50% 12%, rgba(30, 91, 72, 0.08), transparent 70%),
+      radial-gradient(520px 320px at 50% 12%, rgba(var(--forest-rgb), 0.08), transparent 70%),
       var(--card-strong);
   }
 
@@ -530,7 +530,7 @@
     position: absolute;
     inset: 0;
     border-radius: 50%;
-    border: 1.5px dashed rgba(30, 91, 72, 0.25);
+    border: 1.5px dashed rgba(var(--forest-rgb), 0.25);
   }
 
   .setup-icon {
@@ -541,10 +541,10 @@
     height: 72px;
     border-radius: 22px;
     color: var(--forest);
-    background: linear-gradient(160deg, #fffdf8, #ece4d5);
+    background: linear-gradient(160deg, var(--card), var(--paper));
     box-shadow:
       0 18px 34px -20px rgba(20, 40, 30, 0.45),
-      inset 0 0 0 1px rgba(20, 33, 26, 0.07);
+      inset 0 0 0 1px rgba(var(--ink-rgb), 0.07);
   }
 
   .setup-badge {
@@ -561,7 +561,7 @@
     font-weight: 800;
     color: #fff;
     background: var(--ember);
-    box-shadow: 0 6px 12px -6px rgba(242, 107, 58, 0.6);
+    box-shadow: 0 6px 12px -6px rgba(var(--ember-rgb), 0.6);
     transform: rotate(5deg);
   }
 
@@ -610,7 +610,7 @@
     font-size: 11.5px;
     font-weight: 700;
     color: #fff7ea;
-    background: rgba(242, 107, 58, 0.85);
+    background: rgba(var(--ember-rgb), 0.85);
     transition: filter 0.15s var(--ease);
   }
 
@@ -635,7 +635,7 @@
     gap: 10px;
     padding: 6px 10px;
     border-radius: 8px;
-    background: rgba(20, 33, 26, 0.035);
+    background: rgba(var(--ink-rgb), 0.035);
   }
 
   .setup-env span {

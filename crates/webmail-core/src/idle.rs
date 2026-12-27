@@ -194,6 +194,13 @@ pub struct SyncStatus {
     /// read/star/label flag reconcile) — lets the UI refresh on
     /// flag-only changes from other clients, not just new mail.
     pub last_changed: usize,
+    /// Monotonic cumulative counters since process start. last_added /
+    /// last_changed describe only the most recent sync, so a poll-folder
+    /// sync landing seconds after an IDLE sync overwrites them with 0
+    /// before the UI's 10s status poll can see the new mail. Clients
+    /// diff these totals against their baseline instead.
+    pub total_added_inbox: u64,
+    pub total_changed: u64,
     /// Keyword label-sync support (None = not probed yet).
     pub label_sync_supported: Option<bool>,
     /// Local flag changes still queued for server write-back.
@@ -211,6 +218,8 @@ impl Default for SyncStatus {
             last_sync_at: None,
             last_added: 0,
             last_changed: 0,
+            total_added_inbox: 0,
+            total_changed: 0,
             label_sync_supported: None,
             pending_flag_ops: 0,
             last_error: None,
@@ -346,6 +355,13 @@ impl SyncCoordinator {
             + report.updated
             + report.flags_changed
             + report.folders.iter().map(|f| f.reconciled).sum::<usize>();
+        status.total_changed += status.last_changed as u64;
+        status.total_added_inbox += report
+            .folders
+            .iter()
+            .filter(|f| f.local_folder == "inbox")
+            .map(|f| f.added as u64)
+            .sum::<u64>();
         if report.label_sync_supported.is_some() {
             status.label_sync_supported = report.label_sync_supported;
         }

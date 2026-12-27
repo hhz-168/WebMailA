@@ -1,6 +1,10 @@
 <script lang="ts">
-  import { CheckCircle2, CircleAlert, Command, Menu, RefreshCw, Search, Settings, X } from '@lucide/svelte'
+  import { Check, CheckCircle2, CircleAlert, Command, Menu, Monitor, Moon, RefreshCw, Search, Settings, Sun, X } from '@lucide/svelte'
   import BrandMark from './BrandMark.svelte'
+  import NotificationCenter from './NotificationCenter.svelte'
+  import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
+  import type { AppNotification } from '@/lib/notifications.svelte'
+  import { popover, swallowNextClick } from '@/lib/popover'
   import Avatar from './Avatar.svelte'
   import type { AppInfo, Contact } from '@/lib/types'
   import { MOD_KEY } from '@/lib/format'
@@ -18,6 +22,7 @@
     onOpenSidebar: () => void
     onOpenSettings: () => void
     onSearchFocus?: () => void
+    onOpenNotification: (notification: AppNotification) => void
   }
 
   let {
@@ -28,8 +33,54 @@
     syncUi = { kind: 'local', label: 'Markdown 已同步', detail: '' },
     onOpenPalette,
     onOpenSidebar,
-    onOpenSettings
+    onOpenSettings,
+    onOpenNotification
   }: Props = $props()
+
+  // Theme quick switch: dark / light / follow system (same preference
+  // as Settings → 外觀， persisted by lib/theme.svelte.ts).
+  const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; icon: typeof Sun }> = [
+    { mode: 'dark', label: '深色', icon: Moon },
+    { mode: 'light', label: '淺色', icon: Sun },
+    { mode: 'system', label: '跟隨系統', icon: Monitor }
+  ]
+  let themeMenuOpen = $state(false)
+  let themeBtnEl: HTMLButtonElement | undefined = $state()
+  let themeMenuEl: HTMLDivElement | undefined = $state()
+  const themeIcon = $derived(
+    themeState.mode === 'system' ? Monitor : themeState.resolved === 'dark' ? Moon : Sun
+  )
+  const themeLabel = $derived(
+    THEME_OPTIONS.find((o) => o.mode === themeState.mode)?.label ?? '跟隨系統'
+  )
+
+  function closeThemeMenu(restoreFocus = true) {
+    themeMenuOpen = false
+    if (restoreFocus) themeBtnEl?.focus()
+  }
+
+  $effect(() => {
+    if (!themeMenuOpen) return
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (themeMenuEl?.contains(target) || themeBtnEl?.contains(target)) return
+      if (event.button === 0) swallowNextClick()
+      closeThemeMenu(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        closeThemeMenu()
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  })
 
   let inputEl: HTMLInputElement | undefined = $state()
 
@@ -180,6 +231,58 @@
         {appInfo.imapConfigured ? 'IMAP 已連線' : 'IMAP 未設定'}
       </button>
     </div>
+    <div class="theme-wrap">
+      <button
+        type="button"
+        class="icon-btn theme-btn"
+        bind:this={themeBtnEl}
+        onclick={() => (themeMenuOpen = !themeMenuOpen)}
+        aria-label={`外觀主題：${themeLabel}，點擊切換`}
+        aria-haspopup="menu"
+        aria-expanded={themeMenuOpen}
+        title={`外觀主題：${themeLabel}`}
+      >
+        {#if themeIcon === Moon}
+          <Moon size={18} strokeWidth={2} />
+        {:else if themeIcon === Sun}
+          <Sun size={18} strokeWidth={2} />
+        {:else}
+          <Monitor size={18} strokeWidth={2} />
+        {/if}
+      </button>
+      {#if themeMenuOpen}
+        <div
+          class="theme-menu"
+          role="menu"
+          aria-label="外觀主題"
+          data-shortcut-shield
+          bind:this={themeMenuEl}
+          use:popover={{ anchor: themeBtnEl, align: 'end', zIndex: 90 }}
+        >
+          {#each THEME_OPTIONS as option (option.mode)}
+            {@const Icon = option.icon}
+            <button
+              type="button"
+              class="theme-option"
+              class:selected={themeState.mode === option.mode}
+              role="menuitemradio"
+              aria-checked={themeState.mode === option.mode}
+              onclick={() => {
+                setThemeMode(option.mode)
+                closeThemeMenu()
+              }}
+            >
+              <Icon size={15} strokeWidth={2.1} />
+              <span>{option.label}</span>
+              {#if themeState.mode === option.mode}
+                <Check size={14} strokeWidth={2.6} class="theme-check" />
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+    <NotificationCenter {onOpenNotification} />
     <button
       type="button"
       class="account"
@@ -207,7 +310,7 @@
     gap: 18px;
     height: var(--topbar-h);
     padding: 0 20px 0 18px;
-    background: rgba(252, 250, 246, 0.9);
+    background: rgba(var(--surface-rgb), 0.9);
     backdrop-filter: blur(18px) saturate(1.1);
     border-bottom: 1px solid var(--line);
   }
@@ -284,9 +387,9 @@
     font-size: 12px;
     font-weight: 600;
     line-height: 1.5;
-    color: #9d3547;
-    background: #fdf3f4;
-    border: 1px solid rgba(180, 72, 90, 0.28);
+    color: var(--danger);
+    background: var(--danger-bg);
+    border: 1px solid rgba(var(--rose-rgb), 0.28);
     box-shadow: 0 14px 34px -14px rgba(80, 20, 30, 0.4);
   }
 
@@ -304,7 +407,7 @@
     height: 42px;
     padding: 0 7px 0 14px;
     border-radius: 14px;
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     border: 1px solid transparent;
     cursor: text;
     transition:
@@ -315,9 +418,9 @@
 
   .search-box:focus-within {
     background: var(--card);
-    border-color: rgba(30, 91, 72, 0.34);
+    border-color: rgba(var(--forest-rgb), 0.34);
     box-shadow:
-      0 0 0 4px rgba(30, 91, 72, 0.08),
+      0 0 0 4px rgba(var(--forest-rgb), 0.08),
       var(--shadow-xs);
   }
 
@@ -357,7 +460,7 @@
     font-family: var(--font-mono);
     font-size: 10.5px;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     border: 1px solid var(--line-soft);
   }
 
@@ -370,12 +473,12 @@
     flex: none;
     border-radius: 8px;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.07);
+    background: rgba(var(--ink-rgb), 0.07);
   }
 
   .search-clear:hover {
     color: var(--ink);
-    background: rgba(20, 33, 26, 0.12);
+    background: rgba(var(--ink-rgb), 0.12);
   }
 
   .search-palette {
@@ -389,7 +492,7 @@
     font-size: 11px;
     font-weight: 700;
     color: var(--muted);
-    background: rgba(255, 255, 255, 0.62);
+    background: rgba(var(--card-rgb), 0.62);
     border: 1px solid var(--line);
     transition:
       color 0.15s var(--ease),
@@ -429,12 +532,12 @@
   }
 
   .status-pill.offline {
-    color: #8f2f3f;
-    background: rgba(180, 72, 90, 0.14);
+    color: var(--danger);
+    background: rgba(var(--rose-rgb), 0.14);
   }
 
   .status-pill.sync-error {
-    color: #8a4a12;
+    color: var(--warn-text);
     background: rgba(196, 106, 27, 0.16);
   }
 
@@ -445,7 +548,7 @@
 
   .office-pill {
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.055);
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .office-pill.is-on {
@@ -462,7 +565,7 @@
 
   .office-pill.is-on .office-dot {
     background: var(--ember);
-    box-shadow: 0 0 0 3px rgba(242, 107, 58, 0.18);
+    box-shadow: 0 0 0 3px rgba(var(--ember-rgb), 0.18);
   }
 
   .mail-pill {
@@ -475,7 +578,7 @@
   }
 
   .mail-pill:hover {
-    border-color: rgba(30, 91, 72, 0.22);
+    border-color: rgba(var(--forest-rgb), 0.22);
     background: var(--forest-soft);
     color: var(--forest);
   }
@@ -488,6 +591,57 @@
   .mail-pill.is-on .office-dot {
     background: #2a8a68;
     box-shadow: 0 0 0 3px rgba(42, 138, 104, 0.18);
+  }
+
+  .theme-wrap {
+    position: relative;
+    flex: none;
+  }
+
+  .theme-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+  }
+
+  .theme-menu {
+    width: 168px;
+    padding: 6px;
+    border-radius: 14px;
+    background: var(--menu-bg);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-lg);
+    animation: pop-in 0.18s var(--ease-out);
+  }
+
+  .theme-option {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--ink-2);
+    text-align: left;
+    transition: background-color 0.14s var(--ease);
+  }
+
+  .theme-option:hover,
+  .theme-option:focus-visible {
+    background: rgba(var(--ink-rgb), 0.06);
+    outline: none;
+  }
+
+  .theme-option.selected {
+    color: var(--forest);
+    background: var(--forest-soft);
+  }
+
+  .theme-option span {
+    flex: 1;
   }
 
   .account {
@@ -503,7 +657,7 @@
   }
 
   .account:hover {
-    background: rgba(20, 33, 26, 0.045);
+    background: rgba(var(--ink-rgb), 0.045);
   }
 
   .account-gear {
@@ -515,7 +669,7 @@
     flex: none;
     border-radius: 8px;
     color: var(--muted);
-    background: rgba(20, 33, 26, 0.05);
+    background: rgba(var(--ink-rgb), 0.05);
     transition:
       color 0.15s var(--ease),
       background-color 0.15s var(--ease);
