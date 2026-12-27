@@ -8,6 +8,7 @@
     EyeOff,
     Inbox,
     KeyRound,
+    LayoutTemplate,
     Mail,
     Monitor,
     Moon,
@@ -18,11 +19,12 @@
     Send,
     Server,
     Settings,
+    FileText,
     Sun,
     X
   } from '@lucide/svelte'
   import type { ImapFolderInfo, ProtocolCheck, SettingsPublic, SettingsUpdate, SyncReport, SyncStatus } from '@/lib/types'
-  import { api } from '@/lib/api'
+  import { api, openExternal } from '@/lib/api'
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { modalTrap } from '@/lib/modal'
@@ -30,11 +32,17 @@
   import { saveWarning } from '@/lib/settingsGuard'
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
+  import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
 
   const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; hint: string; icon: typeof Sun }> = [
     { mode: 'dark', label: '深色', hint: '深綠夜間介面', icon: Moon },
     { mode: 'light', label: '淺色', hint: '暖紙編輯風', icon: Sun },
     { mode: 'system', label: '跟隨系統', hint: '依作業系統設定', icon: Monitor }
+  ]
+
+  const READER_VIEW_OPTIONS: Array<{ view: ReaderView; label: string; hint: string; icon: typeof Sun }> = [
+    { view: 'html', label: '原始 HTML', hint: '原版排版（預設）', icon: LayoutTemplate },
+    { view: 'markdown', label: 'Markdown', hint: '純文字版面，搜尋/AI 資料層', icon: FileText }
   ]
 
   interface Props {
@@ -78,6 +86,7 @@
     smtpPort: number
     smtpSecurity: string
     hint?: string
+    authMode?: string
   }
 
   const PRESETS: Preset[] = [
@@ -93,15 +102,27 @@
       hint: 'Gmail 需先開啟兩步驟驗證，並在 Google 帳號產生「應用程式密碼」填入下方密碼欄。'
     },
     {
-      id: 'outlook',
-      label: 'Outlook',
+      id: 'outlook-personal',
+      label: 'Outlook.com / Hotmail（個人）',
+      imapHost: 'outlook.office365.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp-mail.outlook.com',
+      smtpPort: 587,
+      smtpSecurity: 'starttls',
+      authMode: 'microsoftOAuth2',
+      hint: '個人 Hotmail / Outlook.com 已停用密碼與應用程式密碼登入，必須使用 Microsoft OAuth2：填入 Entra 應用程式（client）ID 後點「使用 Microsoft 帳號登入」（註冊步驟見 docs/microsoft-oauth.md），並先在 Outlook.com 設定開啟 IMAP 存取。'
+    },
+    {
+      id: 'microsoft365',
+      label: 'Microsoft 365（商務）',
       imapHost: 'outlook.office365.com',
       imapPort: 993,
       imapSecurity: 'tls',
       smtpHost: 'smtp.office365.com',
       smtpPort: 587,
       smtpSecurity: 'starttls',
-      hint: 'Microsoft 365 / Outlook.com 帳號；若組織停用基本驗證，請改用該服務提供的應用程式密碼。'
+      hint: '商務 Microsoft 365：多數組織已停用基本驗證（密碼登入）。本版本的 Microsoft OAuth2 僅支援個人帳號（consumers）；商務帳號若組織仍允許基本驗證才可填密碼，否則請洽管理員。'
     },
     {
       id: 'icloud',
@@ -163,6 +184,11 @@
   let syncing = $state(false)
   let showPassword = $state(false)
   let hasPassword = $state(false)
+  let microsoftConnected = $state(false)
+  let microsoftAccountEmail = $state('')
+  let microsoftNeedsRelogin = $state(false)
+  let microsoftWaiting = $state(false)
+  let microsoftPollTimer: ReturnType<typeof setInterval> | null = null
   let testResult = $state<{ imap: ProtocolCheck; smtp: ProtocolCheck } | null>(null)
   // Guard state for "test failed, save anyway?": the last failure is
   // remembered (and marked stale once fields change) instead of being
@@ -266,7 +292,9 @@
     autoSync: true,
     smtpHost: '',
     smtpPort: 465,
-    smtpSecurity: 'tls'
+    smtpSecurity: 'tls',
+    authMode: 'password',
+    microsoftClientId: ''
   })
 
   const busy = $derived(saving || testing || syncing)
@@ -296,7 +324,10 @@
     void loadSettings()
     void refreshIdleStatus()
     const timer = setInterval(() => void refreshIdleStatus(), 5000)
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      stopMicrosoftPolling()
+    }
   })
 
   async function refreshIdleStatus() {
@@ -350,6 +381,9 @@
 
   function hydrate(s: SettingsPublic) {
     hasPassword = s.hasPassword
+    microsoftConnected = s.microsoftConnected ?? false
+    microsoftAccountEmail = s.microsoftAccountEmail ?? ''
+    microsoftNeedsRelogin = s.microsoftNeedsRelogin ?? false
     form = {
       name: s.name ?? '',
       email: s.email ?? '',
@@ -364,7 +398,9 @@
       autoSync: s.autoSync !== false,
       smtpHost: s.smtpHost ?? '',
       smtpPort: Number(s.smtpPort) || 465,
-      smtpSecurity: s.smtpSecurity || 'tls'
+      smtpSecurity: s.smtpSecurity || 'tls',
+      authMode: s.authMode || 'password',
+      microsoftClientId: s.microsoftClientId ?? ''
     }
     baselineJson = formJson()
   }
@@ -375,7 +411,7 @@
     try {
       const settings = await api.getSettings()
       hydrate(settings)
-      if (settings.imapConfigured && settings.hasPassword) {
+      if (settings.imapConfigured && settings.credentialReady) {
         void loadServerFolders()
       }
     } catch (err) {
@@ -400,7 +436,9 @@
       autoSync: form.autoSync,
       smtpHost: form.smtpHost.trim(),
       smtpPort: Number(form.smtpPort) || 0,
-      smtpSecurity: form.smtpSecurity
+      smtpSecurity: form.smtpSecurity,
+      authMode: form.authMode,
+      microsoftClientId: form.microsoftClientId.trim()
     }
   }
 
@@ -412,6 +450,7 @@
     form.smtpHost = preset.smtpHost
     form.smtpPort = preset.smtpPort
     form.smtpSecurity = preset.smtpSecurity
+    if (preset.authMode) form.authMode = preset.authMode
     markTestStale()
     errorMessage = ''
     justSaved = false
@@ -452,6 +491,89 @@
     if (!ok) return false
     testAcknowledged = true
     return true
+  }
+
+  const isMicrosoftOAuth = $derived(form.authMode === 'microsoftOAuth2')
+
+  function stopMicrosoftPolling() {
+    if (microsoftPollTimer) {
+      clearInterval(microsoftPollTimer)
+      microsoftPollTimer = null
+    }
+    microsoftWaiting = false
+  }
+
+  /**
+   * Start Microsoft sign-in: the backend saves the form, issues a
+   * single-use state + PKCE pair and returns the authorize URL. The
+   * browser tab Microsoft redirects back to shows the result; this
+   * modal polls settings until the grant lands (or 5 minutes pass).
+   */
+  async function handleMicrosoftLogin() {
+    if (busy || microsoftWaiting) return
+    errorMessage = ''
+    try {
+      const { authorizeUrl } = await api.microsoftOAuthStart(buildPayload())
+      // The start call saved the form; refresh local state/baseline.
+      hydrate(await api.getSettings())
+      await openExternal(authorizeUrl)
+      microsoftWaiting = true
+      pushToast(
+        '已開啟 Microsoft 登入頁',
+        'info',
+        '請在瀏覽器完成登入與同意；完成後這裡會自動更新狀態（逾時 5 分鐘）'
+      )
+      const startedAt = Date.now()
+      stopMicrosoftPolling()
+      microsoftWaiting = true
+      microsoftPollTimer = setInterval(() => {
+        void (async () => {
+          try {
+            const settings = await api.getSettings()
+            if (settings.microsoftConnected && !settings.microsoftNeedsRelogin) {
+              stopMicrosoftPolling()
+              hydrate(settings)
+              await onSaved(settings)
+              pushToast(
+                'Microsoft 登入成功',
+                'success',
+                `已連結 ${settings.microsoftAccountEmail || settings.email}，可以開始同步`
+              )
+              void loadServerFolders()
+            } else if (Date.now() - startedAt > 5 * 60 * 1000) {
+              stopMicrosoftPolling()
+              errorMessage =
+                '等待 Microsoft 登入逾時。若已在瀏覽器完成登入，請關閉並重新開啟設定確認狀態；否則請重新點「使用 Microsoft 帳號登入」。'
+            }
+          } catch {
+            // polling is best-effort; keep waiting until timeout
+          }
+        })()
+      }, 2000)
+    } catch (err) {
+      stopMicrosoftPolling()
+      errorMessage = (err as Error).message || '無法開始 Microsoft 登入'
+    }
+  }
+
+  async function handleMicrosoftDisconnect() {
+    if (busy || microsoftWaiting) return
+    const ok = await confirmDialog({
+      title: '解除 Microsoft 授權',
+      message:
+        '將清除本機儲存的 Microsoft 授權 token，之後需重新登入才能收發信。Microsoft 個人帳號沒有撤銷端點；若要完全撤銷同意，還需到 Microsoft 帳號「隱私權 → 應用程式與服務」移除此應用程式。確定解除？',
+      confirmLabel: '解除授權',
+      danger: true
+    })
+    if (!ok) return
+    try {
+      const { settings, message } = await api.microsoftOAuthDisconnect()
+      hydrate(settings)
+      await onSaved(settings)
+      pushToast('已解除 Microsoft 授權', 'success', message)
+    } catch (err) {
+      errorMessage = (err as Error).message || '解除授權失敗'
+    }
   }
 
   async function handleTest() {
@@ -548,10 +670,36 @@
     onClose()
   }
 
+  let scrollEl: HTMLDivElement | null = null
+
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
       void requestClose()
+      return
+    }
+    // Keyboard scrolling for the settings body: when focus sits on the
+    // panel/a button (not an editable field), PageUp/PageDown/arrows
+    // otherwise do nothing because the scroll container is a plain div.
+    if (!scrollEl || isImeComposing(event)) return
+    const t = event.target as HTMLElement | null
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
+    const page = Math.max(120, scrollEl.clientHeight * 0.9)
+    const delta =
+      event.key === 'PageDown' ? page
+      : event.key === 'PageUp' ? -page
+      : event.key === 'ArrowDown' ? 56
+      : event.key === 'ArrowUp' ? -56
+      : null
+    if (delta !== null) {
+      event.preventDefault()
+      scrollEl.scrollBy({ top: delta })
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      scrollEl.scrollTo({ top: 0 })
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      scrollEl.scrollTo({ top: scrollEl.scrollHeight })
     }
   }
 </script>
@@ -571,7 +719,7 @@
         <span class="head-icon"><Settings size={17} strokeWidth={2.1} /></span>
         <div class="head-text">
           <h2>帳號與郵件伺服器</h2>
-          <span>IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼只存在本機</span>
+          <span>IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼與授權只存在本機</span>
         </div>
       </div>
       <button type="button" class="head-close" onclick={requestClose} disabled={busy} aria-label="關閉設定">
@@ -579,7 +727,12 @@
       </button>
     </header>
 
-    <fieldset class="settings-body scroll-area" disabled={busy}>
+    <!-- Scroll container must be a div: Chrome does not scroll a
+         <fieldset> even with overflow-y:auto (scrollTop stays 0),
+         which clipped everything below the fold. The fieldset
+         inside only carries the busy-disabled semantics. -->
+    <div class="settings-scroll scroll-area" bind:this={scrollEl}>
+    <fieldset class="settings-body" disabled={busy}>
       {#if loading}
         <div class="state-box" role="status">
           <RotateCw size={20} class="spinning" />
@@ -615,16 +768,35 @@
             </div>
             <span class="badge" class:on={smtpReady}>{smtpReady ? '已設定' : '未設定'}</span>
           </div>
-          <div class="status-chip" class:ready={hasPassword || form.password.length > 0}>
-            <span class="status-icon"><KeyRound size={15} /></span>
-            <div class="status-text">
-              <strong>信箱密碼</strong>
-              <span>{form.password ? '將使用新輸入的密碼' : hasPassword ? '已安全儲存在本機' : '尚未設定'}</span>
+          {#if isMicrosoftOAuth}
+            <div class="status-chip" class:ready={microsoftConnected && !microsoftNeedsRelogin}>
+              <span class="status-icon"><KeyRound size={15} /></span>
+              <div class="status-text">
+                <strong>Microsoft 授權</strong>
+                <span>
+                  {microsoftNeedsRelogin
+                    ? '授權已過期或被撤銷，請重新登入'
+                    : microsoftConnected
+                      ? `已連結 ${microsoftAccountEmail || form.email}`
+                      : '尚未使用 Microsoft 帳號登入'}
+                </span>
+              </div>
+              <span class="badge" class:on={microsoftConnected && !microsoftNeedsRelogin}>
+                {microsoftNeedsRelogin ? '需重新登入' : microsoftConnected ? '可用' : '未設定'}
+              </span>
             </div>
-            <span class="badge" class:on={hasPassword || form.password.length > 0}>
-              {hasPassword || form.password.length > 0 ? '可用' : '未設定'}
-            </span>
-          </div>
+          {:else}
+            <div class="status-chip" class:ready={hasPassword || form.password.length > 0}>
+              <span class="status-icon"><KeyRound size={15} /></span>
+              <div class="status-text">
+                <strong>信箱密碼</strong>
+                <span>{form.password ? '將使用新輸入的密碼' : hasPassword ? '已安全儲存在本機' : '尚未設定'}</span>
+              </div>
+              <span class="badge" class:on={hasPassword || form.password.length > 0}>
+                {hasPassword || form.password.length > 0 ? '可用' : '未設定'}
+              </span>
+            </div>
+          {/if}
         </div>
 
         <section class="card">
@@ -660,6 +832,29 @@
           {#if themeState.mode === 'system'}
             <p class="card-note">目前系統為{themeState.resolved === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示。</p>
           {/if}
+          <p class="card-note">郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：</p>
+          <div class="theme-row" role="radiogroup" aria-label="郵件內文預設檢視">
+            {#each READER_VIEW_OPTIONS as option (option.view)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={readerViewState.view === option.view}
+                role="radio"
+                aria-checked={readerViewState.view === option.view}
+                onclick={() => setReaderViewPref(option.view)}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if readerViewState.view === option.view}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
         </section>
 
         <section class="card">
@@ -705,6 +900,14 @@
               />
             </label>
             <label class="field">
+              <span class="label">登入方式</span>
+              <select bind:value={form.authMode} onchange={markDirty}>
+                <option value="password">密碼 / 應用程式密碼</option>
+                <option value="microsoftOAuth2">Microsoft OAuth2（Hotmail / Outlook.com 個人帳號）</option>
+              </select>
+            </label>
+            {#if !isMicrosoftOAuth}
+            <label class="field">
               <span class="label">密碼 / 應用程式密碼</span>
               <div class="password-wrap">
                 <input
@@ -726,11 +929,73 @@
                 </button>
               </div>
             </label>
+            {/if}
           </div>
-          <p class="card-note">
-            <AtSign size={13} />
-            密碼只寫入本機的 <code>data/settings.json</code>（Unix 權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。
-          </p>
+          {#if isMicrosoftOAuth}
+            <div class="oauth-panel">
+              <label class="field wide">
+                <span class="label">Microsoft 應用程式（client）ID</span>
+                <input
+                  type="text"
+                  bind:value={form.microsoftClientId}
+                  oninput={markDirty}
+                  placeholder="例如 00000000-0000-0000-0000-000000000000"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </label>
+              {#if microsoftNeedsRelogin}
+                <p class="preset-hint">
+                  <CircleAlert size={13} />
+                  Microsoft 授權已過期或被撤銷，請重新使用 Microsoft 帳號登入。
+                </p>
+              {:else if microsoftConnected}
+                <p class="card-note">
+                  <CheckCircle2 size={13} />
+                  已連結 Microsoft 帳號 {microsoftAccountEmail || form.email}；access token 過期會自動更新，不需重複登入。
+                </p>
+              {/if}
+              <div class="oauth-actions">
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  onclick={() => void handleMicrosoftLogin()}
+                  disabled={busy || microsoftWaiting || !form.microsoftClientId.trim() || !form.email.trim()}
+                  title={!form.microsoftClientId.trim()
+                    ? '請先填入 Entra 應用程式（client）ID（步驟見 docs/microsoft-oauth.md）'
+                    : '開啟 Microsoft 登入頁完成授權'}
+                >
+                  <KeyRound size={14} />
+                  {microsoftWaiting
+                    ? '等待 Microsoft 登入完成…'
+                    : microsoftConnected
+                      ? '重新使用 Microsoft 帳號登入'
+                      : '使用 Microsoft 帳號登入'}
+                </button>
+                {#if microsoftConnected || microsoftNeedsRelogin}
+                  <button
+                    type="button"
+                    class="btn btn-outline"
+                    onclick={() => void handleMicrosoftDisconnect()}
+                    disabled={busy || microsoftWaiting}
+                  >
+                    解除授權
+                  </button>
+                {/if}
+              </div>
+              <p class="card-note">
+                <AtSign size={13} />
+                個人 Hotmail / Outlook.com 已停用密碼登入，必須用 OAuth2。首次使用需先在 Microsoft Entra 註冊應用程式並把 Application (client) ID 貼到上方（完整步驟見
+                <code>docs/microsoft-oauth.md</code>），且在 Outlook.com 開啟 IMAP 存取。授權 token 只存在本機
+                <code>data/settings.json</code>（Windows 以 DPAPI 加密，其他平台為明文、權限 600），API 不會回傳 token；備份或複製 settings.json 時請視為機密檔案。
+              </p>
+            </div>
+          {:else}
+            <p class="card-note">
+              <AtSign size={13} />
+              密碼只寫入本機的 <code>data/settings.json</code>（Unix 權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。個人 Hotmail / Outlook.com 不支援密碼登入，請改用上方 Microsoft OAuth2。
+            </p>
+          {/if}
         </section>
 
         <section class="card">
@@ -834,7 +1099,7 @@
                 class="folder-refresh"
                 onclick={() => void loadServerFolders()}
                 disabled={foldersLoading || !imapReady}
-                title={imapReady ? '重新向伺服器查詢資料夾清單' : '請先填寫 IMAP 伺服器與密碼'}
+                title={imapReady ? '重新向伺服器查詢資料夾清單' : '請先填寫 IMAP 伺服器並完成登入'}
               >
                 <RotateCw size={13} class={foldersLoading ? 'spinning' : ''} />
                 {foldersLoading ? '查詢中…' : '重新整理清單'}
@@ -846,7 +1111,7 @@
               <p class="folder-empty">
                 {imapReady
                   ? '尚未取得伺服器資料夾清單；未勾選時只同步上方「收件匣資料夾」。'
-                  : '填寫 IMAP 伺服器與密碼後，可在此勾選要同步的資料夾。'}
+                  : '填寫 IMAP 伺服器並完成登入（密碼或 Microsoft 授權）後，可在此勾選要同步的資料夾。'}
               </p>
             {:else}
               <ul class="folder-list">
@@ -959,6 +1224,7 @@
 
       {/if}
     </fieldset>
+    </div>
 
     {#if errorMessage || justSaved || testRows.length > 0 || syncResult}
       <!-- Results dock: pinned above the footer, outside the scrolling
@@ -1104,7 +1370,7 @@
 
   .settings-panel {
     width: min(800px, calc(100vw - 28px));
-    max-height: calc(100vh - 40px);
+    max-height: calc(100dvh - 40px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1206,17 +1472,22 @@
     color: #fff;
   }
 
+  .settings-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-top: 16px;
+    scroll-padding-bottom: 24px;
+  }
+
   .settings-body {
     /* fieldset reset: it only exists to disable inputs while busy, so a
        save/test response can never hydrate over in-flight edits. */
     border: 0;
     margin: 0;
     min-width: 0;
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
     padding: 16px 18px 24px;
-    scroll-padding-bottom: 24px;
     display: flex;
     flex-direction: column;
     gap: 13px;
@@ -2064,5 +2335,17 @@
     .theme-row {
       grid-template-columns: 1fr;
     }
+  }
+  .oauth-panel {
+    margin-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .oauth-actions {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
   }
 </style>

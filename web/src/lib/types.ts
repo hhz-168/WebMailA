@@ -12,6 +12,8 @@ export interface Attachment {
   size: number
   kind: AttachmentKind
   office: boolean
+  /** MIME Content-ID for inline (cid:) images. */
+  contentId?: string | null
 }
 
 export interface UploadInfo {
@@ -100,7 +102,15 @@ export interface Email {
   rawSize?: number | null
   calendar?: CalendarInvite | null
   auth?: AuthResults | null
+  /** Original HTML stored locally; reader can offer HTML view. */
+  hasHtml?: boolean
   bodyMd: string
+}
+
+export interface EmailHtml {
+  html: string
+  bodyMd: string
+  source: 'stored' | 'refetched'
 }
 
 export interface ForwardOriginalRequest {
@@ -237,6 +247,15 @@ export interface SettingsPublic {
   smtpSecurity: MailSecurity | string
   imapConfigured: boolean
   smtpConfigured: boolean
+  /** password | microsoftOAuth2 */
+  authMode: string
+  microsoftClientId: string
+  /** True when a Microsoft refresh token is stored (never the token). */
+  microsoftConnected: boolean
+  microsoftAccountEmail: string
+  microsoftAccessTokenExpiresAt: number
+  microsoftNeedsRelogin: boolean
+  credentialReady: boolean
 }
 
 export interface SettingsUpdate {
@@ -254,6 +273,9 @@ export interface SettingsUpdate {
   smtpHost: string
   smtpPort: number
   smtpSecurity: string
+  /** password | microsoftOAuth2 */
+  authMode: string
+  microsoftClientId: string
 }
 
 export interface ProtocolCheck {

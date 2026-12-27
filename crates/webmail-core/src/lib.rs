@@ -10,6 +10,7 @@ pub mod mailio;
 pub mod markdown;
 pub mod media;
 pub mod model;
+pub mod oauth;
 pub mod office;
 pub mod seed;
 pub mod settings;

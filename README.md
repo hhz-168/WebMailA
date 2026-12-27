@@ -179,6 +179,12 @@ labels: [work]
 - ...
 ```
 
+## Hotmail / Outlook.com（Microsoft OAuth2）
+
+個人 Hotmail / Outlook.com 已停用密碼與應用程式密碼的 IMAP/SMTP 登入，必須使用 OAuth2。WebMailA 內建 authorization code + PKCE 流程：在 Microsoft Entra 註冊應用程式（personal accounts、public client/native、redirect URI `http://localhost:8091/api/oauth/microsoft/callback`、API permissions 加 `IMAP.AccessAsUser.All` / `SMTP.Send` / `offline_access`），把 Application (client) ID 貼入設定頁的 Microsoft OAuth2 欄位，點「使用 Microsoft 帳號登入」即可。完整步驟與疑難排解見 [docs/microsoft-oauth.md](docs/microsoft-oauth.md)。
+
+Token 只存在本機 `data/settings.json`（Windows 以 DPAPI 加密；其他平台明文、權限 600），API 不回傳 token；備份或複製 settings.json 請視為機密。解除授權只清除本機 token，完全撤銷同意需到 Microsoft 帳號「隱私權 → 應用程式與服務」移除應用程式。
+
 ## 測試
 
 ```powershell

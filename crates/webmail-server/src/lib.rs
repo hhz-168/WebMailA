@@ -43,10 +43,25 @@ pub struct AppState {
     /// stale download cannot finish after (and overwrite) a newer
     /// save. Keyed by `email_id/attachment_id`.
     pub office_locks: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// In-flight Microsoft OAuth2 authorizations keyed by `state`.
+    /// Entries are single-use (removed on callback, success or not)
+    /// and expire after 10 minutes.
+    pub oauth_pending: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingMicrosoftAuth>>>,
+}
+
+/// One pending Microsoft authorization-code flow.
+pub struct PendingMicrosoftAuth {
+    code_verifier: String,
+    redirect_uri: String,
+    email: String,
+    client_id: String,
+    expires_at: std::time::Instant,
 }
 
 impl AppState {
     pub fn new(store: Arc<Store>) -> Self {
+        // Token rotation / relogin state write-back goes through the store.
+        webmail_core::oauth::register_token_persister(store.clone());
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
@@ -57,6 +72,7 @@ impl AppState {
             sync: Arc::new(SyncCoordinator::new()),
             rsvp_lock: Arc::new(tokio::sync::Mutex::new(())),
             office_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            oauth_pending: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -365,6 +381,9 @@ fn api_router() -> Router<AppState> {
         .route("/uploads/{id}", get(upload_preview))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/settings/test", post(test_settings))
+        .route("/oauth/microsoft/start", post(microsoft_oauth_start))
+        .route("/oauth/microsoft/callback", get(microsoft_oauth_callback))
+        .route("/oauth/microsoft/disconnect", post(microsoft_oauth_disconnect))
         .route("/sync", post(sync_mailbox))
         .route("/sync/status", get(sync_status))
         .route("/imap/folders", get(imap_folders_saved).post(imap_folders_for_settings))
@@ -373,6 +392,7 @@ fn api_router() -> Router<AppState> {
         .route("/imap/folders/delete", post(delete_imap_folder))
         .route("/emails/move-to-folder", post(move_to_folder))
         .route("/emails/{id}/markdown", get(email_markdown))
+        .route("/emails/{id}/html", get(email_html))
         .route("/emails/{id}/eml", get(email_eml))
         .route("/emails/{id}/forward-original", post(forward_original))
         .route("/emails/{id}/rsvp", post(rsvp))
@@ -681,7 +701,7 @@ async fn create_label(State(state): State<AppState>, ApiJson(req): ApiJson<Label
 /// queued and retry on the next sync; local state is already updated).
 async fn flush_flag_ops(state: &AppState) -> Option<String> {
     let settings = state.store.settings();
-    if !settings.imap_configured() || settings.password.is_empty() {
+    if !settings.imap_configured() || !settings.credential_ready() {
         return None;
     }
     if state.store.pending_flag_op_count() == 0 {
@@ -699,7 +719,7 @@ async fn flush_flag_ops(state: &AppState) -> Option<String> {
             // fresh settings is the safe choice; never push with the
             // stale snapshot.
             let fresh = store.settings();
-            if !fresh.imap_configured() || fresh.password.is_empty() {
+            if !fresh.imap_configured() || !fresh.credential_ready() {
                 return Ok(mailio::FlagPushReport::default());
             }
             let _ = &settings;
@@ -1005,7 +1025,7 @@ async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>)
         .collect();
     let server_sync = move_target.is_some()
         && settings.imap_configured()
-        && !settings.password.is_empty();
+        && settings.credential_ready();
     if !server_sync {
         let bulk_req = BulkRequest {
             ids: allowed_ids,
@@ -1219,8 +1239,14 @@ async fn get_settings(State(state): State<AppState>) -> Json<PublicSettings> {
 }
 
 async fn update_settings(State(state): State<AppState>, ApiJson(req): ApiJson<SettingsUpdate>) -> Response {
+    let before = state.store.settings();
     match state.store.update_settings(&req) {
         Ok(settings) => {
+            if !before.microsoft_refresh_token.is_empty() && !settings.microsoft_connected {
+                // Client ID / email changed and the grant was dropped:
+                // the cached token must not resurrect it later.
+                webmail_core::oauth::forget_tokens(&before);
+            }
             // Let the IDLE watcher reconnect with the new settings right away.
             state.sync.notify_settings_changed();
             Json(settings).into_response()
@@ -1263,8 +1289,8 @@ async fn test_settings(State(state): State<AppState>, ApiJson(req): ApiJson<Sett
     let imap_task = tokio::task::spawn_blocking(move || {
         if !imap_settings.imap_configured() {
             ProtocolCheck::skipped("尚未填寫 IMAP 伺服器，略過收信測試")
-        } else if imap_settings.password.is_empty() {
-            ProtocolCheck::failed("尚未輸入信箱密碼（或應用程式密碼）")
+        } else if !imap_settings.credential_ready() {
+            ProtocolCheck::failed(imap_settings.credential_missing_message())
         } else {
             match mailio::test_imap(&imap_settings) {
                 Ok(message) => ProtocolCheck::ok(message),
@@ -1277,8 +1303,17 @@ async fn test_settings(State(state): State<AppState>, ApiJson(req): ApiJson<Sett
     let smtp_task = tokio::task::spawn_blocking(move || {
         if !smtp_settings.smtp_configured() {
             ProtocolCheck::skipped("尚未填寫 SMTP 伺服器，略過寄信測試")
-        } else if smtp_settings.password.is_empty() {
-            ProtocolCheck::failed("尚未輸入信箱密碼（或應用程式密碼）")
+        } else if !smtp_settings.credential_ready() {
+            // Password mode without a password can still probe an
+            // unauthenticated relay; OAuth mode must sign in first.
+            if smtp_settings.is_microsoft_oauth() {
+                ProtocolCheck::failed(smtp_settings.credential_missing_message())
+            } else {
+                match mailio::test_smtp(&smtp_settings) {
+                    Ok(message) => ProtocolCheck::ok(message),
+                    Err(message) => ProtocolCheck::failed(message),
+                }
+            }
         } else {
             match mailio::test_smtp(&smtp_settings) {
                 Ok(message) => ProtocolCheck::ok(message),
@@ -1293,13 +1328,325 @@ async fn test_settings(State(state): State<AppState>, ApiJson(req): ApiJson<Sett
     Json(json!({ "imap": imap, "smtp": smtp })).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Microsoft OAuth2 (Hotmail / Outlook.com personal accounts)
+// ---------------------------------------------------------------------------
+
+const MICROSOFT_CALLBACK_PATH: &str = "/api/oauth/microsoft/callback";
+const MICROSOFT_PENDING_TTL: Duration = Duration::from_secs(600);
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Standalone result page shown in the browser tab Microsoft redirects
+/// to. Plain HTML (no SPA assets) so it works even before the frontend
+/// is built; the settings modal notices completion by polling settings.
+fn microsoft_callback_page(ok: bool, title: &str, detail: &str) -> Response {
+    let (icon, color) = if ok { ("✓", "#1a7f4b") } else { ("✕", "#b3261e") };
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{title} - WebMailA</title></head>\
+         <body style=\"font-family:system-ui,'Microsoft JhengHei',sans-serif;background:#f6f4ef;color:#222;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0\">\
+         <main style=\"background:#fff;border-radius:16px;padding:40px 48px;max-width:520px;box-shadow:0 8px 32px rgba(0,0,0,.12);text-align:center\">\
+         <div style=\"font-size:44px;color:{color};line-height:1\">{icon}</div>\
+         <h1 style=\"font-size:22px;margin:16px 0 8px\">{title}</h1>\
+         <p style=\"color:#555;line-height:1.7;margin:0\">{detail}</p>\
+         <p style=\"color:#888;font-size:13px;margin-top:24px\">可以關閉這個分頁，回到 WebMailA 繼續。</p>\
+         </main></body></html>",
+        title = html_escape(title),
+        detail = html_escape(detail),
+    );
+    let status = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+    (status, Html(body)).into_response()
+}
+
+/// Canonical redirect URI for this server instance. Always `localhost`
+/// (the value registered in Entra), with the port the request came in
+/// on — for the standard deployment that is exactly
+/// `http://localhost:8091/api/oauth/microsoft/callback`.
+fn microsoft_redirect_uri(headers: &HeaderMap) -> String {
+    let port = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|host| authority_host_port(host, 8091))
+        .map(|(_, port)| port)
+        .unwrap_or(8091);
+    format!("http://localhost:{port}{MICROSOFT_CALLBACK_PATH}")
+}
+
+/// Start the authorization flow. The settings form is saved first (so a
+/// just-typed client ID / email / hosts take effect), then a single-use
+/// state + PKCE pair is issued and the Microsoft authorize URL returned
+/// for the UI to open.
+async fn microsoft_oauth_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<SettingsUpdate>,
+) -> Response {
+    let before = state.store.settings();
+    let saved = match state.store.update_settings(&req) {
+        Ok(saved) => saved,
+        Err(err) => return store_error_response(err),
+    };
+    if !before.microsoft_refresh_token.is_empty() && !saved.microsoft_connected {
+        webmail_core::oauth::forget_tokens(&before);
+    }
+    state.sync.notify_settings_changed();
+    let settings = state.store.settings();
+    if !settings.is_microsoft_oauth() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "請先把登入方式切換為「Microsoft OAuth2（Hotmail / Outlook.com）」",
+        );
+    }
+    if settings.microsoft_client_id.trim().is_empty() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "尚未填寫 Microsoft 應用程式（client）ID。請先依 docs/microsoft-oauth.md 在 Microsoft Entra 註冊應用程式，再把 Application (client) ID 貼回設定",
+        );
+    }
+    if !settings.imap_configured() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "尚未設定 IMAP 伺服器（個人 Outlook.com 為 outlook.office365.com:993，SSL/TLS）",
+        );
+    }
+    let redirect_uri = microsoft_redirect_uri(&headers);
+    let pkce = webmail_core::oauth::new_pkce_pair();
+    let state_value = webmail_core::oauth::new_state();
+    {
+        let mut pending = state.oauth_pending.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        pending.retain(|_, entry| entry.expires_at > now);
+        if pending.len() >= 8 {
+            return error_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                "同時進行的 Microsoft 登入太多，請完成或等待逾時（10 分鐘）後再試",
+            );
+        }
+        pending.insert(
+            state_value.clone(),
+            PendingMicrosoftAuth {
+                code_verifier: pkce.verifier,
+                redirect_uri: redirect_uri.clone(),
+                email: settings.email.clone(),
+                client_id: settings.microsoft_client_id.trim().to_string(),
+                expires_at: now + MICROSOFT_PENDING_TTL,
+            },
+        );
+    }
+    let authorize_url = webmail_core::oauth::authorize_url(
+        &webmail_core::oauth::oauth_base_url(),
+        settings.microsoft_client_id.trim(),
+        &redirect_uri,
+        &state_value,
+        &pkce.challenge,
+        &settings.email,
+    );
+    Json(json!({ "authorizeUrl": authorize_url, "redirectUri": redirect_uri })).into_response()
+}
+
+#[derive(Deserialize)]
+struct MicrosoftCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// Microsoft redirects the browser here after consent. Validates the
+/// single-use state, exchanges the code (PKCE), verifies the signed-in
+/// account matches the configured email, tests IMAP/SMTP with the new
+/// token, and only then persists anything.
+async fn microsoft_oauth_callback(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<MicrosoftCallbackQuery>,
+) -> Response {
+    let Some(state_value) = query.state.clone().filter(|s| !s.is_empty()) else {
+        return microsoft_callback_page(
+            false,
+            "Microsoft 登入失敗",
+            "回呼缺少 state 參數，已拒絕。請回到 WebMailA 設定重新點「使用 Microsoft 帳號登入」。",
+        );
+    };
+    // Single-use: the pending entry is consumed whatever happens next,
+    // so a captured callback URL cannot be replayed.
+    let pending = {
+        let mut pending = state.oauth_pending.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        pending.retain(|_, entry| entry.expires_at > now);
+        pending.remove(&state_value)
+    };
+    let Some(pending) = pending else {
+        return microsoft_callback_page(
+            false,
+            "Microsoft 登入失敗",
+            "登入狀態不存在、已逾時（10 分鐘）或已被使用，已拒絕。請回到 WebMailA 設定重新點「使用 Microsoft 帳號登入」。",
+        );
+    };
+    if let Some(error) = &query.error {
+        let detail = if error == "access_denied" {
+            "你取消了 Microsoft 授權，未儲存任何設定。".to_string()
+        } else {
+            format!(
+                "Microsoft 回傳錯誤（{error}）：{}。未儲存任何設定。",
+                query.error_description.as_deref().unwrap_or("")
+            )
+        };
+        return microsoft_callback_page(false, "Microsoft 登入未完成", &detail);
+    }
+    let Some(code) = query.code.clone().filter(|c| !c.is_empty()) else {
+        return microsoft_callback_page(
+            false,
+            "Microsoft 登入失敗",
+            "回呼缺少授權碼（code），未儲存任何設定。請重新登入。",
+        );
+    };
+    let base = webmail_core::oauth::oauth_base_url();
+    let client_id = pending.client_id.clone();
+    let redirect_uri = pending.redirect_uri.clone();
+    let verifier = pending.code_verifier.clone();
+    let exchange = tokio::task::spawn_blocking(move || {
+        webmail_core::oauth::exchange_code(&base, &client_id, &code, &verifier, &redirect_uri)
+    })
+    .await;
+    let tokens = match exchange {
+        Ok(Ok(tokens)) => tokens,
+        Ok(Err(err)) => {
+            return microsoft_callback_page(false, "Microsoft 登入失敗", &err.message);
+        }
+        Err(err) => {
+            return microsoft_callback_page(
+                false,
+                "Microsoft 登入失敗",
+                &format!("換取 token 的工作失敗：{err}"),
+            );
+        }
+    };
+    // The signed-in account must be the configured mailbox; silently
+    // binding another account's token would sync the wrong mailbox.
+    let Some(account_email) = tokens.account_email.clone() else {
+        return microsoft_callback_page(
+            false,
+            "Microsoft 登入失敗",
+            "Microsoft 未回傳帳號 email（id_token 缺少 email claim），無法確認帳號，未儲存授權。",
+        );
+    };
+    if !account_email.eq_ignore_ascii_case(pending.email.trim()) {
+        return microsoft_callback_page(
+            false,
+            "Microsoft 登入失敗",
+            &format!(
+                "登入的 Microsoft 帳號（{account_email}）與 WebMailA 設定填寫的電子郵件（{}）不一致，未儲存授權。請改用正確帳號登入，或先修改設定中的電子郵件地址。",
+                pending.email
+            ),
+        );
+    }
+    let current = state.store.settings();
+    if !current.email.trim().eq_ignore_ascii_case(pending.email.trim())
+        || current.microsoft_client_id.trim() != pending.client_id
+    {
+        return microsoft_callback_page(
+            false,
+            "Microsoft 登入失敗",
+            "帳號設定在登入期間已變更，未儲存授權。請重新登入。",
+        );
+    }
+    let mut candidate = current.clone();
+    candidate.auth_mode = webmail_core::settings::AUTH_MODE_MICROSOFT_OAUTH2.to_string();
+    candidate.username = candidate.email.clone();
+    candidate.microsoft_refresh_token = tokens.refresh_token.clone();
+    candidate.microsoft_access_token = tokens.access_token.clone();
+    candidate.microsoft_access_token_expires_at = tokens.expires_at;
+    candidate.microsoft_account_email = account_email.clone();
+    candidate.microsoft_needs_relogin = false;
+    // Verify the token actually works against IMAP/SMTP before saving:
+    // a consent that lacks IMAP access (Outlook.com IMAP disabled, or
+    // missing API permissions) must fail here, not at first sync.
+    webmail_core::oauth::remember_tokens(&candidate, &tokens);
+    let probe = candidate.clone();
+    let probe_result = tokio::task::spawn_blocking(move || {
+        let mut notes = Vec::new();
+        if probe.imap_configured() {
+            notes.push(mailio::test_imap(&probe)?);
+        }
+        if probe.smtp_configured() {
+            notes.push(mailio::test_smtp(&probe)?);
+        }
+        Ok::<Vec<String>, String>(notes)
+    })
+    .await;
+    match probe_result {
+        Ok(Ok(_notes)) => {}
+        Ok(Err(message)) => {
+            webmail_core::oauth::forget_tokens(&candidate);
+            return microsoft_callback_page(
+                false,
+                "Microsoft 授權成功，但郵件連線測試失敗",
+                &format!(
+                    "{message}。未儲存授權。請確認 Outlook.com 已開啟 IMAP 存取（設定 → 郵件 → 同步電子郵件），且 Entra 應用程式已加入 IMAP.AccessAsUser.All / SMTP.Send 權限後重新登入。"
+                ),
+            );
+        }
+        Err(err) => {
+            webmail_core::oauth::forget_tokens(&candidate);
+            return microsoft_callback_page(
+                false,
+                "Microsoft 登入失敗",
+                &format!("郵件連線測試工作失敗：{err}。未儲存授權。"),
+            );
+        }
+    }
+    match state.store.save_microsoft_login(&candidate) {
+        Ok(_saved) => {
+            state.sync.notify_settings_changed();
+            microsoft_callback_page(
+                true,
+                "Microsoft 登入成功",
+                &format!(
+                    "已連結 {account_email}，IMAP/SMTP 連線測試通過，授權已儲存在本機。WebMailA 設定頁會自動更新狀態。"
+                ),
+            )
+        }
+        Err(err) => {
+            webmail_core::oauth::forget_tokens(&candidate);
+            microsoft_callback_page(false, "Microsoft 登入失敗", &err.to_string())
+        }
+    }
+}
+
+/// Disconnect: clear the locally stored tokens. Microsoft has no
+/// revocation endpoint for personal-account refresh tokens, so the
+/// response/UI also tells the user where to revoke consent.
+async fn microsoft_oauth_disconnect(State(state): State<AppState>) -> Response {
+    let settings = state.store.settings();
+    webmail_core::oauth::forget_tokens(&settings);
+    match state.store.clear_microsoft_tokens() {
+        Ok(saved) => {
+            state.sync.notify_settings_changed();
+            Json(json!({
+                "settings": saved,
+                "message": "已清除本機儲存的 Microsoft 授權 token。Microsoft 個人帳號沒有提供撤銷端點；若要完全撤銷同意，請到 Microsoft 帳號的「隱私權 → 應用程式與服務」移除此應用程式。",
+            }))
+            .into_response()
+        }
+        Err(err) => store_error_response(err),
+    }
+}
+
 async fn sync_mailbox(State(state): State<AppState>) -> Response {
     let settings = state.store.settings();
     if !settings.imap_configured() {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫");
     }
-    if settings.password.is_empty() {
-        return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫");
+    if !settings.credential_ready() {
+        return error_json(StatusCode::BAD_REQUEST, settings.credential_missing_message());
     }
     // The snapshot above only drives the early 400s. The actual sync
     // re-reads settings after taking the exclusive lock, so switching
@@ -1356,8 +1703,8 @@ async fn discover_folders(
     if !settings.imap_configured() {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定 IMAP 收信伺服器");
     }
-    if settings.password.is_empty() {
-        return error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼）");
+    if !settings.credential_ready() {
+        return error_json(StatusCode::BAD_REQUEST, settings.credential_missing_message());
     }
     let task_settings = settings.clone();
     let result =
@@ -1403,8 +1750,11 @@ fn require_imap_settings(
             "尚未設定 IMAP 收信伺服器，資料夾管理需要連線到郵件伺服器",
         ));
     }
-    if settings.password.is_empty() {
-        return Err(error_json(StatusCode::BAD_REQUEST, "尚未設定信箱密碼（或應用程式密碼）"));
+    if !settings.credential_ready() {
+        return Err(error_json(
+            StatusCode::BAD_REQUEST,
+            settings.credential_missing_message(),
+        ));
     }
     Ok(settings)
 }
@@ -1718,10 +2068,15 @@ async fn move_to_folder(
         }
     }
     if !synced.is_empty() {
-        if !settings.imap_configured() || settings.password.is_empty() {
-            result
-                .errors
-                .push("尚未設定 IMAP 伺服器或密碼，無法在伺服器上搬移郵件".to_string());
+        if !settings.imap_configured() || !settings.credential_ready() {
+            result.errors.push(format!(
+                "無法在伺服器上搬移郵件：{}",
+                if settings.imap_configured() {
+                    settings.credential_missing_message()
+                } else {
+                    "尚未設定 IMAP 伺服器".to_string()
+                }
+            ));
             return Json(result).into_response();
         }
         // Exact discovered folder only; a missing special folder (e.g.
@@ -1809,6 +2164,63 @@ async fn email_markdown(State(state): State<AppState>, ApiPath(id): ApiPath<Stri
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(md))
             .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應")),
+        Err(err) => store_error_response(err),
+    }
+}
+
+
+/// Original HTML body for the reader's HTML view. New mail carries
+/// a vault sidecar (`vault/html/<id>.html`); old mail imported
+/// before sidecars existed backfills here on first view: re-fetch
+/// the single original .eml, store the HTML, and re-convert the
+/// Markdown body (tables/CID images appear) — no full re-sync
+/// needed. The HTML is returned as JSON text; the frontend
+/// renders it only inside a sandboxed iframe with scripts off
+/// and remote images blocked until opt-in.
+async fn email_html(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
+    let email = match state.store.email_by_id(&id) {
+        Ok(email) => email,
+        Err(err) => return store_error_response(err),
+    };
+    if let Some(html) = state.store.email_html(&id) {
+        return Json(json!({
+            "html": html,
+            "bodyMd": email.body_md,
+            "source": "stored",
+        }))
+        .into_response();
+    }
+    if email.imap_locations.is_empty() && email.message_id.is_none() {
+        return error_json(StatusCode::NOT_FOUND, "這封郵件沒有原始 HTML 版本（本機郵件或純文字郵件）");
+    }
+    let raw = match refetch_raw_eml(&state, &id).await {
+        Ok(raw) => raw,
+        Err(resp) => return resp,
+    };
+    let parsed = mailio::parse_fetched_message(
+        &raw.bytes,
+        &raw.folder,
+        &email.folder,
+        email.read,
+        email.starred,
+        Vec::new(),
+        None,
+        raw.imap_uid,
+        raw.uid_validity,
+    );
+    let Some(parsed) = parsed else {
+        return error_json(StatusCode::BAD_GATEWAY, "原始郵件解析失敗，無法取得 HTML 版本");
+    };
+    let Some(html) = parsed.body_html.clone() else {
+        return error_json(StatusCode::NOT_FOUND, "這封郵件沒有原始 HTML 版本（純文字郵件）");
+    };
+    match state.store.backfill_html(&id, &parsed) {
+        Ok(body_md) => Json(json!({
+            "html": html,
+            "bodyMd": body_md,
+            "source": "refetched",
+        }))
+        .into_response(),
         Err(err) => store_error_response(err),
     }
 }
@@ -1968,6 +2380,7 @@ async fn forward_original(
         size: raw.size,
         kind: "other".to_string(),
         office: false,
+        content_id: None,
     };
     let email = prepared.email.clone();
     let task_settings = settings.clone();
@@ -3623,6 +4036,272 @@ mod tests {
         let report = body_json(resp).await;
         assert!(report["rebuilt"].as_u64().unwrap() > 50);
         assert!(report["backupFile"].as_str().unwrap().contains("pre-rebuild"));
+    }
+
+    /// Full Microsoft OAuth flow against a mock token endpoint + fake
+    /// IMAP server: state mismatch and email mismatch are rejected
+    /// without saving tokens; the happy path persists (DPAPI-encrypted
+    /// on Windows), the API never returns tokens, state cannot replay,
+    /// and disconnect clears the grant.
+    #[tokio::test]
+    async fn microsoft_oauth_flow_state_email_and_disconnect() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        // Mock Microsoft token endpoint; id_token email is switchable.
+        let id_email = Arc::new(std::sync::Mutex::new("someone-else@hotmail.com".to_string()));
+        let token_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        {
+            let id_email = id_email.clone();
+            std::thread::spawn(move || {
+                for stream in token_listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let id_email = id_email.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut content_length = 0usize;
+                        let mut header_end = None;
+                        loop {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let head =
+                                        String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                                    for line in head.lines() {
+                                        if let Some(v) = line.strip_prefix("content-length:") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if buf.len() >= end + content_length {
+                                    break;
+                                }
+                            }
+                        }
+                        let email = id_email.lock().unwrap().clone();
+                        // base64url({"email":"..."}) without padding
+                        let payload = {
+                            const A: &[u8] =
+                                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                            let raw = format!(r#"{{"email":"{email}"}}"#);
+                            let bytes = raw.as_bytes();
+                            let mut out = String::new();
+                            for c in bytes.chunks(3) {
+                                let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+                                let n =
+                                    ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                                out.push(A[(n >> 18) as usize & 63] as char);
+                                out.push(A[(n >> 12) as usize & 63] as char);
+                                if c.len() > 1 {
+                                    out.push(A[(n >> 6) as usize & 63] as char);
+                                }
+                                if c.len() > 2 {
+                                    out.push(A[n as usize & 63] as char);
+                                }
+                            }
+                            out
+                        };
+                        let json = format!(
+                            r#"{{"access_token":"access-live","refresh_token":"refresh-live-secret","expires_in":3600,"id_token":"h.{payload}.s"}}"#
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                            json.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    });
+                }
+            });
+        }
+        std::env::set_var(
+            webmail_core::oauth::OAUTH_BASE_ENV,
+            format!("http://127.0.0.1:{token_port}"),
+        );
+
+        // Fake IMAP server accepting XOAUTH2 (multiple connections).
+        let imap_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in imap_listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let _ = writer.write_all(b"* OK fake IMAP\r\n");
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim().to_string();
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let tag = parts.next().unwrap_or("a").to_string();
+                        let rest = parts.next().unwrap_or("").to_ascii_uppercase();
+                        if rest.starts_with("AUTHENTICATE") {
+                            let _ = writer.write_all(b"+ \r\n");
+                            let mut payload = String::new();
+                            let _ = reader.read_line(&mut payload);
+                            let _ = writer
+                                .write_all(format!("{tag} OK authenticated\r\n").as_bytes());
+                        } else if rest.starts_with("SELECT") || rest.starts_with("EXAMINE") {
+                            let _ = writer.write_all(
+                                format!("* 1 EXISTS\r\n{tag} OK [READ-WRITE] selected\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if rest.starts_with("LOGOUT") {
+                            let _ = writer
+                                .write_all(format!("* BYE bye\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ =
+                                writer.write_all(format!("{tag} OK done\r\n").as_bytes());
+                        }
+                    }
+                });
+            }
+        });
+
+        let (dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        let form = json!({
+            "name": "User", "email": "user@hotmail.com", "username": "user@hotmail.com",
+            "authMode": "microsoftOAuth2", "microsoftClientId": "client-123",
+            "imapHost": "127.0.0.1", "imapPort": imap_port, "imapSecurity": "none",
+            "imapFolder": "INBOX", "imapFolders": ["INBOX"], "syncLimit": 100,
+            "autoSync": false, "smtpHost": "", "smtpPort": 587, "smtpSecurity": "starttls"
+        });
+        let start = |app: Router| {
+            let form = form.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/oauth/microsoft/start")
+                            .header("host", "localhost:8091")
+                            .header("content-type", "application/json")
+                            .body(Body::from(form.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                let body = body_json(resp).await;
+                assert_eq!(
+                    body["redirectUri"],
+                    "http://localhost:8091/api/oauth/microsoft/callback"
+                );
+                let url = body["authorizeUrl"].as_str().unwrap().to_string();
+                assert!(url.contains("code_challenge_method=S256"), "{url}");
+                let raw_state = url
+                    .split("state=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                raw_state.replace("%2D", "-").replace("%5F", "_")
+            }
+        };
+        let callback = |app: Router, uri: String| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost:8091")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        // 1) State mismatch: rejected, nothing saved.
+        let _state1 = start(app.clone()).await;
+        let resp = callback(
+            app.clone(),
+            "/api/oauth/microsoft/callback?code=abc&state=forged-state".to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+        assert!(body_text(resp).await.contains("登入失敗"));
+        assert!(state.store.settings().microsoft_refresh_token.is_empty());
+
+        // 2) Email mismatch: rejected, nothing saved.
+        let state2 = start(app.clone()).await;
+        let resp = callback(
+            app.clone(),
+            format!("/api/oauth/microsoft/callback?code=abc&state={state2}"),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+        let page = body_text(resp).await;
+        assert!(page.contains("不一致"), "{page}");
+        assert!(state.store.settings().microsoft_refresh_token.is_empty());
+
+        // 3) Happy path: IMAP probe passes, tokens saved, API hides them.
+        *id_email.lock().unwrap() = "user@hotmail.com".to_string();
+        let state3 = start(app.clone()).await;
+        let resp = callback(
+            app.clone(),
+            format!("/api/oauth/microsoft/callback?code=abc&state={state3}"),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        assert!(body_text(resp).await.contains("登入成功"));
+        let settings = state.store.settings();
+        assert_eq!(settings.microsoft_refresh_token, "refresh-live-secret");
+        assert_eq!(settings.microsoft_account_email, "user@hotmail.com");
+        assert!(settings.credential_ready());
+        // settings.json at rest: no plain refresh token on Windows.
+        let on_disk = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(on_disk.contains("dpapi:"), "{on_disk}");
+            assert!(!on_disk.contains("refresh-live-secret"));
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .header("host", "localhost:8091")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let public_text = body_text(resp).await;
+        assert!(public_text.contains("\"microsoftConnected\":true"), "{public_text}");
+        assert!(!public_text.contains("refresh-live-secret"));
+        assert!(!public_text.contains("access-live"));
+
+        // 4) Replay of the same state/code is rejected.
+        let resp = callback(
+            app.clone(),
+            format!("/api/oauth/microsoft/callback?code=abc&state={state3}"),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+
+        // 5) Disconnect clears the grant locally.
+        let resp = post_json(&app, "/api/oauth/microsoft/disconnect", json!({})).await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(body["settings"]["microsoftConnected"], false);
+        assert!(body["message"].as_str().unwrap().contains("撤銷"));
+        assert!(state.store.settings().microsoft_refresh_token.is_empty());
+
+        std::env::remove_var(webmail_core::oauth::OAUTH_BASE_ENV);
     }
 
 }

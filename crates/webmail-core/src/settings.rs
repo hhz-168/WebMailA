@@ -42,6 +42,30 @@ pub struct AccountSettings {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// password | microsoftOAuth2. Personal Hotmail/Outlook.com accounts
+    /// require OAuth2; other providers keep password/app-password auth.
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    /// Microsoft Entra application (client) ID. Not a secret (public
+    /// client + PKCE, no client secret is ever stored).
+    #[serde(default)]
+    pub microsoft_client_id: String,
+    /// OAuth refresh token. Persisted in settings.json (DPAPI-encrypted
+    /// on Windows, see oauth::protect_secret); never returned by the API.
+    #[serde(default)]
+    pub microsoft_refresh_token: String,
+    #[serde(default)]
+    pub microsoft_access_token: String,
+    /// Access-token expiry, Unix seconds (0 = none/expired).
+    #[serde(default)]
+    pub microsoft_access_token_expires_at: i64,
+    /// Account email confirmed from the id_token at sign-in.
+    #[serde(default)]
+    pub microsoft_account_email: String,
+    /// Refresh token revoked/expired: UI must ask for a fresh Microsoft
+    /// sign-in instead of retrying mail operations.
+    #[serde(default)]
+    pub microsoft_needs_relogin: bool,
     pub imap_host: String,
     pub imap_port: u16,
     /// tls | starttls | none
@@ -72,8 +96,18 @@ pub struct AccountSettings {
 pub const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "name", "email", "username", "password", "imapHost", "imapPort",
     "imapSecurity", "imapFolder", "imapFolders", "syncLimit", "autoSync",
-    "smtpHost", "smtpPort", "smtpSecurity",
+    "smtpHost", "smtpPort", "smtpSecurity", "authMode", "microsoftClientId",
+    "microsoftRefreshToken", "microsoftAccessToken",
+    "microsoftAccessTokenExpiresAt", "microsoftAccountEmail",
+    "microsoftNeedsRelogin",
 ];
+
+pub const AUTH_MODE_PASSWORD: &str = "password";
+pub const AUTH_MODE_MICROSOFT_OAUTH2: &str = "microsoftOAuth2";
+
+fn default_auth_mode() -> String {
+    AUTH_MODE_PASSWORD.to_string()
+}
 
 impl Default for AccountSettings {
     fn default() -> Self {
@@ -82,6 +116,13 @@ impl Default for AccountSettings {
             email: ACCOUNT_EMAIL.to_string(),
             username: ACCOUNT_EMAIL.to_string(),
             password: String::new(),
+            auth_mode: default_auth_mode(),
+            microsoft_client_id: String::new(),
+            microsoft_refresh_token: String::new(),
+            microsoft_access_token: String::new(),
+            microsoft_access_token_expires_at: 0,
+            microsoft_account_email: String::new(),
+            microsoft_needs_relogin: false,
             imap_host: String::new(),
             imap_port: DEFAULT_IMAP_PORT,
             imap_security: "tls".to_string(),
@@ -104,6 +145,49 @@ impl AccountSettings {
 
     pub fn smtp_configured(&self) -> bool {
         !self.smtp_host.trim().is_empty() && !self.login_username().is_empty()
+    }
+
+    pub fn is_microsoft_oauth(&self) -> bool {
+        self.auth_mode == AUTH_MODE_MICROSOFT_OAUTH2
+    }
+
+    /// The single credential-readiness check for every mail path.
+    /// Password mode needs a stored password; Microsoft OAuth2 mode
+    /// needs a client ID plus a refresh token that has not been
+    /// revoked/expired.
+    pub fn credential_ready(&self) -> bool {
+        if self.is_microsoft_oauth() {
+            !self.microsoft_client_id.trim().is_empty()
+                && !self.microsoft_refresh_token.is_empty()
+                && !self.microsoft_needs_relogin
+        } else {
+            !self.password.is_empty()
+        }
+    }
+
+    /// User-facing reason credentials are not ready (empty when ready).
+    pub fn credential_missing_message(&self) -> String {
+        if self.credential_ready() {
+            return String::new();
+        }
+        if self.is_microsoft_oauth() {
+            if self.microsoft_needs_relogin {
+                crate::oauth::RELOGIN_MESSAGE.to_string()
+            } else if self.microsoft_client_id.trim().is_empty() {
+                "尚未填寫 Microsoft 應用程式（client）ID，請到「帳號與郵件伺服器」設定填寫後使用 Microsoft 帳號登入".to_string()
+            } else {
+                "尚未使用 Microsoft 帳號登入，請到「帳號與郵件伺服器」設定點「使用 Microsoft 帳號登入」".to_string()
+            }
+        } else {
+            "尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫".to_string()
+        }
+    }
+
+    pub fn clear_microsoft_tokens(&mut self) {
+        self.microsoft_refresh_token.clear();
+        self.microsoft_access_token.clear();
+        self.microsoft_access_token_expires_at = 0;
+        self.microsoft_account_email.clear();
     }
 
     /// Stable identity of the configured IMAP account. Email alone is not
@@ -171,6 +255,13 @@ impl AccountSettings {
         self.imap_host = self.imap_host.trim().to_string();
         self.imap_folder = self.imap_folder.trim().to_string();
         self.smtp_host = self.smtp_host.trim().to_string();
+        self.auth_mode = if self.auth_mode.trim() == AUTH_MODE_MICROSOFT_OAUTH2 {
+            AUTH_MODE_MICROSOFT_OAUTH2.to_string()
+        } else {
+            AUTH_MODE_PASSWORD.to_string()
+        };
+        self.microsoft_client_id = self.microsoft_client_id.trim().to_string();
+        self.microsoft_account_email = self.microsoft_account_email.trim().to_string();
         self.imap_security = normalize_security(&self.imap_security, "tls");
         self.smtp_security = normalize_security(&self.smtp_security, "tls");
         if self.imap_folder.is_empty() {
@@ -217,6 +308,21 @@ impl AccountSettings {
         if !is_valid_email_address(self.email.trim()) {
             return Err("請填寫有效的電子郵件地址".to_string());
         }
+        if !matches!(
+            self.auth_mode.as_str(),
+            AUTH_MODE_PASSWORD | AUTH_MODE_MICROSOFT_OAUTH2
+        ) {
+            return Err("登入方式無效".to_string());
+        }
+        if !self.microsoft_client_id.is_empty()
+            && (self.microsoft_client_id.len() > 128
+                || !self
+                    .microsoft_client_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
+            return Err("Microsoft 應用程式（client）ID 格式無效".to_string());
+        }
         if !matches!(self.imap_security.as_str(), "tls" | "starttls" | "none") {
             return Err("IMAP 加密方式無效".to_string());
         }
@@ -253,6 +359,19 @@ impl AccountSettings {
     /// security mode or a zero port is an error, not silently rewritten to
     /// tls/default (which would mask a client bug or a downgrade attempt).
     pub fn apply_update(&self, update: &SettingsUpdate) -> Result<Self, String> {
+        if let Some(mode) = &update.auth_mode {
+            if !matches!(mode.trim(), AUTH_MODE_PASSWORD | AUTH_MODE_MICROSOFT_OAUTH2) {
+                return Err(format!("登入方式無效：{mode}"));
+            }
+        }
+        if let Some(client_id) = &update.microsoft_client_id {
+            let client_id = client_id.trim();
+            if client_id.len() > 128
+                || !client_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err("Microsoft 應用程式（client）ID 格式無效".to_string());
+            }
+        }
         if let Some(security) = &update.imap_security {
             validate_security_raw(security, "IMAP")?;
         }
@@ -369,6 +488,23 @@ impl AccountSettings {
         }
         if let Some(v) = &update.smtp_security {
             next.smtp_security = v.clone();
+        }
+        if let Some(v) = &update.auth_mode {
+            next.auth_mode = v.trim().to_string();
+        }
+        if let Some(v) = &update.microsoft_client_id {
+            next.microsoft_client_id = v.trim().to_string();
+        }
+        // Tokens are bound to (client ID, account email). Changing either
+        // invalidates the stored grant: drop the tokens so mail paths
+        // ask for a fresh Microsoft sign-in instead of presenting a
+        // token issued for a different app/account.
+        let client_changed =
+            next.microsoft_client_id != self.microsoft_client_id.trim();
+        let email_changed = !next.email.trim().eq_ignore_ascii_case(self.email.trim());
+        if (client_changed || email_changed) && !next.microsoft_refresh_token.is_empty() {
+            next.clear_microsoft_tokens();
+            next.microsoft_needs_relogin = false;
         }
         Ok(next.normalized())
     }
@@ -489,6 +625,15 @@ pub struct PublicSettings {
     pub smtp_security: String,
     pub imap_configured: bool,
     pub smtp_configured: bool,
+    /// password | microsoftOAuth2
+    pub auth_mode: String,
+    pub microsoft_client_id: String,
+    /// True when a Microsoft refresh token is stored (never the token).
+    pub microsoft_connected: bool,
+    pub microsoft_account_email: String,
+    pub microsoft_access_token_expires_at: i64,
+    pub microsoft_needs_relogin: bool,
+    pub credential_ready: bool,
 }
 
 impl From<&AccountSettings> for PublicSettings {
@@ -510,6 +655,13 @@ impl From<&AccountSettings> for PublicSettings {
             smtp_security: s.smtp_security.clone(),
             imap_configured: s.imap_configured(),
             smtp_configured: s.smtp_configured(),
+            auth_mode: s.auth_mode.clone(),
+            microsoft_client_id: s.microsoft_client_id.clone(),
+            microsoft_connected: !s.microsoft_refresh_token.is_empty(),
+            microsoft_account_email: s.microsoft_account_email.clone(),
+            microsoft_access_token_expires_at: s.microsoft_access_token_expires_at,
+            microsoft_needs_relogin: s.microsoft_needs_relogin,
+            credential_ready: s.credential_ready(),
         }
     }
 }
@@ -540,6 +692,9 @@ pub struct SettingsUpdate {
     pub smtp_host: Option<String>,
     pub smtp_port: Option<u16>,
     pub smtp_security: Option<String>,
+    /// password | microsoftOAuth2
+    pub auth_mode: Option<String>,
+    pub microsoft_client_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -562,6 +717,13 @@ mod tests {
             smtp_host: "smtp.example.com".into(),
             smtp_port: 1587,
             smtp_security: "starttls".into(),
+            auth_mode: "password".into(),
+            microsoft_client_id: String::new(),
+            microsoft_refresh_token: String::new(),
+            microsoft_access_token: String::new(),
+            microsoft_access_token_expires_at: 0,
+            microsoft_account_email: String::new(),
+            microsoft_needs_relogin: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -673,4 +835,39 @@ mod tests {
         assert!(serde_json::from_str::<SettingsUpdate>(r#"{"imapHostt":"x"}"#).is_err());
     }
 
+    #[test]
+    fn oauth_credential_readiness_and_token_invalidation() {
+        let mut s = stored();
+        assert!(s.credential_ready(), "password mode with password");
+        s.auth_mode = "microsoftOAuth2".into();
+        assert!(!s.credential_ready(), "no client id / token yet");
+        assert!(s.credential_missing_message().contains("client"));
+        s.microsoft_client_id = "abc-123".into();
+        assert!(!s.credential_ready());
+        assert!(s.credential_missing_message().contains("使用 Microsoft 帳號登入"));
+        s.microsoft_refresh_token = "refresh".into();
+        assert!(s.credential_ready());
+        s.microsoft_needs_relogin = true;
+        assert!(!s.credential_ready());
+        assert!(s.credential_missing_message().contains("重新使用 Microsoft 帳號登入"));
+        s.microsoft_needs_relogin = false;
+        // Public view never carries tokens.
+        let public = serde_json::to_string(&PublicSettings::from(&s)).unwrap();
+        assert!(!public.contains("refresh"), "{public}");
+        assert!(public.contains("\"microsoftConnected\":true"));
+        // Changing client ID or email drops the stored grant.
+        let update: SettingsUpdate =
+            serde_json::from_str(r#"{"microsoftClientId":"other-456"}"#).unwrap();
+        let next = s.apply_update(&update).unwrap();
+        assert!(next.microsoft_refresh_token.is_empty());
+        let update: SettingsUpdate =
+            serde_json::from_str(r#"{"email":"new@example.com"}"#).unwrap();
+        assert!(s.apply_update(&update).unwrap().microsoft_refresh_token.is_empty());
+        // Unrelated update keeps the grant; bogus auth mode is an error.
+        let update: SettingsUpdate = serde_json::from_str(r#"{"name":"小明"}"#).unwrap();
+        assert_eq!(s.apply_update(&update).unwrap().microsoft_refresh_token, "refresh");
+        let update: SettingsUpdate =
+            serde_json::from_str(r#"{"authMode":"bogus"}"#).unwrap();
+        assert!(s.apply_update(&update).is_err());
+    }
 }

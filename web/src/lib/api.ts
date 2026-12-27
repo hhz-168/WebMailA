@@ -3,6 +3,7 @@ import type {
   BulkAction,
   BulkResult,
   DraftRequest,
+  EmailHtml,
   FolderOpResult,
   ForwardOriginalRequest,
   ImapFolderInfo,
@@ -340,6 +341,11 @@ export const api = {
     return res.text()
   },
 
+  /** Original HTML body (backfills + re-converts old mail on first view). */
+  emailHtml(emailId: string): Promise<EmailHtml> {
+    return request<EmailHtml>(`/api/emails/${encodeURIComponent(emailId)}/html`)
+  },
+
   /** Import one .eml file as a local-only inbox message. */
   async importEml(file: File): Promise<import('./types').ImportEmlResult> {
     const form = new FormData()
@@ -445,6 +451,22 @@ export const api = {
 
   testSettings(req: SettingsUpdate): Promise<SettingsTestResult> {
     return request<SettingsTestResult>('/api/settings/test', { method: 'POST', body: JSON.stringify(req) })
+  },
+
+  /** Save the form, then start Microsoft OAuth2 (PKCE); returns the
+   *  Microsoft authorize URL to open in the browser. */
+  microsoftOAuthStart(
+    req: SettingsUpdate
+  ): Promise<{ authorizeUrl: string; redirectUri: string }> {
+    return request('/api/oauth/microsoft/start', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    })
+  },
+
+  /** Clear locally stored Microsoft tokens. */
+  microsoftOAuthDisconnect(): Promise<{ settings: SettingsPublic; message: string }> {
+    return request('/api/oauth/microsoft/disconnect', { method: 'POST' })
   },
 
   sync(): Promise<SyncReport> {

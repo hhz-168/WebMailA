@@ -8,12 +8,13 @@ description = "WebMailA 共用核心：Markdown 郵件庫、執行緒彙整、�
 [dependencies]
 chrono.workspace = true
 hex.workspace = true
-html2md.workspace = true
 imap.workspace = true
 jsonwebtoken.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true
+percent-encoding.workspace = true
 pulldown-cmark.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

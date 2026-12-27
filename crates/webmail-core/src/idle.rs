@@ -437,8 +437,8 @@ impl SyncCoordinator {
         if !settings.imap_configured() {
             return Err("未設定：尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫".to_string());
         }
-        if settings.password.is_empty() {
-            return Err("未設定：尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫".to_string());
+        if !settings.credential_ready() {
+            return Err(format!("未設定：{}", settings.credential_missing_message()));
         }
         let result = self.run_sync_locked(store, &settings, None);
         if let Ok(report) = &result {
@@ -513,10 +513,10 @@ impl SyncCoordinator {
         for folder in &targets {
             self.set_folder_state(folder, "syncing");
         }
-        let result = match only {
+        let result = catch_sync_panic(|| match only {
             Some(folders) => sync_folders(store, settings, Some(folders)),
             None => sync_mailbox(store, settings),
-        };
+        });
         match &result {
             Ok(report) => {
                 self.record_report(report);
@@ -562,6 +562,9 @@ struct WatchKey {
     folders: Vec<String>,
     username: String,
     password: String,
+    auth_mode: String,
+    microsoft_client_id: String,
+    credential_ready: bool,
     sync_limit: u32,
 }
 
@@ -575,6 +578,8 @@ impl std::fmt::Debug for WatchKey {
             .field("folders", &self.folders)
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field("auth_mode", &self.auth_mode)
+            .field("credential_ready", &self.credential_ready)
             .field("sync_limit", &self.sync_limit)
             .finish()
     }
@@ -590,6 +595,9 @@ impl From<&AccountSettings> for WatchKey {
             folders: s.sync_folders(),
             username: s.login_username(),
             password: s.password.clone(),
+            auth_mode: s.auth_mode.clone(),
+            microsoft_client_id: s.microsoft_client_id.clone(),
+            credential_ready: s.credential_ready(),
             sync_limit: s.sync_limit,
         }
     }
@@ -602,6 +610,22 @@ impl From<&AccountSettings> for WatchKey {
 /// vault after the user already switched accounts.
 fn settings_still_current(session_settings: &AccountSettings, store: &Store) -> bool {
     WatchKey::from(session_settings) == WatchKey::from(&store.settings())
+}
+
+/// Run a sync/session step converting a panic into a plain error.
+/// A panic in mail parsing (e.g. a slicing bug on attacker-controlled
+/// HTML) must not kill the watcher thread or wedge the status at
+/// "syncing" forever: callers record the error, mark backoff and the
+/// normal retry machinery takes over. The panic payload is not
+/// surfaced (it may embed mail content); the panic hook still logs it.
+fn catch_sync_panic<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(step)) {
+        Ok(result) => result,
+        Err(_) => Err(
+            "同步時發生內部錯誤（已攔截），將自動重試；若持續發生請重新啟動 WebMailA 並查看日誌"
+                .to_string(),
+        ),
+    }
 }
 
 fn next_backoff(current: Duration) -> Duration {
@@ -644,7 +668,7 @@ fn supervisor_loop(coordinator: &Arc<SyncCoordinator>, store: &Arc<Store>) {
             current = Some((key.clone(), generation));
             let epoch = coordinator.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             let enabled =
-                settings.auto_sync && settings.imap_configured() && !settings.password.is_empty();
+                settings.auto_sync && settings.imap_configured() && settings.credential_ready();
             coordinator.set_overall(enabled, if enabled { "connecting" } else { "disabled" }, &key.folders);
             if enabled {
                 let (idle_folders, poll_folders) = split_watch_folders(&key.folders);
@@ -745,7 +769,9 @@ fn idle_folder_loop(coordinator: &SyncCoordinator, store: &Store, folder: &str, 
         }
         let settings = store.settings();
         coordinator.set_folder_state(folder, "connecting");
-        match run_idle_session(coordinator, store, &settings, folder, epoch, &mut backoff) {
+        match catch_sync_panic(|| {
+            run_idle_session(coordinator, store, &settings, folder, epoch, &mut backoff)
+        }) {
             Ok(()) => return, // epoch changed
             Err(message) if idle_error_is_folder_list_notice_for(&message, Some(folder)) => {
                 // Folder created/renamed/deleted somewhere: the wait was
@@ -1124,6 +1150,21 @@ mod tests {
         changed.imap_folders = vec!["INBOX".to_string(), "Sent Items".to_string()];
         assert_ne!(base_key, WatchKey::from(&changed));
 
+        // OAuth token rotation must not drop IDLE connections, but
+        // losing the grant (disconnect/relogin) must.
+        let mut oauth = base.clone();
+        oauth.auth_mode = "microsoftOAuth2".to_string();
+        oauth.microsoft_client_id = "client-1".to_string();
+        oauth.microsoft_refresh_token = "refresh-1".to_string();
+        let oauth_key = WatchKey::from(&oauth);
+        let mut rotated = oauth.clone();
+        rotated.microsoft_refresh_token = "refresh-2".to_string();
+        rotated.microsoft_access_token = "access-2".to_string();
+        assert_eq!(oauth_key, WatchKey::from(&rotated));
+        let mut revoked = oauth.clone();
+        revoked.microsoft_needs_relogin = true;
+        assert_ne!(oauth_key, WatchKey::from(&revoked));
+
         // Display-name-only changes must not drop IDLE connections.
         let mut changed = base.clone();
         changed.name = "New Name".to_string();
@@ -1176,6 +1217,32 @@ mod tests {
         assert_eq!(status.folders.len(), 2);
         assert_eq!(status.folders[0].state, "idle");
         assert_eq!(status.folders[0].mode, "idle");
+    }
+
+    #[test]
+    fn sync_panic_becomes_retryable_error_not_wedged_syncing() {
+        // A panicking sync step surfaces as Err (recorded + backoff by
+        // run_sync_locked / idle_folder_loop), never as a dead thread
+        // or a status stuck at "syncing".
+        let result: Result<(), String> = catch_sync_panic(|| panic!("boom"));
+        let message = result.unwrap_err();
+        assert!(message.contains("內部錯誤"), "{message}");
+        // Normal results pass through untouched.
+        assert_eq!(catch_sync_panic(|| Ok(42)), Ok(42));
+        assert_eq!(
+            catch_sync_panic(|| Err::<(), _>("nope".to_string())),
+            Err("nope".to_string())
+        );
+        // The coordinator state machine leaves "syncing" on error.
+        let coordinator = SyncCoordinator::new();
+        coordinator.set_overall(true, "connecting", &["INBOX".to_string()]);
+        coordinator.set_folder_state("INBOX", "syncing");
+        coordinator.record_error(Some("INBOX"), &message);
+        coordinator.set_folder_state("INBOX", "backoff");
+        let status = coordinator.status();
+        assert_eq!(status.folders[0].state, "backoff");
+        assert_eq!(status.state, "backoff");
+        assert!(status.last_error.is_some());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use imap::{ClientBuilder, ConnectionMode, TlsKind};
 use lettre::message::header::{ContentTransferEncoding, ContentType};
 use lettre::message::Body as LettreBody;
 use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Message, SmtpTransport, Transport};
 use mail_parser::{AddressList, MessageParser, PartKind};
 use pulldown_cmark::{html, Options, Parser};
@@ -33,6 +33,9 @@ pub struct IncomingAttachment {
     pub name: String,
     pub mime: String,
     pub bytes: Vec<u8>,
+    /// MIME Content-ID (without angle brackets) for inline parts
+    /// referenced as `cid:` from the HTML body.
+    pub content_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +65,10 @@ pub struct IncomingMessage {
     /// Thunderbird $labelN, foreign keywords kept for reference).
     pub keywords: Vec<String>,
     pub body_md: String,
+    /// Original HTML body (capped), stored beside the vault `.md`
+    /// for the original-HTML reader view. `None` for plain-text
+    /// mail or HTML beyond the storage cap.
+    pub body_html: Option<String>,
     pub attachments: Vec<IncomingAttachment>,
     /// IMAP UID / UIDVALIDITY on the source server (for incremental sync and for
     /// re-fetching the original .eml later).
@@ -94,6 +101,9 @@ pub(crate) const MAX_ATTACHMENTS_PER_MESSAGE: usize = 100;
 pub(crate) const MAX_ATTACHMENT_TOTAL_BYTES: usize = 50 * 1024 * 1024;
 pub(crate) const MAX_RAW_BYTES_FOR_ATTACHMENTS: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_BODY_CHARS: usize = 1_000_000;
+/// Original-HTML sidecar storage cap; larger HTML still converts
+/// to Markdown but is not kept for the HTML view.
+pub(crate) const MAX_HTML_STORAGE_BYTES: usize = 2_000_000;
 
 pub(crate) fn truncate_chars(value: String, max: usize) -> String {
     if value.chars().count() <= max {
@@ -269,9 +279,23 @@ fn connect_imap_with_timeout(
         .set_read_timeout(Some(read_timeout))
         .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
     let client = imap::Client::new(Box::new(stream) as imap::Connection);
-    client
-        .login(&username, &settings.password)
-        .map_err(|(e, _)| format!("IMAP 登入失敗（{username}）：{e}。{IMAP_TIMEOUT_NOTE}"))
+    if settings.is_microsoft_oauth() {
+        // Personal Hotmail/Outlook.com: XOAUTH2 only. The access token
+        // is resolved centrally (cache + single-flight refresh +
+        // rotation persistence); refresh failure already carries the
+        // "sign in with Microsoft again" message.
+        let access_token = crate::oauth::ensure_access_token(settings)?;
+        let authenticator = crate::oauth::Xoauth2Authenticator::new(&username, &access_token);
+        client.authenticate("XOAUTH2", &authenticator).map_err(|(e, _)| {
+            format!(
+                "IMAP Microsoft OAuth2 登入失敗（{username}）：{e}。請確認 Outlook.com 已開啟 IMAP 存取，且授權未被撤銷；若持續失敗，請重新使用 Microsoft 帳號登入"
+            )
+        })
+    } else {
+        client
+            .login(&username, &settings.password)
+            .map_err(|(e, _)| format!("IMAP 登入失敗（{username}）：{e}。{IMAP_TIMEOUT_NOTE}"))
+    }
 }
 
 /// Connect and log into the configured IMAP server, reporting mailbox size.
@@ -1278,8 +1302,15 @@ fn sync_one_folder(
             }
         };
         if let Some(fetches) = fetches {
+            eprintln!(
+                "[webmaila] sync {folder}: exists={exists} fetch_from={fetch_from:?} downloading"
+            );
             match fetches {
                 Ok(fetches) => {
+                    eprintln!(
+                        "[webmaila] sync {folder}: downloaded {} messages, parsing",
+                        fetches.len()
+                    );
                     let mut incoming: Vec<IncomingMessage> = Vec::new();
                     for fetch in fetches.iter() {
                         let uid = fetch.uid;
@@ -1317,7 +1348,8 @@ fn sync_one_folder(
                             .collect();
                         let internal_date =
                             fetch.internal_date().map(|d| d.with_timezone(&Utc));
-                        match parse_fetched_message(
+                        let parse_started = std::time::Instant::now();
+                        let parsed = parse_fetched_message(
                             raw,
                             folder,
                             local_folder,
@@ -1327,7 +1359,15 @@ fn sync_one_folder(
                             internal_date,
                             uid,
                             uid_validity,
-                        ) {
+                        );
+                        if parse_started.elapsed() > std::time::Duration::from_secs(2) {
+                            eprintln!(
+                                "[webmaila] sync {folder}: slow parse uid={uid:?} raw={} bytes in {:?}",
+                                raw.len(),
+                                parse_started.elapsed()
+                            );
+                        }
+                        match parsed {
                             Some(mut msg) => {
                                 report.fetched += 1;
                                 if !state.account.is_empty() {
@@ -2691,6 +2731,10 @@ pub fn parse_fetched_message(
         .text_bodies()
         .map(|c| c.into_owned())
         .find(|s| !s.trim().is_empty() && !s.contains("BEGIN:VCALENDAR"));
+    let body_html = html_text
+        .as_ref()
+        .filter(|h| h.len() <= MAX_HTML_STORAGE_BYTES)
+        .cloned();
     let body_md = truncate_chars(match (html_text, plain_text) {
         (Some(html), Some(plain)) => {
             let converted = html_to_markdown(&html);
@@ -2794,7 +2838,11 @@ pub fn parse_fetched_message(
         // Zero-byte attachments are real attachments; keep them.
         let bytes = part.decoded().to_vec();
         attachment_total += bytes.len();
-        attachments.push(IncomingAttachment { name, mime, bytes });
+        let content_id = part
+            .content_id()
+            .map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').trim().to_string())
+            .filter(|c| !c.is_empty() && c.chars().count() <= 512);
+        attachments.push(IncomingAttachment { name, mime, bytes, content_id });
     }
 
     if let Some(bytes) = calendar_bytes {
@@ -2811,6 +2859,7 @@ pub fn parse_fetched_message(
                 name: "invite.ics".to_string(),
                 mime: "text/calendar".to_string(),
                 bytes,
+                content_id: None,
             });
         }
     }
@@ -2836,6 +2885,7 @@ pub fn parse_fetched_message(
             .map(|k| truncate_chars(k, 255))
             .collect(),
         body_md,
+        body_html,
         attachments,
         imap_uid,
         uid_validity,
@@ -3424,10 +3474,8 @@ pub fn fetch_raw_eml(settings: &AccountSettings, email: &Email) -> Result<RawEml
             "尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫，才能從伺服器重抓原始郵件。".to_string(),
         ));
     }
-    if settings.password.is_empty() {
-        return Err(RawEmlError::Invalid(
-            "尚未設定信箱密碼（或應用程式密碼），請先到「帳號與 IMAP/SMTP 設定」填寫。".to_string(),
-        ));
+    if !settings.credential_ready() {
+        return Err(RawEmlError::Invalid(settings.credential_missing_message()));
     }
 
     let configured_folder = if settings.imap_folder.trim().is_empty() {
@@ -3606,7 +3654,15 @@ fn build_smtp_transport(settings: &AccountSettings) -> Result<SmtpTransport, Str
     };
     builder = builder.port(settings.smtp_port).timeout(Some(Duration::from_secs(30)));
     let username = settings.login_username();
-    if !username.is_empty() && !settings.password.is_empty() {
+    if settings.is_microsoft_oauth() {
+        // SMTP AUTH XOAUTH2 with the centrally resolved access token.
+        // No silent unauthenticated fallback in OAuth mode: Outlook.com
+        // would reject it anyway, and the user needs the relogin hint.
+        let access_token = crate::oauth::ensure_access_token(settings)?;
+        builder = builder
+            .credentials(Credentials::new(username, access_token))
+            .authentication(vec![Mechanism::Xoauth2]);
+    } else if !username.is_empty() && !settings.password.is_empty() {
         builder = builder.credentials(Credentials::new(username, settings.password.clone()));
     }
     Ok(builder.build())
@@ -3616,7 +3672,7 @@ fn build_smtp_transport(settings: &AccountSettings) -> Result<SmtpTransport, Str
 pub fn test_smtp(settings: &AccountSettings) -> Result<String, String> {
     let transport = build_smtp_transport(settings)?;
     match transport.test_connection() {
-        Ok(true) => Ok(if settings.password.is_empty() {
+        Ok(true) => Ok(if !settings.credential_ready() && !settings.is_microsoft_oauth() {
             format!(
                 "SMTP 連線成功（未提供密碼，未認證）（{}:{}）",
                 settings.smtp_host.trim(),
@@ -4225,7 +4281,8 @@ JVBERi0xLjQ=\r\n\
             imap_uid: Some(10), uid_validity: Some(7),
             imap_folder: Some("INBOX".into()), imap_locations: locations,
             account_key: None, remote_deleted: false, raw_sha256: None,
-            raw_size: None, calendar: None, auth: None, body_md: "hi".into(), body_loaded: true,
+            raw_size: None, calendar: None, auth: None, body_md: "hi".into(), has_html: false,
+            body_loaded: true,
         };
         for target in ["[Gmail]/Trash", "Archive", "Junk Mail", "[Gmail]/All Mail"] {
             let email = email_with(vec![loc("INBOX", 10), loc(target, 3), loc("專案", 5)]);
@@ -4355,6 +4412,7 @@ JVBERi0xLjQ=\r\n\
             imap_locations: vec![], account_key: None, remote_deleted: false,
             raw_sha256: None, raw_size: None, calendar: None, auth: None,
             body_md: "hi".into(),
+            has_html: false,
             body_loaded: true,
         };
         let err = send_via_smtp(&settings, &email, None, &[]).unwrap_err();
@@ -4659,6 +4717,154 @@ JVBERi0xLjQ=\r\n\
         assert!(state.folders.is_empty());
         let state = load_sync_state(&store, "acct-b");
         assert_eq!(state.folders["INBOX"].last_uid, 42);
+    }
+
+    fn oauth_mail_settings() -> AccountSettings {
+        let mut s = AccountSettings::default();
+        s.email = "user@hotmail.com".into();
+        s.username = "user@hotmail.com".into();
+        s.auth_mode = "microsoftOAuth2".into();
+        s.microsoft_client_id = "client-123".into();
+        s.microsoft_refresh_token = "refresh-1".into();
+        s.microsoft_access_token = "access-xyz".into();
+        s.microsoft_access_token_expires_at = chrono::Utc::now().timestamp() + 3600;
+        s
+    }
+
+    #[test]
+    fn imap_xoauth2_authenticate_payload() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            writer.write_all(b"* OK fake IMAP ready\r\n").unwrap();
+            let mut seen_payload = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim().to_string();
+                let mut parts = trimmed.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("a").to_string();
+                let rest = parts.next().unwrap_or("").to_ascii_uppercase();
+                if rest.starts_with("AUTHENTICATE XOAUTH2") {
+                    writer.write_all(b"+ \r\n").unwrap();
+                    let mut payload = String::new();
+                    reader.read_line(&mut payload).unwrap();
+                    seen_payload = payload.trim().to_string();
+                    writer
+                        .write_all(format!("{tag} OK authenticated\r\n").as_bytes())
+                        .unwrap();
+                } else if rest.starts_with("SELECT") || rest.starts_with("EXAMINE") {
+                    writer
+                        .write_all(
+                            format!(
+                                "* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] selected\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                } else if rest.starts_with("LOGOUT") {
+                    writer
+                        .write_all(format!("* BYE bye\r\n{tag} OK logout\r\n").as_bytes())
+                        .unwrap();
+                    break;
+                } else if rest.starts_with("CAPABILITY") {
+                    writer
+                        .write_all(
+                            format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n{tag} OK done\r\n")
+                                .as_bytes(),
+                        )
+                        .unwrap();
+                } else {
+                    writer.write_all(format!("{tag} OK done\r\n").as_bytes()).unwrap();
+                }
+            }
+            seen_payload
+        });
+        let mut settings = oauth_mail_settings();
+        settings.imap_host = "127.0.0.1".into();
+        settings.imap_port = port;
+        settings.imap_security = "none".into();
+        let message = test_imap(&settings).expect("XOAUTH2 IMAP login");
+        assert!(message.contains("共 3 封"), "{message}");
+        let payload_b64 = handle.join().unwrap();
+        // base64 of user=user@hotmail.com\x01auth=Bearer access-xyz\x01\x01
+        let decoded = crate::oauth::xoauth2_payload("user@hotmail.com", "access-xyz");
+        assert_eq!(
+            payload_b64,
+            // encode via the same alphabet the crate uses on the wire
+            {
+                const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                let mut out = String::new();
+                for chunk in decoded.chunks(3) {
+                    let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                    let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                    out.push(A[(n >> 18) as usize & 63] as char);
+                    out.push(A[(n >> 12) as usize & 63] as char);
+                    out.push(if chunk.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+                    out.push(if chunk.len() > 2 { A[n as usize & 63] as char } else { '=' });
+                }
+                out
+            }
+        );
+    }
+
+    #[test]
+    fn smtp_xoauth2_auth_mechanism() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            writer.write_all(b"220 fake ESMTP\r\n").unwrap();
+            let mut log = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim().to_string();
+                log.push(trimmed.clone());
+                let upper = trimmed.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    writer
+                        .write_all(b"250-fake\r\n250 AUTH XOAUTH2 PLAIN LOGIN\r\n")
+                        .unwrap();
+                } else if upper.starts_with("AUTH XOAUTH2") {
+                    writer.write_all(b"235 authenticated\r\n").unwrap();
+                } else if upper.starts_with("QUIT") {
+                    writer.write_all(b"221 bye\r\n").unwrap();
+                    break;
+                } else {
+                    writer.write_all(b"250 OK\r\n").unwrap();
+                }
+            }
+            log
+        });
+        let mut settings = oauth_mail_settings();
+        settings.smtp_host = "127.0.0.1".into();
+        settings.smtp_port = port;
+        settings.smtp_security = "none".into();
+        let message = test_smtp(&settings).expect("XOAUTH2 SMTP auth");
+        assert!(message.contains("認證成功"), "{message}");
+        let log = handle.join().unwrap();
+        let auth_line = log
+            .iter()
+            .find(|l| l.to_ascii_uppercase().starts_with("AUTH XOAUTH2"))
+            .expect("AUTH XOAUTH2 sent");
+        assert!(
+            auth_line.len() > "AUTH XOAUTH2 ".len(),
+            "initial response present: {auth_line}"
+        );
     }
 
 }
