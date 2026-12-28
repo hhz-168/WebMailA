@@ -11,6 +11,7 @@ license = "MIT"
 anyhow = "1"
 axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
 hex = "0.4"
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
 jsonwebtoken = "9"

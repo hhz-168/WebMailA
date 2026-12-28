@@ -9,9 +9,33 @@ describe('countRemoteImages', () => {
       )
     ).toBe(2)
   })
+  it('counts background attributes and CSS url() references', () => {
+    expect(
+      countRemoteImages(
+        '<td background="https://a.example/bg.jpg"></td>' +
+          '<div style="background:url(https://b.example/x.png)"></div>'
+      )
+    ).toBe(2)
+  })
+  it('counts unquoted, srcset, data-src, picture, poster and svg image forms', () => {
+    // Every form buildHtmlSrcdoc blocks must be counted, or the
+    // placeholder shows with no banner button to load it.
+    expect(countRemoteImages('<img src=https://a.example/u.png>')).toBe(1)
+    expect(countRemoteImages('<td background=https://a.example/bg.jpg>')).toBe(1)
+    expect(countRemoteImages('<img srcset="https://a.example/a.png 1x">')).toBe(1)
+    expect(countRemoteImages('<img data-src="https://a.example/lazy.png" src="data:,">')).toBe(1)
+    expect(
+      countRemoteImages('<picture><source srcset="https://a.example/a.webp"><img></picture>')
+    ).toBe(1)
+    expect(countRemoteImages('<video poster="https://a.example/p.jpg"></video>')).toBe(1)
+    expect(countRemoteImages('<svg><image href="https://a.example/s.png"/></svg>')).toBe(1)
+    expect(countRemoteImages('<img src="cid:logo@bank">')).toBe(0)
+  })
 })
 
 // DOMParser needs a DOM; skipped in plain node vitest like markdown.test.
+// The same cases are exercised in a real Chrome via
+// ~/workspace/webmaila-verify/probe-htmlview.mjs.
 describe.skipIf(typeof document === 'undefined')('buildHtmlSrcdoc (DOM)', () => {
   const opts = {
     emailId: 'm-1',
@@ -34,6 +58,78 @@ describe.skipIf(typeof document === 'undefined')('buildHtmlSrcdoc (DOM)', () => 
     expect(out).toContain('data-remote-src="https://cdn.example/banner.png"')
     expect(out).toContain('target="_blank"')
     expect(out).not.toContain('javascript:')
+  })
+  it('unwraps a body-wrapping form instead of blanking the mail', () => {
+    const out = buildHtmlSrcdoc(
+      '<body><form name="form1"><table><tr><td>通知內容</td></tr></table></form></body>',
+      opts
+    )
+    expect(out).toContain('通知內容')
+    expect(out).not.toContain('<form')
+  })
+  it('keeps form-control values as text, hidden/password stay hidden', () => {
+    const out = buildHtmlSrcdoc(
+      '<form><input value="12345"><input type="hidden" value="SECRET">' +
+        '<input type="password" value="hunter2"><button>確認付款</button>' +
+        '<select><option>甲</option><option selected>乙</option></select>' +
+        '<textarea>文字區域</textarea></form>',
+      opts
+    )
+    expect(out).toContain('12345')
+    expect(out).toContain('確認付款')
+    expect(out).toContain('乙')
+    expect(out).toContain('文字區域')
+    expect(out).not.toContain('SECRET')
+    expect(out).not.toContain('hunter2')
+    expect(out).not.toContain('<input')
+    expect(out).not.toContain('<button')
+    expect(out).not.toContain('<select')
+    expect(out).not.toContain('<textarea')
+  })
+  it('keeps fallback content and blocks every remote-media form', () => {
+    const out = buildHtmlSrcdoc(
+      '<template><p>TEMPLATE內容</p></template><noscript><p>NOSCRIPT內容</p></noscript>' +
+        '<iframe src="https://e.example/f">IFRAME備援</iframe><object>OBJECT備援</object>' +
+        '<picture><source srcset="https://e.example/a.webp"><img alt="圖"></picture>' +
+        '<video src="https://e.example/v.mp4" poster="https://e.example/p.jpg">VIDEO備援</video>' +
+        '<svg><image href="https://e.example/s.png"/></svg>' +
+        '<map><area alt="區域" href="javascript:alert(1)"></map>',
+      opts
+    )
+    for (const want of ['TEMPLATE內容', 'NOSCRIPT內容', 'IFRAME備援', 'OBJECT備援', 'VIDEO備援']) {
+      expect(out).toContain(want)
+    }
+    expect(out).not.toContain('https://e.example/a.webp"')
+    expect(out).not.toContain('src="https://e.example/v.mp4"')
+    expect(out).not.toContain('poster="https://e.example/p.jpg"')
+    expect(out).not.toContain('href="https://e.example/s.png"')
+    expect(out).not.toContain('javascript:')
+    expect(out).not.toContain('<iframe')
+  })
+  it('frameset, srcset-only, data-src, cid background and body-hiding CSS', () => {
+    const frames = buildHtmlSrcdoc(
+      '<frameset><frame src="https://e.example/f.html"></frameset>',
+      opts
+    )
+    expect(frames).not.toContain('<frame')
+    expect(frames).toContain('框架內容未載入')
+    const srcset = buildHtmlSrcdoc('<img srcset="https://e.example/a.png 1x" alt="圖">', {
+      ...opts,
+      loadRemoteImages: true
+    })
+    expect(srcset).toContain('src="https://e.example/a.png"')
+    const lazy = buildHtmlSrcdoc(
+      '<img data-src="https://e.example/lazy.png" src="data:image/gif;base64,R0lGOD" alt="圖">',
+      opts
+    )
+    expect(lazy).toContain('data-remote-src="https://e.example/lazy.png"')
+    const bg = buildHtmlSrcdoc(
+      '<table><tr><td background="cid:logo@bank">格</td></tr></table>',
+      opts
+    )
+    expect(bg).toContain('/api/emails/m-1/attachments/att-1')
+    const hidden = buildHtmlSrcdoc('<style>body{display:none}</style><p>內容</p>', opts)
+    expect(hidden).toContain('display:block !important')
   })
   it('keeps remote images after opt-in', () => {
     const out = buildHtmlSrcdoc('<img src="https://cdn.example/banner.png">', {

@@ -6090,8 +6090,20 @@ pub(crate) fn rewrite_cid_refs(body: &str, email_id: &str, cid_map: &[(String, S
     while i < body.len() {
         if lower[i..].starts_with("](cid:") {
             if let Some(close) = body[i + 6..].find(')') {
-                let cid = body[i + 6..i + 6 + close].trim().trim_start_matches('<').trim_end_matches('>');
-                if let Some((_, att_id)) = cid_map.iter().find(|(c, _)| c.eq_ignore_ascii_case(cid)) {
+                let cid_raw = body[i + 6..i + 6 + close].trim();
+                // The converter percent-encodes spaces/parens in
+                // Markdown URLs; Content-IDs may contain them raw.
+                let cid = percent_encoding::percent_decode_str(cid_raw)
+                    .decode_utf8_lossy()
+                    .trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .trim()
+                    .to_string();
+                if let Some((_, att_id)) = cid_map
+                    .iter()
+                    .find(|(c, _)| c.trim().trim_start_matches('<').trim_end_matches('>').eq_ignore_ascii_case(&cid))
+                {
                     out.push_str(&format!("](/api/emails/{email_id}/attachments/{att_id})"));
                     i += 6 + close + 1;
                     continue;

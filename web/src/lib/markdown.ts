@@ -148,7 +148,7 @@ export function renderMarkdown(
     a.removeAttribute('target')
     a.setAttribute('rel', 'noopener noreferrer')
     const href = a.getAttribute('href') ?? ''
-    if (!/^(https?:|mailto:)/i.test(href)) {
+    if (!/^(https?:|mailto:|tel:|sms:)/i.test(href)) {
       // Keep in-page anchors, neutralize javascript: and other unknown schemes.
       if (!href.startsWith('#')) a.removeAttribute('href')
     }

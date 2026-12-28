@@ -7,6 +7,7 @@ description = "WebMailA 共用核心：Markdown 郵件庫、執行緒彙整、�
 
 [dependencies]
 chrono.workspace = true
+encoding_rs.workspace = true
 hex.workspace = true
 imap.workspace = true
 jsonwebtoken.workspace = true

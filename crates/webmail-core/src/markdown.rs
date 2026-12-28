@@ -71,7 +71,16 @@ impl HtmlNode {
         }
         if let Some(style) = self.attr("style") {
             let compact: String = style.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-            if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            if compact.contains("display:none")
+                || compact.contains("visibility:hidden")
+                || compact.contains("mso-hide:all")
+                || compact.contains("opacity:0;")
+                || compact.ends_with("opacity:0")
+                || compact.contains("font-size:0;")
+                || compact.ends_with("font-size:0")
+                || compact.contains("font-size:0px")
+                || compact.contains("color:transparent")
+            {
                 return true;
             }
         }
@@ -83,10 +92,105 @@ const VOID_TAGS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
     "source", "track", "wbr",
 ];
+/// Elements whose subtree never carries readable mail content.
+/// Content-bearing fallbacks (noscript/template/textarea/select/
+/// svg/math/iframe/object/canvas) are NOT here: like the <form>
+/// blank-mail bug, dropping the element dropped the message text
+/// inside it. They render their children/text instead (see
+/// render_block / render_inline). `head` stays: a closed head is
+/// metadata; strip_non_content_html rescues body content that
+/// malformed mail parked inside an unclosed/misnested head.
 const SKIP_TAGS: &[&str] = &[
-    "script", "style", "head", "title", "noscript", "svg", "math", "template", "select",
-    "textarea", "iframe", "object", "embed", "link", "meta", "base", "input",
+    "script", "style", "head", "link", "meta", "base", "embed",
 ];
+
+/// Named entities mail actually uses (quotes, currency, symbols).
+/// Unknown names stay literal rather than vanishing.
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" | "#39" => '\'',
+        "nbsp" => ' ',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "hellip" => '…',
+        "mdash" => '—',
+        "ndash" => '–',
+        "laquo" => '«',
+        "raquo" => '»',
+        "middot" => '·',
+        "bull" => '•',
+        "rsquo" => '’',
+        "lsquo" => '‘',
+        "rdquo" => '”',
+        "ldquo" => '“',
+        "sbquo" => '‚',
+        "bdquo" => '„',
+        "prime" => '′',
+        "Prime" => '″',
+        "deg" => '°',
+        "plusmn" => '±',
+        "times" => '×',
+        "divide" => '÷',
+        "euro" => '€',
+        "pound" => '£',
+        "yen" => '¥',
+        "cent" => '¢',
+        "curren" => '¤',
+        "sect" => '§',
+        "para" => '¶',
+        "micro" => 'µ',
+        "iexcl" => '¡',
+        "iquest" => '¿',
+        "szlig" => 'ß',
+        "agrave" => 'à',
+        "aacute" => 'á',
+        "eacute" => 'é',
+        "egrave" => 'è',
+        "ccedil" => 'ç',
+        "ntilde" => 'ñ',
+        "uuml" => 'ü',
+        "ouml" => 'ö',
+        "auml" => 'ä',
+        "sup1" => '¹',
+        "sup2" => '²',
+        "sup3" => '³',
+        "frac12" => '½',
+        "frac14" => '¼',
+        "frac34" => '¾',
+        "ordf" => 'ª',
+        "ordm" => 'º',
+        "dagger" => '†',
+        "Dagger" => '‡',
+        "permil" => '‰',
+        "lsaquo" => '‹',
+        "rsaquo" => '›',
+        "larr" => '←',
+        "rarr" => '→',
+        "uarr" => '↑',
+        "darr" => '↓',
+        "harr" => '↔',
+        "minus" => '−',
+        "lowast" => '∗',
+        "radic" => '√',
+        "infin" => '∞',
+        "ne" => '≠',
+        "le" => '≤',
+        "ge" => '≥',
+        "asymp" => '≈',
+        "check" => '✓',
+        "cross" => '✗',
+        "star" => '★',
+        "heart" => '♥',
+        "phone" => '☎',
+        "envelope" => '✉',
+        _ => return None,
+    })
+}
 
 fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
@@ -101,22 +205,7 @@ fn decode_entities(s: &str) -> String {
             if let Some(semi) = bytes[i..window_end].iter().position(|&b| b == b';') {
                 let entity = &s[i + 1..i + semi];
                 let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" | "#39" => Some('\''),
-                    "nbsp" => Some(' '),
-                    "copy" => Some('©'),
-                    "reg" => Some('®'),
-                    "trade" => Some('™'),
-                    "hellip" => Some('…'),
-                    "mdash" => Some('—'),
-                    "ndash" => Some('–'),
-                    "laquo" => Some('«'),
-                    "raquo" => Some('»'),
-                    "middot" => Some('·'),
-                    "bull" => Some('•'),
+                    _ if named_entity(entity).is_some() => named_entity(entity),
                     _ => entity
                         .strip_prefix("#x")
                         .or_else(|| entity.strip_prefix("#X"))
@@ -130,6 +219,27 @@ fn decode_entities(s: &str) -> String {
                     continue;
                 }
             }
+        }
+        // Legacy entities without ';' (&amp &nbsp &copy followed by
+        // space/punctuation/end) are common in old bank mail.
+        if bytes[i] == b'&' {
+        let rest = &s[i + 1..];
+        let mut legacy: Option<(&str, char)> = None;
+        for name in ["nbsp", "quot", "copy", "amp", "lt", "gt"] {
+            if let Some(after) = rest.strip_prefix(name) {
+                if after.is_empty()
+                    || after.starts_with(|c: char| c.is_whitespace() || !c.is_ascii_alphanumeric())
+                {
+                    legacy = named_entity(name).map(|ch| (name, ch));
+                    break;
+                }
+            }
+        }
+        if let Some((name, ch)) = legacy {
+            out.push(ch);
+            i += 1 + name.len();
+            continue;
+        }
         }
         let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         out.push_str(&s[i..i + ch_len]);
@@ -184,7 +294,9 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
         if matches!(
             name.as_str(),
             "href" | "src" | "alt" | "title" | "colspan" | "rowspan" | "width" | "height"
-                | "style" | "hidden" | "background"
+                | "style" | "hidden" | "background" | "srcset" | "data-src" | "data-original"
+                | "data-lazy-src" | "poster" | "value" | "type" | "selected" | "checked"
+                | "data"
         ) && attrs.len() < 16
         {
             attrs.push((name, decode_entities(&value)));
@@ -251,6 +363,18 @@ fn parse_html_dom(html: &str) -> Vec<HtmlNode> {
                 Some(end) => i += 4 + end + 3,
                 None => break,
             }
+            continue;
+        }
+        if html[i..].starts_with("<![CDATA[") {
+            // XHTML mail: CDATA is literal text, not a declaration.
+            let rest = &html[i + 9..];
+            let (text, advance) = match rest.find("]]>") {
+                Some(end) => (&rest[..end], 9 + end + 3),
+                None => (rest, html.len() - i),
+            };
+            let parent = *stack.last().unwrap_or(&0);
+            push_text(&mut nodes, parent, text);
+            i += advance;
             continue;
         }
         let mut j = i + 1;
@@ -340,6 +464,28 @@ fn node_text(nodes: &[HtmlNode], id: usize, cap: usize) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Subtree text with original whitespace (for <pre>).
+fn raw_text(nodes: &[HtmlNode], id: usize, cap: usize) -> String {
+    let mut out = String::new();
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        let node = &nodes[cur];
+        if node.name == "#text" {
+            out.push_str(&node.text);
+            if out.len() > cap {
+                break;
+            }
+        } else if node.name == "br" {
+            out.push('\n');
+        } else {
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
 fn subtree_has(nodes: &[HtmlNode], id: usize, name: &str) -> bool {
     let mut stack: Vec<usize> = nodes[id].children.clone();
     while let Some(cur) = stack.pop() {
@@ -378,6 +524,9 @@ fn md_url(raw: &str) -> Option<String> {
         || lower.starts_with("https://")
         || lower.starts_with("//")
         || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:")
+        || url.starts_with('#')
         || lower.starts_with("cid:")
         || url.starts_with("/api/")
         || (lower.starts_with("data:image/") && url.len() <= 300_000);
@@ -393,8 +542,41 @@ fn md_url(raw: &str) -> Option<String> {
     )
 }
 
+/// First candidate URL of a srcset value (`a.png 1x, b.png 2x`).
+fn srcset_first(srcset: &str) -> Option<String> {
+    let first = srcset.split(',').next()?.trim();
+    let url = first.split_whitespace().next()?;
+    if url.is_empty() { None } else { Some(url.to_string()) }
+}
+
+/// Effective image source: src, else lazy-load data-src, else the
+/// first srcset candidate. A data: placeholder src (1px gif) with a
+/// real data-src is the lazy-load pattern; the real URL wins.
+fn image_src(node: &HtmlNode) -> Option<String> {
+    let src = node.attr("src").unwrap_or("").trim().to_string();
+    let lazy = ["data-src", "data-original", "data-lazy-src"]
+        .iter()
+        .find_map(|n| node.attr(n))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if src.is_empty() || (src.to_ascii_lowercase().starts_with("data:") && lazy.is_some()) {
+        if let Some(lazy) = lazy {
+            return Some(lazy);
+        }
+    }
+    if !src.is_empty() {
+        return Some(src);
+    }
+    node.attr("srcset").and_then(srcset_first)
+}
+
 fn image_markdown(node: &HtmlNode) -> String {
     let alt = collapse_ws(node.attr("alt").unwrap_or(""));
+    let alt = if alt.is_empty() {
+        collapse_ws(node.attr("title").unwrap_or(""))
+    } else {
+        alt
+    };
     let alt = if alt.is_empty() { "圖片".to_string() } else { alt };
     // Tracking pixels: 1x1 (or 0) remote images carry no content.
     let dim = |n: &str| node.attr(n).and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok());
@@ -403,7 +585,7 @@ fn image_markdown(node: &HtmlNode) -> String {
             return String::new();
         }
     }
-    match node.attr("src").and_then(md_url) {
+    match image_src(node).as_deref().and_then(md_url) {
         Some(url) => format!("![{}]({})", escape_md_text(&alt), url),
         // No usable source: keep a visible placeholder instead of
         // silently dropping the image.
@@ -435,9 +617,57 @@ fn background_image_markdown(node: &HtmlNode) -> Option<String> {
 }
 
 const INLINE_TAGS: &[&str] = &[
-    "#text", "a", "abbr", "b", "br", "cite", "code", "del", "em", "font", "i", "img", "kbd",
-    "mark", "q", "s", "small", "span", "strong", "sub", "sup", "time", "u",
+    "#text", "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "br", "cite", "code", "data",
+    "del", "dfn", "em", "font", "i", "img", "ins", "kbd", "label", "mark", "nobr", "output",
+    "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike", "strong", "sub", "sup",
+    "time", "tt", "u", "var", "wbr",
 ];
+
+fn input_markdown(node: &HtmlNode) -> String {
+    let kind = node.attr("type").unwrap_or("text").to_ascii_lowercase();
+    match kind.as_str() {
+        "hidden" => String::new(),
+        "password" => {
+            if node.attr("value").is_some_and(|v| !v.is_empty()) {
+                "••••••".to_string()
+            } else {
+                String::new()
+            }
+        }
+        "checkbox" | "radio" => {
+            let mark = if node.attr("checked").is_some() { "☑" } else { "☐" };
+            let value = collapse_ws(node.attr("value").unwrap_or(""));
+            if value.is_empty() || value == "on" {
+                mark.to_string()
+            } else {
+                format!("{mark} {}", escape_md_text(&value))
+            }
+        }
+        "image" => image_markdown(node),
+        _ => escape_md_text(&collapse_ws(node.attr("value").unwrap_or(""))),
+    }
+}
+
+fn select_text(nodes: &[HtmlNode], id: usize) -> String {
+    let mut first = String::new();
+    for &child in &nodes[id].children {
+        if nodes[child].name == "option" {
+            let text = collapse_ws(&node_text(nodes, child, 1024));
+            if nodes[child].attr("selected").is_some() {
+                return text;
+            }
+            if first.is_empty() {
+                first = text;
+            }
+        } else if nodes[child].name == "optgroup" {
+            let text = select_text(nodes, child);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    first
+}
 
 fn render_inline_children(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     let mut out = String::new();
@@ -458,7 +688,21 @@ fn render_inline(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     match node.name.as_str() {
         "#text" => escape_md_text(&node.text.replace('\u{a0}', " ")),
         "br" => "\n".to_string(),
+        "wbr" => String::new(),
         "img" => image_markdown(node),
+        // Form controls carry content in legacy/bank mail (amounts,
+        // codes, chosen options). Render the value as text; hidden
+        // fields stay hidden, passwords stay masked.
+        "input" => input_markdown(node),
+        "textarea" => escape_md_text(&collapse_ws(&node_text(nodes, id, 8192))),
+        "select" => escape_md_text(&select_text(nodes, id)),
+        "area" => {
+            let alt = collapse_ws(node.attr("alt").unwrap_or(""));
+            match node.attr("href").and_then(md_url) {
+                Some(url) if !alt.is_empty() => format!("[{}]({})", escape_md_text(&alt), url),
+                _ => escape_md_text(&alt),
+            }
+        }
         "a" => {
             let inner = render_inline_children(nodes, id, depth + 1);
             let inner_trim = inner.trim();
@@ -550,16 +794,92 @@ fn render_block(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
         }
         "hr" => "---".to_string(),
         "pre" => {
-            let text = node_text(nodes, id, 64 * 1024);
-            if text.is_empty() { String::new() } else { format!("```\n{text}\n```") }
+            let text = raw_text(nodes, id, 64 * 1024);
+            let text = text.trim_matches('\n');
+            if text.trim().is_empty() {
+                String::new()
+            } else {
+                format!("```\n{text}\n```")
+            }
         }
         "blockquote" => {
             let inner = render_block_children(nodes, id, depth + 1);
             inner.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n")
         }
+        // Fallback-content elements: children are the readable
+        // version when the embed cannot run (mail never runs it).
+        "noscript" | "template" | "svg" | "math" | "canvas" | "details" | "figure" | "map"
+        | "form" | "fieldset" => {
+            render_block_children(nodes, id, depth + 1)
+        }
+        "picture" => {
+            let inner = render_block_children(nodes, id, depth + 1);
+            if inner.contains("![") {
+                inner
+            } else {
+                // <source srcset> only, no <img>: surface the image.
+                let from_source = node.children.iter().find_map(|&c| {
+                    if nodes[c].name == "source" {
+                        nodes[c]
+                            .attr("srcset")
+                            .and_then(srcset_first)
+                            .or_else(|| nodes[c].attr("src").map(|v| v.to_string()))
+                    } else {
+                        None
+                    }
+                });
+                match from_source.as_deref().and_then(md_url) {
+                    Some(url) => format!("![圖片]({url})"),
+                    None => inner,
+                }
+            }
+        }
+        "textarea" => escape_md_text(&collapse_ws(&node_text(nodes, id, 8192))),
+        "select" => escape_md_text(&select_text(nodes, id)),
+        "input" => input_markdown(node),
+        "iframe" | "object" => {
+            let inner = render_block_children(nodes, id, depth + 1);
+            if !inner.trim().is_empty() {
+                inner
+            } else {
+                let src = node.attr("src").or_else(|| node.attr("data")).unwrap_or("");
+                match md_url(src) {
+                    Some(url) => format!("[嵌入內容]({url})"),
+                    None => String::new(),
+                }
+            }
+        }
+        "video" | "audio" => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(poster) = node.attr("poster").and_then(md_url) {
+                parts.push(format!("![影片預覽]({poster})"));
+            }
+            let label = if node.name == "video" { "影片" } else { "音訊" };
+            let src = node.attr("src").map(|v| v.to_string()).or_else(|| {
+                node.children.iter().find_map(|&c| {
+                    if nodes[c].name == "source" {
+                        nodes[c].attr("src").map(|v| v.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(url) = src.as_deref().and_then(md_url) {
+                parts.push(format!("[{label}]({url})"));
+            }
+            let inner = render_block_children(nodes, id, depth + 1);
+            if !inner.trim().is_empty() {
+                parts.push(inner.trim().to_string());
+            }
+            parts.join("\n\n")
+        }
+        "frameset" => render_block_children(nodes, id, depth + 1),
+        "frame" => match node.attr("src").and_then(md_url) {
+            Some(url) => format!("[框架內容]({url})"),
+            None => String::new(),
+        },
         "ul" | "ol" => render_list(nodes, id, depth),
         "table" => render_table(nodes, id, depth),
-        "figure" => render_block_children(nodes, id, depth + 1),
         _ => render_block_children(nodes, id, depth + 1),
     };
     match bg {
@@ -575,7 +895,24 @@ fn render_list(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut index = 0usize;
     for &child in &nodes[id].children {
-        if nodes[child].name != "li" || nodes[child].is_hidden() {
+        if nodes[child].is_hidden() || SKIP_TAGS.contains(&nodes[child].name.as_str()) {
+            continue;
+        }
+        if nodes[child].name != "li" {
+            // Invalid but common: nested list / text directly under
+            // <ul>. Dropping it lost the nested items entirely.
+            let rendered = if matches!(nodes[child].name.as_str(), "ul" | "ol") {
+                render_list(nodes, child, depth + 1)
+            } else {
+                render_block(nodes, child, depth + 1)
+            };
+            for line in rendered.lines() {
+                if line.trim().is_empty() {
+                    lines.push(String::new());
+                } else {
+                    lines.push(format!("  {line}"));
+                }
+            }
             continue;
         }
         index += 1;
@@ -652,6 +989,12 @@ fn cell_inline(nodes: &[HtmlNode], cell: usize, depth: usize) -> String {
     } else {
         render_inline_children(nodes, cell, depth + 1)
     };
+    let raw = match background_image_markdown(&nodes[cell]) {
+        Some(img) if !raw.contains(&img) => {
+            if raw.trim().is_empty() { img } else { format!("{img} {raw}") }
+        }
+        _ => raw,
+    };
     let mut parts: Vec<String> = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
@@ -663,18 +1006,31 @@ fn cell_inline(nodes: &[HtmlNode], cell: usize, depth: usize) -> String {
 }
 
 fn render_table(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
+    // <caption> is the table title; table_rows only sees tr/td.
+    let caption = nodes[id]
+        .children
+        .iter()
+        .find(|&&c| nodes[c].name == "caption")
+        .map(|&c| render_block_children(nodes, c, depth + 1))
+        .unwrap_or_default();
+    let caption_prefix = if caption.trim().is_empty() {
+        String::new()
+    } else {
+        format!("**{}**\n\n", collapse_ws(caption.trim()))
+    };
     let mut rows = table_rows(nodes, id);
     if rows.is_empty() {
-        return render_block_children(nodes, id, depth + 1);
+        let inner = render_block_children(nodes, id, depth + 1);
+        return format!("{caption_prefix}{inner}");
     }
     // A single-cell first/last row spanning the table is a title /
     // footnote around a data table, not part of the grid.
-    let mut prefix = String::new();
+    let mut prefix = caption_prefix;
     let mut suffix = String::new();
     if rows.len() >= 3 && rows[0].len() == 1 && rows[1].len() >= 2 {
         let title = render_block_children(nodes, rows[0][0], depth + 1);
         if !title.trim().is_empty() {
-            prefix = format!("{}\n\n", title.trim());
+            prefix = format!("{prefix}{}\n\n", title.trim());
         }
         rows.remove(0);
     }
@@ -693,7 +1049,9 @@ fn render_table(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     // into one-character-wide strips.
     rows.retain(|row| {
         row.iter().any(|&c| {
-            !node_text(nodes, c, 64).trim().is_empty() || subtree_has(nodes, c, "img")
+            !node_text(nodes, c, 64).trim().is_empty()
+                || subtree_has(nodes, c, "img")
+                || background_image_markdown(&nodes[c]).is_some()
         })
     });
     if rows.is_empty() {
@@ -708,6 +1066,7 @@ fn render_table(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
                     let text = text.trim();
                     !text.is_empty() && !matches!(text, "-" | "--" | "\u{2014}" | "\u{2013}")
                         || subtree_has(nodes, c, "img")
+                        || background_image_markdown(&nodes[c]).is_some()
                 })
             })
         })
@@ -723,7 +1082,7 @@ fn render_table(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
         }
         rows.retain(|row| !row.is_empty());
         if rows.is_empty() {
-            return render_block_children(nodes, id, depth + 1);
+            return format!("{prefix}{}", render_block_children(nodes, id, depth + 1));
         }
     }
 
@@ -899,6 +1258,9 @@ fn html_to_plain_text(html: &str) -> String {
     let mut chars = 0usize;
     let mut i = 0usize;
     let mut link_stack: Vec<Option<String>> = Vec::new();
+    // Hidden subtrees (preheader display:none etc.) must not
+    // resurrect through the degrade path: track open hidden tags.
+    let mut hidden_stack: Vec<String> = Vec::new();
     while i < bytes.len() && chars < MAX_PLAIN_TEXT_CHARS {
         if bytes[i] == b'<' {
             if html[i..].starts_with("<!--") {
@@ -909,6 +1271,19 @@ fn html_to_plain_text(html: &str) -> String {
                     }
                     None => break,
                 }
+            }
+            if html[i..].starts_with("<![CDATA[") {
+                let rest = &html[i + 9..];
+                let (text, advance) = match rest.find("]]>") {
+                    Some(end) => (&rest[..end], 9 + end + 3),
+                    None => (rest, html.len() - i),
+                };
+                if hidden_stack.is_empty() {
+                    out.push_str(&decode_entities(text));
+                    chars += text.chars().count();
+                }
+                i += advance;
+                continue;
             }
             let mut j = i + 1;
             let closing = j < bytes.len() && bytes[j] == b'/';
@@ -935,6 +1310,22 @@ fn html_to_plain_text(html: &str) -> String {
             if k >= bytes.len() {
                 break;
             }
+            // Hidden subtree tracking (void tags never open).
+            if closing {
+                if let Some(pos) = hidden_stack.iter().rposition(|t| t == &name) {
+                    hidden_stack.truncate(pos);
+                }
+            } else if !VOID_TAGS.contains(&name.as_str()) && hidden_stack.len() < 64 {
+                let attrs = parse_attrs(&html[j..k]);
+                let probe = HtmlNode { name: name.clone(), attrs, ..Default::default() };
+                if probe.is_hidden() || !hidden_stack.is_empty() && name == hidden_stack.last().map(|s| s.as_str()).unwrap_or("") {
+                    hidden_stack.push(name.clone());
+                }
+            }
+            if !hidden_stack.is_empty() {
+                i = k + 1;
+                continue;
+            }
             if name == "a" {
                 if closing {
                     if let Some(Some(href)) = link_stack.pop() {
@@ -952,13 +1343,24 @@ fn html_to_plain_text(html: &str) -> String {
                 let attrs = parse_attrs(&html[j..k]);
                 let get = |n: &str| attrs.iter().find(|(k2, _)| k2 == n).map(|(_, v)| v.clone()).unwrap_or_default();
                 let alt = collapse_ws(&get("alt"));
+                let alt = if alt.is_empty() { collapse_ws(&get("title")) } else { alt };
                 let alt = if alt.is_empty() { "圖片".to_string() } else { alt };
-                let line = match md_url(&get("src")) {
+                let node = HtmlNode { name: "img".into(), attrs, ..Default::default() };
+                let line = match image_src(&node).as_deref().and_then(md_url) {
                     Some(url) => format!("\n![{}]({})\n", escape_md_text(&alt), url),
                     None => format!("\n【圖片：{}】\n", escape_md_text(&alt)),
                 };
                 chars += line.chars().count();
                 out.push_str(&line);
+            } else if name == "input" && !closing {
+                let attrs = parse_attrs(&html[j..k]);
+                let node = HtmlNode { name: "input".into(), attrs, ..Default::default() };
+                let text = input_markdown(&node);
+                if !text.is_empty() {
+                    chars += text.chars().count() + 1;
+                    out.push_str(&text);
+                    out.push(' ');
+                }
             } else if name == "br" || BLOCK.contains(&name.as_str()) {
                 out.push('\n');
                 chars += 1;
@@ -978,12 +1380,7 @@ fn html_to_plain_text(html: &str) -> String {
             if let Some(semi) = bytes[i..window_end].iter().position(|&b| b == b';') {
                 let entity = &html[i + 1..i + semi];
                 let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" | "#39" => Some('\''),
-                    "nbsp" => Some(' '),
+                    _ if named_entity(entity).is_some() => named_entity(entity),
                     _ => entity
                         .strip_prefix("#x")
                         .or_else(|| entity.strip_prefix("#X"))
@@ -992,16 +1389,20 @@ fn html_to_plain_text(html: &str) -> String {
                         .and_then(char::from_u32),
                 };
                 if let Some(ch) = decoded {
-                    out.push(ch);
-                    chars += 1;
+                    if hidden_stack.is_empty() {
+                        out.push(ch);
+                        chars += 1;
+                    }
                     i += semi + 1;
                     continue;
                 }
             }
         }
         let ch_len = html[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        out.push_str(&html[i..i + ch_len]);
-        chars += 1;
+        if hidden_stack.is_empty() {
+            out.push_str(&html[i..i + ch_len]);
+            chars += 1;
+        }
         i += ch_len;
     }
     // Collapse blank-line runs left by stripped layout markup.
@@ -1019,11 +1420,32 @@ fn html_to_plain_text(html: &str) -> String {
 /// Remove blocks that never carry readable mail content: comments, `<head>`, `<style>`,
 /// `<script>` and `<title>`.
 fn strip_non_content_html(html: &str) -> String {
-    let mut out = strip_tag_blocks(html, "head");
-    out = strip_tag_blocks(&out, "style");
-    out = strip_tag_blocks(&out, "script");
-    out = strip_tag_blocks(&out, "title");
-    strip_html_comments(&out)
+    // Comments first: MSO conditional blocks may contain style/
+    // table markup that must not leak, and a "</style>" inside a
+    // comment must not end a real style block early. The revealed
+    // form <!--[if !mso]><!--> ... <!--<![endif]--> keeps its
+    // content because each comment marker is removed separately.
+    let out = strip_html_comments(html);
+    let out = strip_tag_blocks(&out, "head");
+    let out = strip_tag_blocks(&out, "style");
+    strip_tag_blocks(&out, "script")
+    // <title> is handled by the parser: inside a closed <head> it
+    // is skipped with the head; a body/svg title is visible text.
+}
+
+/// First block-level tag at/after `from` in `lower` (rescue point
+/// when a non-content block is never closed: malformed mail with
+/// an unclosed <head>/<style> used to truncate the whole body).
+fn rescue_point(lower: &str, from: usize) -> Option<usize> {
+    const BLOCKS: &[&str] = &[
+        "<body", "<p", "<div", "<table", "<br", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6",
+        "<ul", "<ol", "<blockquote", "<form", "<center", "<section", "<article", "<pre",
+        "<hr", "<img", "<a ",
+    ];
+    BLOCKS
+        .iter()
+        .filter_map(|tag| lower[from..].find(tag).map(|rel| from + rel))
+        .min()
 }
 
 fn strip_tag_blocks(html: &str, tag: &str) -> String {
@@ -1054,12 +1476,35 @@ fn strip_tag_blocks(html: &str, tag: &str) -> String {
         match lower[body_start..].find(&close_tag) {
             Some(close_rel) => {
                 let close_start = body_start + close_rel;
+                // Misnested head: body content parked inside
+                // <head>...</head> (browsers move it out). Keep
+                // from the first block tag; drop only metadata
+                // before it. Style/script content is never rescued
+                // this way when properly closed.
+                if tag == "head" {
+                    if let Some(rescue) = rescue_point(&lower, body_start) {
+                        if rescue < close_start {
+                            cursor = rescue;
+                            continue;
+                        }
+                    }
+                }
                 match lower[close_start..].find('>') {
                     Some(end_rel) => cursor = close_start + end_rel + 1,
-                    None => return out,
+                    None => {
+                        cursor = html.len();
+                    }
                 }
             }
-            None => return out,
+            None => {
+                // Unclosed block: drop the tag (and any CSS/JS
+                // preamble) up to the first block-level content
+                // instead of truncating the rest of the mail.
+                match rescue_point(&lower, body_start) {
+                    Some(rescue) => cursor = rescue,
+                    None => cursor = html.len(),
+                }
+            }
         }
     }
     out.push_str(&html[cursor..]);
@@ -1073,7 +1518,15 @@ fn strip_html_comments(html: &str) -> String {
         out.push_str(&rest[..start]);
         match rest[start..].find("-->") {
             Some(end) => rest = &rest[start + end + 3..],
-            None => return out,
+            None => {
+                // Unclosed comment: rescue block content after it
+                // instead of truncating the mail.
+                let lower = rest.to_ascii_lowercase();
+                match rescue_point(&lower, start + 4) {
+                    Some(rescue) => rest = &rest[rescue..],
+                    None => return out,
+                }
+            }
         }
     }
     out.push_str(rest);
@@ -1532,6 +1985,61 @@ mod tests {
         let md = html_to_markdown(html);
         assert!(!md.contains("| ---"), "layout grid became a table: {md}");
         assert!(md.contains("甲一") && md.contains("戊三"), "{md}");
+    }
+
+    #[test]
+    fn unclosed_non_content_blocks_do_not_blank_mail() {
+        // Form-blank family: malformed mail missing </head> etc.
+        // used to truncate everything after the opening tag.
+        assert!(html_to_markdown("<html><head><title>T</title><body><p>HEAD後內容</p></body></html>").contains("HEAD後內容"));
+        assert!(html_to_markdown("<p>前</p><style>.x{color:red}<p>STYLE後內容</p>").contains("STYLE後內容"));
+        assert!(html_to_markdown("<p>前</p><script>var x=1;<p>SCRIPT後內容</p>").contains("SCRIPT後內容"));
+        assert!(html_to_markdown("<p>前</p><!-- comment <p>COMMENT後內容</p>").contains("COMMENT後內容"));
+        assert!(html_to_markdown("<head><p>HEAD內內容</p></head><p>後</p>").contains("HEAD內內容"));
+        // Properly closed style/script still vanish with content.
+        let md = html_to_markdown("<style>.x{}</style><script>alert(1)</script><p>正文</p>");
+        assert!(md.contains("正文") && !md.contains("alert"), "{md}");
+    }
+
+    #[test]
+    fn fallback_and_form_content_is_kept() {
+        let md = html_to_markdown(
+            "<form><p>金額</p><input value=\"12345\"><input type=\"hidden\" value=\"SECRET\">             <button>確認付款</button><select><option>甲</option><option selected>乙</option></select>             <textarea>文字區域</textarea></form>             <noscript><p>NOSCRIPT內容</p></noscript><template><p>TEMPLATE內容</p></template>             <svg><text>SVG文字</text></svg><iframe src=\"https://e.example\">IFRAME備援</iframe>             <object>OBJECT備援</object><video poster=\"https://e.example/p.jpg\" src=\"https://e.example/v.mp4\">VIDEO備援</video>",
+        );
+        for want in ["12345", "確認付款", "乙", "文字區域", "NOSCRIPT內容", "TEMPLATE內容", "SVG文字", "IFRAME備援", "OBJECT備援", "VIDEO備援", "v.mp4"] {
+            assert!(md.contains(want), "missing {want}: {md}");
+        }
+        assert!(!md.contains("SECRET"), "hidden input leaked: {md}");
+    }
+
+    #[test]
+    fn lists_tables_images_keep_content() {
+        let md = html_to_markdown("<ul><li>甲</li><ul><li>巢狀乙</li></ul><li>丙</li></ul>");
+        assert!(md.contains("巢狀乙"), "{md}");
+        let md = html_to_markdown("<table><caption>表標題</caption><tr><th>欄一</th><th>欄二</th></tr><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr></table>");
+        assert!(md.contains("表標題") && md.contains("甲"), "{md}");
+        let md = html_to_markdown("<table><tr><td background=\"https://e.example/banner.jpg\"></td></tr><tr><td>內容文字</td></tr></table>");
+        assert!(md.contains("banner.jpg") && md.contains("內容文字"), "{md}");
+        let md = html_to_markdown("<img srcset=\"https://e.example/a.png 1x\" alt=\"圖甲\"><img data-src=\"https://e.example/lazy.png\" src=\"data:image/gif;base64,R0lGOD\" alt=\"圖乙\">");
+        assert!(md.contains("https://e.example/a.png") && md.contains("https://e.example/lazy.png"), "{md}");
+        let md = html_to_markdown("<picture><source srcset=\"https://e.example/a.webp\"></picture>");
+        assert!(md.contains("a.webp"), "{md}");
+    }
+
+    #[test]
+    fn entities_pre_hidden_and_cdata() {
+        let md = html_to_markdown("<p>&rsquo;引言&rdquo; &deg;C &euro;100 &amp 無分號</p>");
+        assert!(md.contains("’引言”") && md.contains("°C") && md.contains("€100") && md.contains("& 無分號"), "{md}");
+        let md = html_to_markdown("<pre>line1\n  indented\nline3</pre>");
+        assert!(md.contains("line1\n  indented\nline3"), "{md}");
+        // Hidden-only mail stays empty (plain degrade must not
+        // resurrect the preheader); mso-hide/font-size:0 too.
+        assert!(html_to_markdown("<div style=\"display:none\">只有隱藏</div>").trim().is_empty());
+        let md = html_to_markdown("<div style=\"mso-hide:all\">MSO隱藏</div><div style=\"font-size:0\">零字體</div><p>正文</p>");
+        assert!(md.contains("正文") && !md.contains("MSO隱藏") && !md.contains("零字體"), "{md}");
+        assert!(html_to_markdown("<p>前</p><![CDATA[CDATA內容]]><p>後</p>").contains("CDATA內容"));
+        let md = html_to_markdown("<a href=\"tel:+886212345678\">撥打電話</a>");
+        assert!(md.contains("tel:+886212345678"), "{md}");
     }
 
     #[test]

@@ -2644,6 +2644,91 @@ pub fn delete_server_folder(
     })
 }
 
+/// Rough visible-text length: strip tags / Markdown image and
+/// link syntax, count non-whitespace characters. Used only to
+/// choose between alternative bodies, never for display.
+fn visible_text_len(s: &str) -> usize {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    // Drop Markdown link/image destinations: ](url)
+    let mut text = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find("](") {
+        text.push_str(&rest[..pos]);
+        match rest[pos..].find(')') {
+            Some(end) => rest = &rest[pos + end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    text.push_str(rest);
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// HTML bodies, rescuing parts whose Content-Type has no charset
+/// but whose <meta charset> declares one (legacy Big5/GBK mail:
+/// mail-parser decodes those as lossy UTF-8 and the body becomes
+/// replacement characters). Parts with a header charset keep the
+/// parser's decoding (Big5/GBK/ISO-2022-JP/UTF-7 all verified).
+fn html_body_with_meta_charset(parsed: &mail_parser::Message<'_>) -> Vec<String> {
+    let mut bodies: Vec<String> = parsed
+        .html_bodies()
+        .map(|c| c.into_owned())
+        .collect();
+    for part in parsed.parts() {
+        if !matches!(part.kind(), PartKind::Html) {
+            continue;
+        }
+        let header_charset = part
+            .content_type()
+            .and_then(|ct| ct.attribute("charset").map(|v| v.to_string()));
+        if header_charset.is_some() {
+            continue;
+        }
+        let bytes = part.decoded();
+        let head = &bytes[..bytes.len().min(4096)];
+        let head_text = String::from_utf8_lossy(head).to_ascii_lowercase();
+        let Some(meta_pos) = head_text.find("charset") else {
+            continue;
+        };
+        let tail = &head_text[meta_pos + "charset".len()..];
+        let label: String = tail
+            .trim_start_matches(|c: char| c == '=' || c.is_whitespace() || c == '"' || c == '\'')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+            .collect();
+        let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) else {
+            continue;
+        };
+        if encoding == encoding_rs::UTF_8 {
+            continue;
+        }
+        let (decoded, _, _) = encoding.decode(&bytes);
+        let decoded = decoded.into_owned();
+        // Replace the lossy copy of this part (same visible
+        // skeleton, fewer replacement characters).
+        if let Some(slot) = bodies
+            .iter_mut()
+            .find(|b| b.matches('\u{fffd}').count() > decoded.matches('\u{fffd}').count())
+        {
+            *slot = decoded;
+        } else if bodies.is_empty() {
+            bodies.push(decoded);
+        }
+    }
+    bodies
+}
+
 /// Parse one raw RFC 822 message fetched from IMAP. Returns `None` when the parser cannot
 /// make sense of the payload at all.
 pub fn parse_fetched_message(
@@ -2723,10 +2808,12 @@ pub fn parse_fetched_message(
         .unwrap_or_default();
 
     // Prefer HTML (converted to Markdown) for rich formatting, falling back to plain text.
-    let html_text: Option<String> = parsed
-        .html_bodies()
-        .map(|c| c.into_owned())
-        .find(|s| !s.trim().is_empty());
+    // With several HTML parts (stub + full version) the longest
+    // visible text wins instead of whichever came first.
+    let html_text: Option<String> = html_body_with_meta_charset(&parsed)
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .max_by_key(|s| visible_text_len(s));
     let plain_text: Option<String> = parsed
         .text_bodies()
         .map(|c| c.into_owned())
@@ -2740,6 +2827,15 @@ pub fn parse_fetched_message(
             let converted = html_to_markdown(&html);
             if converted.trim().is_empty() {
                 plain.trim().to_string()
+            } else if visible_text_len(&converted) < 30
+                && plain.trim().chars().count() > 60
+                && !plain.trim().contains(converted.trim())
+            {
+                // Image-only / "view in browser" HTML stub with a
+                // full plain alternative: the Markdown data layer
+                // must not lose the only readable text. Keep the
+                // converted stub (banner image) plus the plain body.
+                format!("{}\n\n{}", converted.trim(), plain.trim())
             } else {
                 converted
             }
@@ -3953,7 +4049,41 @@ Content-Transfer-Encoding: base64\r\n\
 JVBERi0xLjQ=\r\n\
 --outer--\r\n";
 
+        #[test]
+    fn html_stub_keeps_plain_alternative_and_longest_html_wins() {
+        let raw = b"From: a@example.com\r\nSubject: alt\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain full body text here with important details that must not be lost in conversion.\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><img src=\"https://e.example/banner.png\" alt=\"banner\"></body></html>\r\n--b--\r\n";
+        let msg = parse_fetched_message(raw, "INBOX", "inbox", false, false, vec![], None, None, None).unwrap();
+        assert!(msg.body_md.contains("banner.png"), "{}", msg.body_md);
+        assert!(msg.body_md.contains("Plain full body"), "{}", msg.body_md);
+
+        let raw = b"From: a@example.com\r\nSubject: two\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>SHORT</p>\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>LONGER SECOND HTML BODY WITH MORE TEXT HERE</p>\r\n--b--\r\n";
+        let msg = parse_fetched_message(raw, "INBOX", "inbox", false, false, vec![], None, None, None).unwrap();
+        assert!(msg.body_md.contains("LONGER SECOND"), "{}", msg.body_md);
+    }
+
     #[test]
+    fn meta_charset_rescues_no_charset_big5_html() {
+        // Content-Type without charset, <meta charset=big5> in body.
+        let raw = b"From: a@example.com\r\nSubject: meta\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<html><head><meta charset=big5></head><body><p>=A4=A4=A4=E5=B4=FA=B8=D5=A4=BA=AEe</p></body></html>\r\n";
+        let msg = parse_fetched_message(raw, "INBOX", "inbox", false, false, vec![], None, None, None).unwrap();
+        assert!(msg.body_md.contains("中文測試內容"), "{}", msg.body_md);
+        assert!(msg.body_html.as_deref().unwrap_or("").contains("中文測試內容"));
+        // Header charsets keep working (Big5 / GBK / ISO-2022-JP / UTF-7).
+        for (charset, body, want) in [
+            ("big5", "PHA+pKSk5bT6uNWkuq5lPC9wPg==", "中文測試內容"),
+            ("gbk", "PHA+1tDOxLLiytTE2sjdPC9wPg==", "中文测试内容"),
+            ("iso-2022-jp", "PHA+GyRCRnxLXDhsJUYlOSVIGyhCPC9wPg==", "日本語テスト"),
+        ] {
+            let raw = format!("From: a@example.com\r\nSubject: cs\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset={charset}\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n");
+            let msg = parse_fetched_message(raw.as_bytes(), "INBOX", "inbox", false, false, vec![], None, None, None).unwrap();
+            assert!(msg.body_md.contains(want), "{charset}: {}", msg.body_md);
+        }
+        let raw = b"From: a@example.com\r\nSubject: utf7\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-7\r\n\r\n<p>+Ti1lh24simY-</p>\r\n";
+        let msg = parse_fetched_message(raw, "INBOX", "inbox", false, false, vec![], None, None, None).unwrap();
+        assert!(msg.body_md.contains("中文測試"), "{}", msg.body_md);
+    }
+
+#[test]
     fn parses_headers_body_and_attachments() {
         let msg = parse_fetched_message(SAMPLE, "INBOX", "inbox", false, true, vec![], None, Some(42), Some(7)).unwrap();
         assert_eq!(msg.message_id.as_deref(), Some("msg-123@example.com"));
