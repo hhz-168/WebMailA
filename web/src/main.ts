@@ -5,10 +5,12 @@ import './app.css'
 import App from './App.svelte'
 import { initApiBase } from './lib/api'
 import { initTheme } from './lib/theme.svelte'
+import { initDensity } from './lib/density.svelte'
 import { initReaderView } from './lib/readerView.svelte'
 
 async function boot() {
   initTheme()
+  initDensity()
   initReaderView()
   try {
     await initApiBase()

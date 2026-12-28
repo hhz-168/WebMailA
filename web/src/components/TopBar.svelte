@@ -772,4 +772,13 @@
       height: 60px;
     }
   }
+
+  /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .topbar {
+    padding: 0 14px 0 12px;
+  }
+  :global(html[data-density='compact']) .search-box {
+    height: 36px;
+  }
+
 </style>

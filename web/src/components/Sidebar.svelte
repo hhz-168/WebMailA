@@ -1731,4 +1731,39 @@
       display: none;
     }
   }
+
+  /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .sidebar-top {
+    padding: 10px 12px 6px;
+  }
+  :global(html[data-density='compact']) .compose-btn {
+    height: 40px;
+    gap: 8px;
+  }
+  :global(html[data-density='compact']) .compose-label {
+    font-size: 13.5px;
+  }
+  :global(html[data-density='compact']) .sidebar-scroll {
+    padding: 2px 10px 10px;
+  }
+  :global(html[data-density='compact']) .side-section-label {
+    padding: 4px 10px 3px;
+  }
+  :global(html[data-density='compact']) .nav-list {
+    gap: 1px;
+  }
+  :global(html[data-density='compact']) .nav-item {
+    height: 32px;
+    gap: 9px;
+    padding: 0 9px;
+    font-size: 13px;
+  }
+  :global(html[data-density='compact']) .tree-row {
+    height: 30px;
+  }
+  :global(html[data-density='compact']) .tree-item {
+    gap: 7px;
+    font-size: 13px;
+  }
+
 </style>

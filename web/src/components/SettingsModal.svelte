@@ -13,6 +13,8 @@
     Monitor,
     Moon,
     Palette,
+    Rows2,
+    Rows3,
     RefreshCw,
     RotateCw,
     Save,
@@ -33,6 +35,7 @@
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
+  import { densityState, setDensityMode, type DensityMode } from '@/lib/density.svelte'
   import { normalizeSafeImageSender } from '@/lib/remoteImages'
   import {
     MAIL_PRESETS,
@@ -54,7 +57,7 @@
   const CATEGORIES: Array<{ id: SettingsCategory; label: string; hint: string }> = [
     { id: 'account', label: '帳號', hint: 'preset、登入、IMAP/SMTP' },
     { id: 'sync', label: '同步', hint: '資料夾、封數、自動同步' },
-    { id: 'appearance', label: '外觀與閱讀', hint: '主題、預設檢視' },
+    { id: 'appearance', label: '外觀與閱讀', hint: '主題、密度、預設檢視' },
     { id: 'security', label: '遠端圖片與安全', hint: '圖片模式、安全清單' },
     { id: 'data', label: '資料', hint: '郵件庫、匯入、備份' }
   ]
@@ -114,6 +117,11 @@
     { mode: 'dark', label: '深色', hint: '深綠夜間介面', icon: Moon },
     { mode: 'light', label: '淺色', hint: '暖紙編輯風', icon: Sun },
     { mode: 'system', label: '跟隨系統', hint: '依作業系統設定', icon: Monitor }
+  ]
+
+  const DENSITY_OPTIONS: Array<{ mode: DensityMode; label: string; hint: string; icon: typeof Sun }> = [
+    { mode: 'normal', label: '一般', hint: '目前的寬鬆間距', icon: Rows2 },
+    { mode: 'compact', label: '緊湊', hint: '比照 Outlook，間距更密', icon: Rows3 }
   ]
 
   const READER_VIEW_OPTIONS: Array<{ view: ReaderView; label: string; hint: string; icon: typeof Sun }> = [
@@ -1425,6 +1433,29 @@
           {#if themeState.mode === 'system'}
             <p class="card-note">目前系統為{themeState.resolved === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示。</p>
           {/if}
+          <p class="card-note">介面密度（立即套用並記在本機，其他分頁同步）：</p>
+          <div class="theme-row" role="radiogroup" aria-label="介面密度">
+            {#each DENSITY_OPTIONS as option (option.mode)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={densityState.mode === option.mode}
+                role="radio"
+                aria-checked={densityState.mode === option.mode}
+                onclick={() => setDensityMode(option.mode)}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if densityState.mode === option.mode}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
           <p class="card-note">郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：</p>
           <div class="theme-row" role="radiogroup" aria-label="郵件內文預設檢視">
             {#each READER_VIEW_OPTIONS as option (option.view)}

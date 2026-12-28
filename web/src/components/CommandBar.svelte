@@ -944,4 +944,23 @@
     opacity: 0.55;
     cursor: wait;
   }
+
+  /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .command-bar {
+    padding: 0 12px;
+  }
+  :global(html[data-density='compact']) .cmd-btn {
+    height: 30px;
+    padding: 0 8px;
+  }
+  :global(html[data-density='compact']) .view-toggle {
+    height: 30px;
+  }
+  :global(html[data-density='compact']) .label-option {
+    height: 30px;
+  }
+  :global(html[data-density='compact']) .selection-chip {
+    height: 27px;
+  }
+
 </style>

@@ -90,6 +90,14 @@
   color-scheme: light;
 }
 
+/* Compact density (Outlook-like): tighter chrome heights. Component-level
+   spacing overrides live in each component's styles, keyed off the same
+   html[data-density='compact'] attribute (lib/density.svelte.ts). */
+:root[data-density='compact'] {
+  --topbar-h: 54px;
+  --commandbar-h: 46px;
+}
+
 /* ==========================================================================
    Dark theme — same deep-forest identity, surfaces flipped. The sidebar
    and modal header bands were already dark in light mode; here the

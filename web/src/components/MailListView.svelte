@@ -38,6 +38,7 @@
   import { summaryFolders, threadQuickActions } from '@/lib/actions'
   import { safeLabelColor } from '@/lib/labels'
   import { perfStats } from '@/lib/stats.svelte'
+  import { densityState } from '@/lib/density.svelte'
   import { DRAG_THREADS } from '@/lib/drag'
   import {
     computeGridMetrics,
@@ -115,18 +116,19 @@
   }: Props = $props()
 
   // Fixed metrics keep the virtualizer simple and the scrollbar accurate.
-  const LIST_PAD_TOP = 10
+  const compact = $derived(densityState.mode === 'compact')
+  const LIST_PAD_TOP = $derived(compact ? 6 : 10)
   const LIST_PAD_BOTTOM = 12
-  const ROW_H = 108
-  const ROW_GAP = 10
+  const ROW_H = $derived(compact ? 86 : 108)
+  const ROW_GAP = $derived(compact ? 4 : 10)
   const LIST_OVERSCAN = 3
 
-  const GRID_PAD_TOP = 14
+  const GRID_PAD_TOP = $derived(compact ? 10 : 14)
   const GRID_PAD_BOTTOM = 18
   const GRID_SIDE = 18
-  const GRID_GAP = 16
+  const GRID_GAP = $derived(compact ? 10 : 16)
   const GRID_MIN_CARD = 268
-  const GRID_CARD_H = 326
+  const GRID_CARD_H = $derived(compact ? 296 : 326)
   const GRID_OVERSCAN = 1
 
   let scrollEl: HTMLDivElement | undefined = $state()
@@ -762,7 +764,7 @@
                 </span>
 
                 <div class="row-avatar">
-                  <Avatar name={contactName(thread.from)} email={thread.from.email} size={42} />
+                  <Avatar name={contactName(thread.from)} email={thread.from.email} size={compact ? 34 : 42} />
                   {#if unread}<span class="avatar-unread" aria-label="未讀"></span>{/if}
                 </div>
 
@@ -2466,4 +2468,49 @@
       transition: opacity 0.12s var(--ease), background-color 0.12s var(--ease);
     }
   }
+
+  /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .list-header {
+    padding: 8px 14px 6px 12px;
+  }
+  :global(html[data-density='compact']) .list-title {
+    font-size: 19px;
+  }
+  :global(html[data-density='compact']) .header-row-filters {
+    margin-top: 5px;
+  }
+  :global(html[data-density='compact']) .mail-row {
+    left: 8px;
+    right: 6px;
+    grid-template-columns: 22px 34px minmax(0, 1fr) 84px;
+    column-gap: 8px;
+    padding: 7px 8px 6px 4px;
+    border-radius: 11px;
+  }
+  :global(html[data-density='compact']) .row-check {
+    margin-top: 6px;
+  }
+  :global(html[data-density='compact']) .row-line1 {
+    height: 18px;
+  }
+  :global(html[data-density='compact']) .row-sender {
+    font-size: 12.5px;
+  }
+  :global(html[data-density='compact']) .row-subject {
+    font-size: 13px;
+    line-height: 1.32;
+  }
+  :global(html[data-density='compact']) .row-snippet {
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  :global(html[data-density='compact']) .row-foot {
+    margin-top: 2px;
+    height: 17px;
+  }
+  :global(html[data-density='compact']) .row-thumb {
+    width: 76px;
+    height: 36px;
+  }
+
 </style>

@@ -14,6 +14,11 @@
       window.matchMedia('(prefers-color-scheme: dark)').matches)
   var root = document.documentElement
   root.dataset.theme = dark ? 'dark' : 'light'
+  var density = 'normal'
+  try {
+    density = localStorage.getItem('webmaila.density') === 'compact' ? 'compact' : 'normal'
+  } catch (e) {}
+  root.dataset.density = density
   root.style.colorScheme = dark ? 'dark' : 'light'
   root.style.background = dark ? '#0c1611' : '#ede7db'
 })()
