@@ -445,7 +445,7 @@ export const api = {
     return request<SettingsPublic>('/api/settings')
   },
 
-  saveSettings(req: SettingsUpdate): Promise<SettingsPublic> {
+  saveSettings(req: Partial<SettingsUpdate>): Promise<SettingsPublic> {
     return request<SettingsPublic>('/api/settings', { method: 'PUT', body: JSON.stringify(req) })
   },
 

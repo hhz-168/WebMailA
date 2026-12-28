@@ -53,6 +53,16 @@
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { buildHtmlSrcdoc, countRemoteImages } from '@/lib/htmlView'
+  import {
+    countRemoteImagesInMarkdown,
+    decideRemoteImages,
+    normalizeSafeImageSender
+  } from '@/lib/remoteImages'
+  import {
+    ensureRemoteImageSettings,
+    remoteImageState,
+    saveSafeImageSenders
+  } from '@/lib/remoteImages.svelte'
   import { modalTrap } from '@/lib/modal'
 
   interface Props {
@@ -279,7 +289,53 @@
   let bodyOverrideById = $state<Record<string, string>>({})
   let htmlLoadingId = $state<string | null>(null)
   let htmlErrorById = $state<Record<string, string>>({})
-  let htmlRemoteAllowed = $state<Set<string>>(new Set())
+  // Per-message 顯示圖片 (once, this session). Shared by the HTML
+  // and Markdown views so both load/block identically; safe
+  // senders / global mode come from remoteImageState (settings).
+  let shownOnceIds = $state<Set<string>>(new Set())
+  let trustingSenderId = $state<string | null>(null)
+
+  function remoteDecision(msg: Email) {
+    return decideRemoteImages({
+      mode: remoteImageState.mode,
+      safeSenders: remoteImageState.safeSenders,
+      fromEmail: msg.from.email,
+      folder: msg.folder,
+      shownOnce: shownOnceIds.has(msg.id)
+    })
+  }
+
+  function remoteCountFor(msg: Email): number {
+    return Math.max(
+      htmlById[msg.id] ? countRemoteImages(htmlById[msg.id]) : 0,
+      countRemoteImagesInMarkdown(bodyOverrideById[msg.id] ?? msg.bodyMd)
+    )
+  }
+
+  function showRemoteOnce(msg: Email) {
+    shownOnceIds = new Set([...shownOnceIds, msg.id])
+  }
+
+  async function trustSenderImages(msg: Email) {
+    const entry = normalizeSafeImageSender(msg.from.email)
+    if (!entry || trustingSenderId) return
+    trustingSenderId = msg.id
+    try {
+      await ensureRemoteImageSettings()
+      if (!remoteImageState.safeSenders.includes(entry)) {
+        await saveSafeImageSenders([...remoteImageState.safeSenders, entry])
+      }
+      pushToast(`之後將一律顯示 ${entry} 的圖片`, 'success')
+    } catch (err) {
+      pushToast((err as Error).message || '儲存安全寄件人失敗', 'error')
+    } finally {
+      trustingSenderId = null
+    }
+  }
+
+  $effect(() => {
+    void ensureRemoteImageSettings()
+  })
   // Confirmed plain-text (server said no HTML part): hide the
   // toggle and stop auto-fetching for this message.
   let noHtmlIds = $state<Set<string>>(new Set())
@@ -1034,24 +1090,33 @@
                       >Markdown</button>
                     </div>
                   {/if}
+                  {#if remoteCountFor(msg) > 0 && !remoteDecision(msg).load}
+                    <div class="remote-img-banner" role="status">
+                      <span>
+                        已封鎖 {remoteCountFor(msg)} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。
+                        {#if remoteDecision(msg).reason === 'junk'}垃圾郵件中的圖片不會自動載入。{/if}
+                      </span>
+                      <button type="button" onclick={() => showRemoteOnce(msg)}>顯示圖片</button>
+                      {#if msg.folder !== 'junk'}
+                        <button
+                          type="button"
+                          disabled={trustingSenderId === msg.id}
+                          onclick={() => void trustSenderImages(msg)}
+                        >一律顯示此寄件人的圖片</button>
+                      {/if}
+                    </div>
+                  {/if}
                   {#if readerView === 'html' && canShowHtml(msg)}
                     {#if htmlLoadingId === msg.id && !htmlById[msg.id]}
                       <p class="html-view-note" role="status">正在取得原始 HTML…先顯示 Markdown 版（舊信會從伺服器重抓補齊）</p>
-                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
                     {:else if htmlErrorById[msg.id]}
                       <p class="html-view-note" role="alert">
                         原始 HTML 取得失敗，已改顯示 Markdown：{htmlErrorById[msg.id]}
                         <button type="button" class="html-retry-btn" onclick={() => retryHtml(msg)}>重試</button>
                       </p>
-                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
                     {:else if htmlById[msg.id]}
-                      {@const remoteCount = countRemoteImages(htmlById[msg.id])}
-                      {#if remoteCount > 0 && !htmlRemoteAllowed.has(msg.id)}
-                        <div class="remote-img-banner" role="status">
-                          <span>已封鎖 {remoteCount} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。</span>
-                          <button type="button" onclick={() => (htmlRemoteAllowed = new Set([...htmlRemoteAllowed, msg.id]))}>載入遠端圖片</button>
-                        </div>
-                      {/if}
                       <iframe
                         class="html-view-frame"
                         title="原始 HTML 郵件內容"
@@ -1059,12 +1124,12 @@
                         srcdoc={buildHtmlSrcdoc(htmlById[msg.id], {
                           emailId: msg.id,
                           attachments: msg.attachments,
-                          loadRemoteImages: htmlRemoteAllowed.has(msg.id)
+                          loadRemoteImages: remoteDecision(msg).load
                         })}
                       ></iframe>
                     {/if}
                   {:else}
-                    <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages resetKey={msg.id} />
+                    <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
                   {/if}
 
                   {#if msg.attachments.length > 0}

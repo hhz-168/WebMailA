@@ -33,6 +33,8 @@
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
+  import { normalizeSafeImageSender } from '@/lib/remoteImages'
+  import { applyRemoteImageSettings } from '@/lib/remoteImages.svelte'
 
   const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; hint: string; icon: typeof Sun }> = [
     { mode: 'dark', label: '深色', hint: '深綠夜間介面', icon: Moon },
@@ -290,6 +292,8 @@
     imapFolders: [],
     syncLimit: 100,
     autoSync: true,
+    remoteImagesMode: 'block',
+    safeImageSenders: [],
     smtpHost: '',
     smtpPort: 465,
     smtpSecurity: 'tls',
@@ -396,6 +400,8 @@
       imapFolders: s.imapFolders ?? [],
       syncLimit: Number(s.syncLimit) || 100,
       autoSync: s.autoSync !== false,
+      remoteImagesMode: s.remoteImagesMode === 'always' ? 'always' : 'block',
+      safeImageSenders: [...(s.safeImageSenders ?? [])],
       smtpHost: s.smtpHost ?? '',
       smtpPort: Number(s.smtpPort) || 465,
       smtpSecurity: s.smtpSecurity || 'tls',
@@ -403,6 +409,7 @@
       microsoftClientId: s.microsoftClientId ?? ''
     }
     baselineJson = formJson()
+    applyRemoteImageSettings(s)
   }
 
   async function loadSettings() {
@@ -434,6 +441,8 @@
       imapFolders: [...form.imapFolders],
       syncLimit: Math.min(1000, Math.max(1, Number(form.syncLimit) || 100)),
       autoSync: form.autoSync,
+      remoteImagesMode: form.remoteImagesMode,
+      safeImageSenders: [...form.safeImageSenders],
       smtpHost: form.smtpHost.trim(),
       smtpPort: Number(form.smtpPort) || 0,
       smtpSecurity: form.smtpSecurity,
@@ -467,6 +476,28 @@
     justSaved = false
     errorMessage = ''
     markTestStale()
+  }
+
+  let newSafeSender = $state('')
+  let safeSenderError = $state('')
+
+  function addSafeSender() {
+    const entry = normalizeSafeImageSender(newSafeSender)
+    if (!entry) {
+      safeSenderError = '請輸入有效的寄件人地址或網域（例如 bank@example.com 或 example.com）'
+      return
+    }
+    safeSenderError = ''
+    if (!form.safeImageSenders.includes(entry)) {
+      form.safeImageSenders = [...form.safeImageSenders, entry]
+      markDirty()
+    }
+    newSafeSender = ''
+  }
+
+  function removeSafeSender(entry: string) {
+    form.safeImageSenders = form.safeImageSenders.filter((e) => e !== entry)
+    markDirty()
   }
 
   /**
@@ -855,6 +886,83 @@
               </button>
             {/each}
           </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Eye size={16} /></span>
+            <div>
+              <h3>遠端圖片</h3>
+              <p>比照 Outlook：預設阻擋遠端圖片並在信件上方提示；安全寄件人的圖片自動載入。垃圾郵件中的圖片永遠不會自動載入。此清單只影響圖片，不影響垃圾郵件判定。</p>
+            </div>
+          </div>
+          <div class="theme-row" role="radiogroup" aria-label="遠端圖片預設">
+            <button
+              type="button"
+              class="theme-choice"
+              class:selected={form.remoteImagesMode === 'block'}
+              role="radio"
+              aria-checked={form.remoteImagesMode === 'block'}
+              onclick={() => { form.remoteImagesMode = 'block'; markDirty() }}
+            >
+              <span class="theme-choice-text">
+                <strong>阻擋（建議）</strong>
+                <span>顯示提示列，可顯示一次或信任寄件人</span>
+              </span>
+              {#if form.remoteImagesMode === 'block'}
+                <CheckCircle2 size={16} class="theme-choice-check" />
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="theme-choice"
+              class:selected={form.remoteImagesMode === 'always'}
+              role="radio"
+              aria-checked={form.remoteImagesMode === 'always'}
+              onclick={() => { form.remoteImagesMode = 'always'; markDirty() }}
+            >
+              <span class="theme-choice-text">
+                <strong>一律顯示</strong>
+                <span>所有寄件人的遠端圖片自動載入（垃圾郵件除外）</span>
+              </span>
+              {#if form.remoteImagesMode === 'always'}
+                <CheckCircle2 size={16} class="theme-choice-check" />
+              {/if}
+            </button>
+          </div>
+          <p class="card-note">安全寄件人清單（地址或 @網域；儲存後生效）：</p>
+          {#if form.safeImageSenders.length === 0}
+            <p class="card-note">目前沒有安全寄件人。在信件提示列點「一律顯示此寄件人的圖片」即可加入。</p>
+          {:else}
+            <ul class="safe-sender-list">
+              {#each form.safeImageSenders as entry (entry)}
+                <li>
+                  <span>{entry}</span>
+                  <button type="button" aria-label={`移除 ${entry}`} onclick={() => removeSafeSender(entry)}>
+                    <X size={13} /> 移除
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="safe-sender-add">
+            <input
+              type="text"
+              bind:value={newSafeSender}
+              placeholder="bank@example.com 或 example.com"
+              aria-label="新增安全寄件人"
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !isImeComposing(e)) {
+                  e.preventDefault()
+                  addSafeSender()
+                }
+              }}
+            />
+            <button type="button" onclick={addSafeSender}>加入清單</button>
+          </div>
+          {#if safeSenderError}
+            <p class="card-note safe-sender-error" role="alert">{safeSenderError}</p>
+          {/if}
         </section>
 
         <section class="card">
@@ -2347,5 +2455,55 @@
     gap: 10px;
     flex-wrap: wrap;
     align-items: center;
+  }
+  .safe-sender-list {
+    list-style: none;
+    margin: 0 0 10px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .safe-sender-list li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .safe-sender-list button,
+  .safe-sender-add button {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--forest);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .safe-sender-add {
+    display: flex;
+    gap: 8px;
+  }
+  .safe-sender-add input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--card);
+    color: var(--ink);
+    font-size: 13px;
+  }
+  .safe-sender-error {
+    color: var(--danger, #b42318);
   }
 </style>

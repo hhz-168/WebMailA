@@ -12,13 +12,34 @@
     blockRemoteImages?: boolean
     /** Identity of the message; changing it re-blocks remote images. */
     resetKey?: string
+    /** Controlled opt-in from the reader (shared with HTML view so
+     * both views load/block identically). Undefined = internal. */
+    remoteImagesAllowed?: boolean
+    onShowRemoteImages?: () => void
+    /** Reader renders the unified banner itself. */
+    hideRemoteBanner?: boolean
   }
-  let { markdown, class: className = '', lazy = true, blockRemoteImages = false, resetKey = '' }: Props = $props()
+  let {
+    markdown,
+    class: className = '',
+    lazy = true,
+    blockRemoteImages = false,
+    resetKey = '',
+    remoteImagesAllowed,
+    onShowRemoteImages,
+    hideRemoteBanner = false
+  }: Props = $props()
 
   // Per-message opt-in: loadedFor remembers which message the user
   // approved, so switching messages blocks remote images again.
   let loadedFor = $state<string | null>(null)
-  const remoteAllowed = $derived(!blockRemoteImages || loadedFor === resetKey)
+  const remoteAllowed = $derived(
+    remoteImagesAllowed ?? (!blockRemoteImages || loadedFor === resetKey)
+  )
+  function showRemoteImages() {
+    if (onShowRemoteImages) onShowRemoteImages()
+    else loadedFor = resetKey
+  }
   const html = $derived(
     renderMarkdown(markdown, { lazyImages: lazy, blockRemoteImages: !remoteAllowed })
   )
@@ -30,7 +51,7 @@
 
     const blockedImg = target.closest<HTMLImageElement>('img[data-remote-src]')
     if (blockedImg) {
-      loadedFor = resetKey
+      showRemoteImages()
       return
     }
 
@@ -54,7 +75,7 @@
       event.preventDefault()
       return
     }
-    if (/^(https?:|mailto:)/i.test(href)) {
+    if (/^(https?:|mailto:|tel:|sms:)/i.test(href)) {
       event.preventDefault()
       void openExternal(href)
     } else if (href.startsWith('#')) {
@@ -68,11 +89,11 @@
   }
 </script>
 
-{#if blockedCount > 0}
+{#if blockedCount > 0 && !hideRemoteBanner}
   <div class="remote-img-banner" role="status">
     <ImageOff size={15} strokeWidth={2} />
     <span>已封鎖 {blockedCount} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。</span>
-    <button type="button" onclick={() => (loadedFor = resetKey)}>載入遠端圖片</button>
+    <button type="button" onclick={showRemoteImages}>顯示圖片</button>
   </div>
 {/if}
 <div class="md-body {className}" onclick={handleClick} use:lazyMedia={lazy}>

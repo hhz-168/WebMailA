@@ -14,6 +14,63 @@ pub const MAX_SYNC_LIMIT: u32 = 1000;
 pub const MAX_IMAP_FOLDERS: usize = 200;
 pub const MAX_FOLDER_NAME_CHARS: usize = 512;
 pub const MAX_DISPLAY_NAME_CHARS: usize = 200;
+/// Remote-image policy (Outlook-style): "block" (default; safe
+/// senders auto-load) or "always" (every sender auto-loads).
+/// Junk-folder mail never auto-loads regardless (enforced in UI).
+pub const REMOTE_IMAGES_BLOCK: &str = "block";
+pub const REMOTE_IMAGES_ALWAYS: &str = "always";
+pub const MAX_SAFE_IMAGE_SENDERS: usize = 1000;
+
+/// Canonical safe-image-sender entry: a full address
+/// (`user@example.com`) or a domain (`@example.com`, Outlook's
+/// "add the domain" form; a bare `example.com` input is stored
+/// with the `@`). Lowercased; `None` when malformed.
+pub fn normalize_safe_image_sender(raw: &str) -> Option<String> {
+    let value = raw.trim().to_ascii_lowercase();
+    if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if let Some(domain) = value.strip_prefix('@') {
+        return is_valid_host(domain).then(|| format!("@{domain}"));
+    }
+    if value.contains('@') {
+        return is_valid_email_address(&value).then_some(value);
+    }
+    // Bare domain input.
+    is_valid_host(&value).then(|| format!("@{value}"))
+}
+
+pub fn normalize_safe_image_senders(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in list {
+        if let Some(entry) = normalize_safe_image_sender(entry) {
+            if !out.contains(&entry) {
+                out.push(entry);
+                if out.len() >= MAX_SAFE_IMAGE_SENDERS {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when `from_email` matches a safe entry (exact address or
+/// domain entry). Case-insensitive.
+pub fn is_safe_image_sender(safe: &[String], from_email: &str) -> bool {
+    let from = from_email.trim().to_ascii_lowercase();
+    if from.is_empty() {
+        return false;
+    }
+    safe.iter().any(|entry| {
+        let entry = entry.trim().to_ascii_lowercase();
+        if let Some(domain) = entry.strip_prefix('@') {
+            from.rsplit('@').next().is_some_and(|d| d == domain)
+        } else {
+            entry == from
+        }
+    })
+}
 
 /// Normalized dedupe key matching `folder_names_equal` semantics:
 /// modified-UTF-7 decoded, exact case except an INBOX head segment.
@@ -80,6 +137,14 @@ pub struct AccountSettings {
     /// Watch the IMAP folder with IDLE and sync automatically on new mail.
     #[serde(default = "default_auto_sync")]
     pub auto_sync: bool,
+    /// block | always (see REMOTE_IMAGES_*).
+    #[serde(default = "default_remote_images_mode")]
+    pub remote_images_mode: String,
+    /// Safe senders/domains whose remote images auto-load in
+    /// block mode (Outlook Safe Senders, images only: this list
+    /// never affects junk filtering or mail movement).
+    #[serde(default)]
+    pub safe_image_senders: Vec<String>,
     pub smtp_host: String,
     pub smtp_port: u16,
     /// tls | starttls | none
@@ -97,6 +162,7 @@ pub const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "name", "email", "username", "password", "imapHost", "imapPort",
     "imapSecurity", "imapFolder", "imapFolders", "syncLimit", "autoSync",
     "smtpHost", "smtpPort", "smtpSecurity", "authMode", "microsoftClientId",
+    "remoteImagesMode", "safeImageSenders",
     "microsoftRefreshToken", "microsoftAccessToken",
     "microsoftAccessTokenExpiresAt", "microsoftAccountEmail",
     "microsoftNeedsRelogin",
@@ -130,6 +196,8 @@ impl Default for AccountSettings {
             imap_folders: Vec::new(),
             sync_limit: DEFAULT_SYNC_LIMIT,
             auto_sync: true,
+            remote_images_mode: default_remote_images_mode(),
+            safe_image_senders: Vec::new(),
             smtp_host: String::new(),
             smtp_port: DEFAULT_SMTP_PORT,
             smtp_security: "tls".to_string(),
@@ -301,6 +369,12 @@ impl AccountSettings {
             self.sync_limit = DEFAULT_SYNC_LIMIT;
         }
         self.sync_limit = self.sync_limit.min(MAX_SYNC_LIMIT);
+        self.remote_images_mode = if self.remote_images_mode.trim() == REMOTE_IMAGES_ALWAYS {
+            REMOTE_IMAGES_ALWAYS.to_string()
+        } else {
+            REMOTE_IMAGES_BLOCK.to_string()
+        };
+        self.safe_image_senders = normalize_safe_image_senders(&self.safe_image_senders);
         self
     }
 
@@ -345,6 +419,20 @@ impl AccountSettings {
         }
         if self.name.chars().count() > MAX_DISPLAY_NAME_CHARS {
             return Err(format!("顯示名稱太長（最多 {MAX_DISPLAY_NAME_CHARS} 個字）"));
+        }
+        if !matches!(
+            self.remote_images_mode.as_str(),
+            REMOTE_IMAGES_BLOCK | REMOTE_IMAGES_ALWAYS
+        ) {
+            return Err("遠端圖片模式無效".to_string());
+        }
+        if self.safe_image_senders.len() > MAX_SAFE_IMAGE_SENDERS
+            || self
+                .safe_image_senders
+                .iter()
+                .any(|e| normalize_safe_image_sender(e).is_none())
+        {
+            return Err("安全寄件人清單無效".to_string());
         }
         Ok(())
     }
@@ -441,6 +529,21 @@ impl AccountSettings {
                 return Err(format!("顯示名稱太長（最多 {MAX_DISPLAY_NAME_CHARS} 個字）"));
             }
         }
+        if let Some(mode) = &update.remote_images_mode {
+            if !matches!(mode.trim(), REMOTE_IMAGES_BLOCK | REMOTE_IMAGES_ALWAYS) {
+                return Err(format!("遠端圖片模式無效：{mode}"));
+            }
+        }
+        if let Some(safe) = &update.safe_image_senders {
+            if safe.len() > MAX_SAFE_IMAGE_SENDERS {
+                return Err(format!("安全寄件人最多 {MAX_SAFE_IMAGE_SENDERS} 個"));
+            }
+            for entry in safe {
+                if normalize_safe_image_sender(entry).is_none() {
+                    return Err(format!("安全寄件人格式無效：{}", entry.trim()));
+                }
+            }
+        }
         let mut next = self.clone();
         if let Some(v) = &update.name {
             next.name = v.clone();
@@ -495,6 +598,12 @@ impl AccountSettings {
         if let Some(v) = &update.microsoft_client_id {
             next.microsoft_client_id = v.trim().to_string();
         }
+        if let Some(v) = &update.remote_images_mode {
+            next.remote_images_mode = v.trim().to_string();
+        }
+        if let Some(v) = &update.safe_image_senders {
+            next.safe_image_senders = v.clone();
+        }
         // Tokens are bound to (client ID, account email). Changing either
         // invalidates the stored grant: drop the tokens so mail paths
         // ask for a fresh Microsoft sign-in instead of presenting a
@@ -512,6 +621,10 @@ impl AccountSettings {
 
 fn default_auto_sync() -> bool {
     true
+}
+
+fn default_remote_images_mode() -> String {
+    REMOTE_IMAGES_BLOCK.to_string()
 }
 
 /// Single-@ address with non-empty local/domain parts and no whitespace or
@@ -620,6 +733,9 @@ pub struct PublicSettings {
     pub imap_folders: Vec<String>,
     pub sync_limit: u32,
     pub auto_sync: bool,
+    /// block | always
+    pub remote_images_mode: String,
+    pub safe_image_senders: Vec<String>,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_security: String,
@@ -650,6 +766,8 @@ impl From<&AccountSettings> for PublicSettings {
             imap_folders: s.sync_folders(),
             sync_limit: s.sync_limit,
             auto_sync: s.auto_sync,
+            remote_images_mode: s.remote_images_mode.clone(),
+            safe_image_senders: s.safe_image_senders.clone(),
             smtp_host: s.smtp_host.clone(),
             smtp_port: s.smtp_port,
             smtp_security: s.smtp_security.clone(),
@@ -695,6 +813,10 @@ pub struct SettingsUpdate {
     /// password | microsoftOAuth2
     pub auth_mode: Option<String>,
     pub microsoft_client_id: Option<String>,
+    /// block | always; absent keeps stored value.
+    pub remote_images_mode: Option<String>,
+    /// Full replacement list; absent keeps stored list.
+    pub safe_image_senders: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -714,6 +836,8 @@ mod tests {
             imap_folders: vec!["INBOX".into(), "專案".into()],
             sync_limit: 250,
             auto_sync: false,
+            remote_images_mode: "block".into(),
+            safe_image_senders: vec!["bank@example.com".into()],
             smtp_host: "smtp.example.com".into(),
             smtp_port: 1587,
             smtp_security: "starttls".into(),
@@ -744,6 +868,39 @@ mod tests {
         assert!(!next.auto_sync);
         assert_eq!(next.smtp_host, "smtp.example.com");
         assert_eq!(next.smtp_port, 1587);
+    }
+
+    #[test]
+    fn remote_image_settings_partial_update_and_validation() {
+        // Absent fields keep stored values.
+        let update: SettingsUpdate = serde_json::from_str(r#"{"name":"小明"}"#).unwrap();
+        let next = stored().apply_update(&update).unwrap();
+        assert_eq!(next.remote_images_mode, "block");
+        assert_eq!(next.safe_image_senders, vec!["bank@example.com".to_string()]);
+        // Explicit replace normalizes case/domain form and dedupes.
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"remoteImagesMode":"always","safeImageSenders":["News@Example.COM","example.org","@example.org"]}"#,
+        )
+        .unwrap();
+        let next = stored().apply_update(&update).unwrap();
+        assert_eq!(next.remote_images_mode, "always");
+        assert_eq!(
+            next.safe_image_senders,
+            vec!["news@example.com".to_string(), "@example.org".to_string()]
+        );
+        // Invalid mode / entry rejected, not silently rewritten.
+        let bad: SettingsUpdate =
+            serde_json::from_str(r#"{"remoteImagesMode":"sometimes"}"#).unwrap();
+        assert!(stored().apply_update(&bad).is_err());
+        let bad: SettingsUpdate =
+            serde_json::from_str(r#"{"safeImageSenders":["not an address"]}"#).unwrap();
+        assert!(stored().apply_update(&bad).is_err());
+        // Matching: exact address and domain entry, case-insensitive.
+        let safe = vec!["bank@example.com".to_string(), "@news.example".to_string()];
+        assert!(is_safe_image_sender(&safe, "Bank@Example.com"));
+        assert!(is_safe_image_sender(&safe, "anyone@news.example"));
+        assert!(!is_safe_image_sender(&safe, "other@example.com"));
+        assert!(!is_safe_image_sender(&safe, "anyone@sub.news.example"));
     }
 
     #[test]

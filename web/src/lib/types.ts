@@ -242,6 +242,9 @@ export interface SettingsPublic {
   imapFolders: string[]
   syncLimit: number
   autoSync: boolean
+  /** block | always */
+  remoteImagesMode: string
+  safeImageSenders: string[]
   smtpHost: string
   smtpPort: number
   smtpSecurity: MailSecurity | string
@@ -270,6 +273,9 @@ export interface SettingsUpdate {
   imapFolders: string[]
   syncLimit: number
   autoSync: boolean
+  /** block | always */
+  remoteImagesMode: string
+  safeImageSenders: string[]
   smtpHost: string
   smtpPort: number
   smtpSecurity: string
