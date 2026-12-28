@@ -19,7 +19,6 @@
     Pencil,
     Send,
     ShieldAlert,
-    ShieldCheck,
     Reply,
     ReplyAll,
     RotateCcw,
@@ -33,7 +32,6 @@
   import MarkdownView from './MarkdownView.svelte'
   import AttachmentCard from './AttachmentCard.svelte'
   import type { AppInfo, Attachment, AuthResults, BulkAction, CalendarInvite, Email, LabelInfo, ThreadDetail, ThreadSummary } from '@/lib/types'
-  import { isPreviewableAttachment } from '@/lib/attachmentPreview'
   import {
     KEYBOARD_HINTS,
     contactLabel,
@@ -42,12 +40,12 @@
     folderLabel,
     formatFullDate,
     formatInviteWhen,
-    formatRelative,
     formatShortDate,
     previewText
   } from '@/lib/format'
   import { api, copyText, ApiError } from '@/lib/api'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
+  import { densityState } from '@/lib/density.svelte'
   import { threadQuickActions } from '@/lib/actions'
   import { safeLabelColor } from '@/lib/labels'
   import { pushToast } from '@/lib/toast.svelte'
@@ -141,7 +139,6 @@
     threadQuickActions(messages.length > 0 ? messages.map((m) => m.folder) : latestFolder)
   )
   const busyTitle = '上一項操作處理中，請稍候'
-  const participants = $derived(summary?.participants ?? [])
   const olderMessages = $derived(messages.slice(0, -1))
   // One older message keeps its own collapsed card (a group row
   // would just add a click); two or more fold into one row.
@@ -245,14 +242,6 @@
   function joinedRecipients(list: Email['to']): string {
     if (!list || list.length === 0) return '（無）'
     return list.map((c) => contactName(c)).join('、')
-  }
-
-  function previewNames(list: Array<{ name: string; email: string }>): string {
-    const names = list.map((c) => contactName(c))
-    if (names.length === 0) return '你'
-    if (names.length === 1) return names[0]
-    if (names.length === 2) return `${names[0]}、${names[1]}`
-    return `${names[0]}、${names[1]} 等 ${names.length} 人`
   }
 
   function rawPath(email: Email | null): string {
@@ -388,6 +377,13 @@
   function canShowHtml(email: Email): boolean {
     return !noHtmlIds.has(email.id) && Boolean(email.hasHtml || hasOriginal(email))
   }
+
+  // The HTML/Markdown switch lives once in the subject row (not a
+  // row per message body); it targets the first expanded message
+  // that actually has an HTML part. The preference itself is global.
+  const viewToggleMsg = $derived(
+    messages.find((m) => expandedIds.has(m.id) && canShowHtml(m)) ?? null
+  )
 
   function setReaderView(view: ReaderView, email: Email) {
     setReaderViewPref(view)
@@ -839,106 +835,51 @@
     <div class="reader-scroll scroll-area" bind:this={scrollEl}>
       <div class="reader-inner">
         <header class="subject-block">
-          <div class="subject-eyebrow">
-            {#if summary}
-              {#each summary.labels as lid (lid)}
-                {@const lm = labelMeta(lid)}
-                <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={`標籤：${lm.name}`}>
-                  <span class="subject-label-dot" style:background={safeLabelColor(lm.color)}></span>
-                  {lm.name}
-                  <button
-                    type="button"
-                    class="subject-label-remove"
-                    disabled={busy}
-                    title={`移除標籤「${lm.name}」`}
-                    aria-label={`移除標籤「${lm.name}」`}
-                    onclick={() => summary && onRemoveLabel(summary, lm.id)}
-                  >
-                    <X size={10} strokeWidth={2.8} />
-                  </button>
-                </span>
-              {/each}
-              {#if summary.draft}<span class="subject-chip draft">草稿</span>{/if}
-              {#if summary.important}<span class="subject-chip important">重要</span>{/if}
-            {/if}
-            <span class="subject-eyebrow-date">{latest ? formatFullDate(latest.date) : ''}</span>
-          </div>
-
           <h1 class="thread-subject" title={thread.subject}>{thread.subject}</h1>
-
-          <div class="subject-meta">
-            <div class="subject-people">
-              <div class="avatar-stack" aria-hidden="true">
-                {#each participants.slice(0, 4) as p, i (p.email + i)}
-                  <span class="stack-item" style={`z-index:${10 - i}`}>
-                    <Avatar name={contactName(p)} email={p.email} size={26} />
-                  </span>
-                {/each}
-              </div>
-              <div class="subject-people-text">
-                <span class="people-names" title={participants.map((p) => contactLabel(p)).join('、')}>{previewNames(participants)}</span>
-                <span class="people-sub">
-                  {messages.length > 1 ? `共 ${messages.length} 封郵件 · ` : ''}最後更新 {latest ? formatRelative(latest.date) : ''}
-                </span>
-              </div>
+          {#if summary}
+            {#each summary.labels as lid (lid)}
+              {@const lm = labelMeta(lid)}
+              <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={`標籤：${lm.name}`}>
+                <span class="subject-label-dot" style:background={safeLabelColor(lm.color)}></span>
+                {lm.name}
+                <button
+                  type="button"
+                  class="subject-label-remove"
+                  disabled={busy}
+                  title={`移除標籤「${lm.name}」`}
+                  aria-label={`移除標籤「${lm.name}」`}
+                  onclick={() => summary && onRemoveLabel(summary, lm.id)}
+                >
+                  <X size={10} strokeWidth={2.8} />
+                </button>
+              </span>
+            {/each}
+            {#if summary.draft}<span class="subject-chip draft">草稿</span>{/if}
+            {#if summary.important}<span class="subject-chip important">重要</span>{/if}
+          {/if}
+          {#if messages.length > 1}
+            <span class="subject-chip thread-count" title={`共 ${messages.length} 封郵件`}>{messages.length} 封</span>
+          {/if}
+          {#if viewToggleMsg}
+            <div class="reader-view-toggle" role="tablist" aria-label="內文檢視方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={readerView === 'html'}
+                class:active={readerView === 'html'}
+                title="以原始 HTML 顯示內文"
+                onclick={() => viewToggleMsg && setReaderView('html', viewToggleMsg)}
+              >HTML</button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={readerView === 'markdown'}
+                class:active={readerView === 'markdown'}
+                title="以 Markdown 顯示內文"
+                onclick={() => viewToggleMsg && setReaderView('markdown', viewToggleMsg)}
+              >Markdown</button>
             </div>
-            {#if latest && latest.folder !== 'drafts'}
-              <div class="subject-actions">
-                <button type="button" class="subject-action-btn primary" onclick={() => onReply(latest)}>
-                  <Reply size={14} strokeWidth={2.1} />
-                  回覆
-                </button>
-                <button type="button" class="subject-action-btn" onclick={() => onReplyAll(latest)} title="全部回覆">
-                  <ReplyAll size={14} strokeWidth={2.1} />
-                  <span class="action-label">全部回覆</span>
-                </button>
-                <button type="button" class="subject-action-btn" onclick={() => onForward(latest)} title="轉寄">
-                  <Forward size={14} strokeWidth={2.1} />
-                  <span class="action-label">轉寄</span>
-                </button>
-                {#if hasOriginal(latest)}
-                  <button
-                    type="button"
-                    class="subject-action-btn"
-                    onclick={() => downloadOriginal(latest)}
-                    disabled={emlBusyId === latest.id}
-                    title={emlBusyId === latest.id ? '正在從郵件伺服器抓取原文…' : '從郵件伺服器重抓原始郵件 (.eml) 下載'}
-                  >
-                    <Download size={14} strokeWidth={2.1} />
-                    <span class="action-label">{emlBusyId === latest.id ? '抓取中…' : '下載原文'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="subject-action-btn"
-                    onclick={() => openForwardOriginal(latest)}
-                    title="把原始郵件以 .eml 附件轉寄"
-                  >
-                    <Send size={14} strokeWidth={2.1} />
-                    <span class="action-label">轉寄原文</span>
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    class="subject-action-btn"
-                    disabled
-                    title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
-                  >
-                    <Download size={14} strokeWidth={2.1} />
-                    <span class="action-label">下載原文</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="subject-action-btn"
-                    disabled
-                    title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
-                  >
-                    <Send size={14} strokeWidth={2.1} />
-                    <span class="action-label">轉寄原文</span>
-                  </button>
-                {/if}
-              </div>
-            {/if}
-          </div>
+          {/if}
         </header>
 
         <div class="messages">
@@ -971,24 +912,23 @@
             {#if expanded}
               <article class="message-card expanded" class:latest={isLatest}>
                 <div class="msg-head">
-                  <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={42} />
+                  <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={densityState.mode === 'compact' ? 30 : 34} />
                   <div class="msg-from">
                     <div class="msg-from-line">
                       <span class="msg-sender" title={contactLabel(msg.from)}>{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
                       {#if isMe(msg.from.email)}<span class="you-chip">你</span>{/if}
-                      {#each authBadges(msg.auth) as badge (badge.label)}
-                        <span class="auth-badge {badge.tone}" title={badge.title}>
-                          {#if badge.tone === 'pass'}<ShieldCheck size={11} />{:else if badge.tone === 'fail'}<ShieldAlert size={11} />{/if}
-                          {badge.label} {badge.result}
-                        </span>
-                      {/each}
                       {#if !msg.read}<span class="unread-pill">未讀</span>{/if}
                       {#if msg.folder === 'drafts'}<span class="draft-pill">草稿</span>{/if}
-                    </div>
-                    <div class="msg-to-line">
-                      <span class="truncate" title={`寄給 ${msg.to.map(contactLabel).join('、')}${msg.cc.length > 0 ? ` · 副本 ${msg.cc.map(contactLabel).join('、')}` : ''}`}>寄給 {joinedRecipients(msg.to)}{#if msg.cc.length > 0} · 副本 {joinedRecipients(msg.cc)}{/if}</span>
-                      <button type="button" class="details-toggle" onclick={() => toggleDetails(msg.id)} aria-expanded={detailsOpen}>
-                        {detailsOpen ? '收起' : '詳細'}
+                      <span class="msg-to truncate" title={`寄給 ${msg.to.map(contactLabel).join('、')}${msg.cc.length > 0 ? ` · 副本 ${msg.cc.map(contactLabel).join('、')}` : ''}`}>寄給 {joinedRecipients(msg.to)}{#if msg.cc.length > 0} · 副本 {joinedRecipients(msg.cc)}{/if}</span>
+                      <button
+                        type="button"
+                        class="details-toggle"
+                        onclick={() => toggleDetails(msg.id)}
+                        aria-expanded={detailsOpen}
+                        title={detailsOpen ? '收起寄件詳情（含 DKIM/SPF/DMARC 驗證）' : '查看寄件詳情（含 DKIM/SPF/DMARC 驗證）'}
+                        aria-label={detailsOpen ? '收起寄件詳情' : '查看寄件詳情'}
+                      >
+                        {detailsOpen ? '收起' : '詳情'}
                         {#if detailsOpen}<ChevronUp size={12} />{:else}<ChevronDown size={12} />{/if}
                       </button>
                     </div>
@@ -1016,10 +956,63 @@
                   </div>
                   <div class="msg-head-right">
                     <span class="msg-date" title={formatFullDate(msg.date)}>{formatShortDate(msg.date)}</span>
+                    {#if msg.folder !== 'drafts'}
+                      <div class="msg-actions" role="group" aria-label="郵件動作">
+                        <button type="button" class="msg-action-btn primary" onclick={() => onReply(msg)} title="回覆" aria-label="回覆">
+                          <Reply size={15} strokeWidth={2.1} />
+                        </button>
+                        <button type="button" class="msg-action-btn" onclick={() => onReplyAll(msg)} title="全部回覆" aria-label="全部回覆">
+                          <ReplyAll size={15} strokeWidth={2.1} />
+                        </button>
+                        <button type="button" class="msg-action-btn" onclick={() => onForward(msg)} title="轉寄" aria-label="轉寄">
+                          <Forward size={15} strokeWidth={2.1} />
+                        </button>
+                        {#if hasOriginal(msg)}
+                          <button
+                            type="button"
+                            class="msg-action-btn"
+                            onclick={() => downloadOriginal(msg)}
+                            disabled={emlBusyId === msg.id}
+                            title={emlBusyId === msg.id ? '正在從郵件伺服器抓取原文…' : '下載原文（從郵件伺服器重抓 .eml）'}
+                            aria-label="下載原文"
+                          >
+                            <Download size={15} strokeWidth={2.1} />
+                          </button>
+                          <button
+                            type="button"
+                            class="msg-action-btn"
+                            onclick={() => openForwardOriginal(msg)}
+                            title="轉寄原文（把原始郵件以 .eml 附件轉寄）"
+                            aria-label="轉寄原文"
+                          >
+                            <Send size={15} strokeWidth={2.1} />
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            class="msg-action-btn"
+                            disabled
+                            title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
+                            aria-label="下載原文（無原始郵件）"
+                          >
+                            <Download size={15} strokeWidth={2.1} />
+                          </button>
+                          <button
+                            type="button"
+                            class="msg-action-btn"
+                            disabled
+                            title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
+                            aria-label="轉寄原文（無原始郵件）"
+                          >
+                            <Send size={15} strokeWidth={2.1} />
+                          </button>
+                        {/if}
+                      </div>
+                    {/if}
                     {#if !isLatest}
                       <button
                         type="button"
-                        class="icon-btn icon-btn-sm"
+                        class="msg-action-btn"
                         onclick={() => toggleExpanded(msg.id)}
                         title="收合這封郵件"
                         aria-label="收合這封郵件"
@@ -1029,6 +1022,21 @@
                     {/if}
                   </div>
                 </div>
+
+                  {#if msg.attachments.length > 0}
+                    <div class="attachments" role="group" aria-label={`附件（${msg.attachments.length}）`}>
+                      {#each msg.attachments as att (att.id)}
+                        <AttachmentCard
+                          attachment={att}
+                          emailId={msg.id}
+                          onlyofficeEnabled={appInfo?.onlyofficeEnabled ?? false}
+                          onView={onViewAttachment}
+                          {onOpenOffice}
+                          {onDownload}
+                        />
+                      {/each}
+                    </div>
+                  {/if}
 
                 <div class="msg-body">
                   {#if msg.folder === 'drafts'}
@@ -1117,24 +1125,6 @@
                     </section>
                   {/if}
 
-                  {#if canShowHtml(msg)}
-                    <div class="reader-view-toggle" role="tablist" aria-label="內文檢視方式">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={readerView === 'html'}
-                        class:active={readerView === 'html'}
-                        onclick={() => setReaderView('html', msg)}
-                      >原始 HTML</button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={readerView === 'markdown'}
-                        class:active={readerView === 'markdown'}
-                        onclick={() => setReaderView('markdown', msg)}
-                      >Markdown</button>
-                    </div>
-                  {/if}
                   {#if remoteCountFor(msg) > 0 && !remoteDecision(msg).load}
                     <div class="remote-img-banner" role="status">
                       <span>
@@ -1174,82 +1164,19 @@
                     <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
                   {/if}
 
-                  {#if msg.attachments.length > 0}
-                    <div class="attachments">
-                      <div class="attachments-title">
-                        <Paperclip size={14} strokeWidth={2.1} />
-                        <span>附件</span>
-                        <span class="attachments-count">{msg.attachments.length}</span>
-                        {#if msg.attachments.some((a) => isPreviewableAttachment(a.name, a.kind))}
-                          <span class="attachments-hint">點「檢視」免下載唯讀開啟</span>
-                        {/if}
-                      </div>
-                      <div class="attachment-grid">
-                        {#each msg.attachments as att (att.id)}
-                          <AttachmentCard
-                            attachment={att}
-                            emailId={msg.id}
-                            onlyofficeEnabled={appInfo?.onlyofficeEnabled ?? false}
-                            onView={onViewAttachment}
-                            {onOpenOffice}
-                            {onDownload}
-                          />
-                        {/each}
-                      </div>
-                    </div>
-                  {/if}
-
-                  {#if msg.folder !== 'drafts' && (!isLatest || hasOriginal(msg))}
-                    <div class="msg-inline-actions">
-                      {#if !isLatest}
-                        <button type="button" class="inline-reply-btn" onclick={() => onReply(msg)}>
-                          <Reply size={14} />
-                          回覆這封
-                        </button>
-                      {/if}
-                      {#if hasOriginal(msg)}
-                        <button
-                          type="button"
-                          class="inline-reply-btn"
-                          onclick={() => downloadOriginal(msg)}
-                          disabled={emlBusyId === msg.id}
-                          title="從郵件伺服器重抓原始郵件 (.eml) 下載"
-                        >
-                          <Download size={14} />
-                          {emlBusyId === msg.id ? '抓取中…' : '下載原始郵件 (.eml)'}
-                        </button>
-                        <button type="button" class="inline-reply-btn" onclick={() => openForwardOriginal(msg)}>
-                          <Send size={14} />
-                          轉寄原文
-                        </button>
-                      {/if}
-                      {#if !isLatest}
-                        <button type="button" class="inline-reply-btn" onclick={() => toggleExpanded(msg.id)}>
-                          <ChevronUp size={14} />
-                          收合
-                        </button>
-                      {/if}
-                    </div>
-                  {/if}
                 </div>
               </article>
             {:else}
               <article class="message-card collapsed">
-                <button type="button" class="collapsed-head" onclick={() => expand(msg.id)} aria-expanded="false">
-                  <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={30} />
-                  <div class="collapsed-main">
-                    <div class="collapsed-line">
-                      <span class="collapsed-sender">{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
-                      <span class="collapsed-snippet truncate">{previewText(msg.snippet || msg.bodyMd, 90)}</span>
-                    </div>
-                    <div class="collapsed-sub">
-                      {#if !msg.read}<span class="unread-dot"></span>{/if}
-                      {formatShortDate(msg.date)}
-                      {#if msg.attachments.length > 0}
-                        <span class="collapsed-att"><Paperclip size={11} /> {msg.attachments.length}</span>
-                      {/if}
-                    </div>
-                  </div>
+                <button type="button" class="collapsed-head" onclick={() => expand(msg.id)} aria-expanded="false" title="展開這封郵件">
+                  <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={26} />
+                  <span class="collapsed-sender">{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
+                  {#if !msg.read}<span class="unread-dot" title="未讀"></span>{/if}
+                  <span class="collapsed-snippet truncate">{previewText(msg.snippet || msg.bodyMd, 90)}</span>
+                  {#if msg.attachments.length > 0}
+                    <span class="collapsed-att"><Paperclip size={11} /> {msg.attachments.length}</span>
+                  {/if}
+                  <span class="collapsed-date">{formatShortDate(msg.date)}</span>
                   <span class="collapsed-expand"><ChevronDown size={16} /></span>
                 </button>
               </article>
@@ -1478,32 +1405,43 @@
   .reader-inner {
     max-width: 840px;
     margin: 0 auto;
-    padding: 30px 34px 28px;
+    padding: 16px 34px 28px;
     animation: fade-up 0.32s var(--ease-out);
   }
 
-  /* ---------- Subject block ---------- */
+  /* ---------- Subject block (Outlook-style single row) ---------- */
   .subject-block {
-    padding-bottom: 22px;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .subject-eyebrow {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 6px;
-    min-height: 22px;
+    gap: 6px 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .thread-subject {
+    flex: 1 1 auto;
+    min-width: 120px;
+    margin: 0;
+    font-size: 19px;
+    font-weight: 650;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .subject-label {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: 7px;
-    font-size: 11px;
+    flex: none;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 6px;
+    font-size: 10.5px;
     font-weight: 700;
     color: var(--ink-2);
     background: color-mix(in srgb, var(--tag-color) var(--tag-tint), transparent);
@@ -1518,10 +1456,11 @@
   .subject-chip {
     display: inline-flex;
     align-items: center;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: 7px;
-    font-size: 11px;
+    flex: none;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 6px;
+    font-size: 10.5px;
     font-weight: 750;
   }
 
@@ -1535,134 +1474,20 @@
     background: rgba(var(--gold-rgb), 0.17);
   }
 
-  .subject-eyebrow-date {
-    margin-left: auto;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--faint);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .thread-subject {
-    margin: 10px 0 0;
-    font-family: var(--font-display);
-    font-size: clamp(26px, 2.4vw, 34px);
-    font-weight: 620;
-    line-height: 1.22;
-    letter-spacing: -0.025em;
-    color: var(--ink);
-    text-wrap: balance;
-    overflow-wrap: anywhere;
-  }
-
-  .subject-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    margin-top: 18px;
-    flex-wrap: wrap;
-  }
-
-  .subject-people {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .avatar-stack {
-    display: flex;
-    align-items: center;
-    padding-left: 4px;
-    flex: none;
-  }
-
-  .stack-item {
-    margin-left: -6px;
-    border-radius: 50%;
-    box-shadow: 0 0 0 2px var(--surface);
-  }
-
-  .subject-people-text {
-    display: flex;
-    flex-direction: column;
-    line-height: 1.3;
-    min-width: 0;
-  }
-
-  .people-names {
-    font-size: 13px;
-    font-weight: 750;
-    color: var(--ink);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .people-sub {
-    font-size: 11.5px;
-    font-weight: 550;
+  .subject-chip.thread-count {
     color: var(--muted);
-  }
-
-  .subject-actions {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex: none;
-  }
-
-  .subject-action-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 32px;
-    padding: 0 11px;
-    border-radius: 10px;
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--ink-2);
-    background: rgba(var(--ink-rgb), 0.055);
-    transition:
-      background-color 0.15s var(--ease),
-      color 0.15s var(--ease),
-      transform 0.15s var(--ease);
-  }
-
-  .subject-action-btn:disabled {
-    opacity: 0.42;
-    cursor: not-allowed;
-  }
-
-  .subject-action-btn:hover:not(:disabled) {
-    background: rgba(var(--ink-rgb), 0.095);
-    color: var(--ink);
-  }
-
-  .subject-action-btn:active {
-    transform: scale(0.97);
-  }
-
-  .subject-action-btn.primary {
-    color: #fffaf3;
-    background: linear-gradient(180deg, #2b7560, var(--forest-solid));
-    box-shadow: 0 8px 16px -10px rgba(var(--forest-rgb), 0.65);
-  }
-
-  .subject-action-btn.primary:hover {
-    color: #fffaf3;
-    filter: brightness(1.07);
+    background: rgba(var(--ink-rgb), 0.06);
+    font-variant-numeric: tabular-nums;
   }
 
   /* ---------- Messages ---------- */
   .messages {
-    padding-top: 22px;
+    padding-top: 12px;
   }
 
   .message-card + .message-card {
-    margin-top: 22px;
-    padding-top: 22px;
+    margin-top: 14px;
+    padding-top: 14px;
     border-top: 1px solid var(--line);
   }
 
@@ -1674,8 +1499,9 @@
 
   .msg-head {
     display: flex;
-    align-items: flex-start;
-    gap: 12px;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
   }
 
   .msg-from {
@@ -1686,16 +1512,28 @@
   .msg-from-line {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: 6px;
-    min-height: 21px;
+    min-height: 22px;
+    min-width: 0;
   }
 
   .msg-sender {
-    font-size: 14px;
+    flex: none;
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13.5px;
     font-weight: 800;
     color: var(--ink);
     letter-spacing: -0.005em;
+  }
+
+  .msg-to {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 11.5px;
+    color: var(--muted);
   }
 
   .you-chip,
@@ -1726,22 +1564,13 @@
     background: var(--ember-soft);
   }
 
-  .msg-to-line {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-top: 1px;
-    font-size: 11.5px;
-    color: var(--muted);
-    min-width: 0;
-  }
-
   .details-toggle {
     display: inline-flex;
     align-items: center;
     gap: 2px;
     flex: none;
     height: 20px;
+    white-space: nowrap;
     padding: 0 5px;
     border-radius: 6px;
     font-size: 10.5px;
@@ -1793,8 +1622,56 @@
   .msg-head-right {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 6px;
     flex: none;
+    margin-left: auto;
+  }
+
+  .msg-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .msg-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 8px;
+    color: var(--ink-3);
+    background: transparent;
+    transition:
+      background-color 0.15s var(--ease),
+      color 0.15s var(--ease);
+  }
+
+  .msg-action-btn:hover:not(:disabled) {
+    color: var(--ink);
+    background: rgba(var(--ink-rgb), 0.08);
+  }
+
+  .msg-action-btn.primary {
+    color: var(--forest);
+  }
+
+  .msg-action-btn.primary:hover:not(:disabled) {
+    color: var(--forest);
+    background: rgba(var(--forest-rgb), 0.12);
+  }
+
+  .msg-action-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+
+  .msg-action-btn:focus-visible,
+  .details-toggle:focus-visible,
+  .reader-view-toggle button:focus-visible {
+    outline: 2px solid var(--forest);
+    outline-offset: 1px;
   }
 
   .msg-date {
@@ -1806,7 +1683,7 @@
   }
 
   .msg-body {
-    margin-top: 18px;
+    margin-top: 10px;
   }
 
   .draft-banner {
@@ -1845,90 +1722,24 @@
     font-size: 12px;
   }
 
+  /* Outlook-style attachment chips: below the message header, above the body. */
   .attachments {
-    margin-top: 26px;
-    padding-top: 18px;
-    border-top: 1px dashed var(--line-strong);
-  }
-
-  .attachments-title {
     display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 10px;
-    font-size: 12px;
-    font-weight: 750;
-    color: var(--ink-2);
-    letter-spacing: 0.01em;
-  }
-
-  .attachments-title :global(svg) {
-    color: var(--muted);
-  }
-
-  .attachments-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 19px;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: 6px;
-    font-size: 10px;
-    font-weight: 750;
-    color: var(--ink-3);
-    background: rgba(var(--ink-rgb), 0.07);
-  }
-
-  .attachments-hint {
-    margin-left: auto;
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--faint);
-  }
-
-  .attachment-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    flex-wrap: wrap;
     gap: 8px;
-  }
-
-  .msg-inline-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-top: 20px;
-  }
-
-  .inline-reply-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 10px;
-    border-radius: 9px;
-    font-size: 11.5px;
-    font-weight: 650;
-    color: var(--ink-3);
-    background: rgba(var(--ink-rgb), 0.05);
-    transition:
-      background-color 0.15s var(--ease),
-      color 0.15s var(--ease);
-  }
-
-  .inline-reply-btn:hover {
-    color: var(--ink);
-    background: rgba(var(--ink-rgb), 0.09);
+    margin-top: 8px;
+    min-width: 0;
   }
 
   /* ---------- Collapsed history ---------- */
   .collapsed-head {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     width: 100%;
-    padding: 10px 12px;
-    border-radius: 14px;
+    min-width: 0;
+    padding: 6px 10px;
+    border-radius: 12px;
     background: rgba(var(--card-rgb), 0.7);
     border: 1px solid var(--line);
     text-align: left;
@@ -1944,41 +1755,40 @@
     box-shadow: 0 10px 22px -20px rgba(20, 45, 34, 0.4);
   }
 
-  .collapsed-main {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .collapsed-line {
-    display: flex;
-    align-items: baseline;
-    gap: 7px;
-    min-width: 0;
+  .collapsed-head:focus-visible {
+    outline: 2px solid var(--forest);
+    outline-offset: 2px;
   }
 
   .collapsed-sender {
     flex: none;
+    max-width: 30%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 12.5px;
     font-weight: 750;
     color: var(--ink);
   }
 
   .collapsed-snippet {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: 12px;
     color: var(--muted);
   }
 
-  .collapsed-sub {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-top: 2px;
-    font-size: 10.5px;
+  .collapsed-date {
+    flex: none;
+    font-size: 11px;
     font-weight: 600;
     color: var(--faint);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   .unread-dot {
+    flex: none;
     width: 6px;
     height: 6px;
     border-radius: 50%;
@@ -1989,16 +1799,20 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    flex: none;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--faint);
   }
 
   .collapsed-expand {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     flex: none;
-    border-radius: 8px;
+    border-radius: 7px;
     color: var(--muted);
     background: rgba(var(--ink-rgb), 0.045);
   }
@@ -2010,8 +1824,8 @@
     gap: 9px;
     width: 100%;
     min-width: 0;
-    padding: 8px 12px;
-    border-radius: 14px;
+    padding: 7px 12px;
+    border-radius: 12px;
     background: rgba(var(--card-rgb), 0.7);
     border: 1px solid var(--line);
     text-align: left;
@@ -2104,8 +1918,8 @@
   /* The latest message follows the row (folded) or the last
      older card (expanded); give it the usual separation. */
   .older-row + .message-card {
-    margin-top: 22px;
-    padding-top: 22px;
+    margin-top: 12px;
+    padding-top: 12px;
     border-top: 1px solid var(--line);
   }
 
@@ -2114,7 +1928,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-top: 28px;
+    margin-top: 20px;
     padding: 9px 10px;
     border-radius: 18px;
     background: var(--card-strong);
@@ -2633,12 +2447,6 @@
     .raw-inner {
       padding: 24px 24px 24px;
     }
-    .action-label {
-      display: none;
-    }
-    .subject-action-btn {
-      padding: 0 9px;
-    }
     .quick-reply-hint {
       display: none;
     }
@@ -2697,18 +2505,29 @@
       height: 30px;
       padding: 0;
     }
-    .subject-eyebrow-date {
+    .thread-subject {
+      flex: 1 1 0;
+      font-size: 17px;
+      min-width: 0;
+    }
+    /* Narrow: sender line keeps the full row, date + icon actions
+       wrap to their own right-aligned row instead of squeezing. */
+    .msg-head {
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+    .msg-from {
+      flex: 1 1 calc(100% - 44px);
+    }
+    .msg-head-right {
+      order: 3;
+      margin-left: auto;
+    }
+    .collapsed-snippet {
       display: none;
     }
     .shortcut-sheet {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .attachment-grid {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .msg-head-right {
-      flex-direction: column-reverse;
-      align-items: flex-end;
     }
     .quick-reply-icon {
       display: none;
@@ -3035,19 +2854,21 @@
   }
   .reader-view-toggle {
     display: inline-flex;
+    flex: none;
     gap: 2px;
-    margin: 0 0 12px;
+    margin-left: auto;
     padding: 2px;
-    border-radius: 9px;
+    border-radius: 8px;
     border: 1px solid var(--line);
     background: var(--card);
   }
   .reader-view-toggle button {
-    padding: 4px 12px;
-    border-radius: 7px;
-    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
     font-weight: 700;
     color: var(--muted);
+    white-space: nowrap;
   }
   .reader-view-toggle button.active {
     color: var(--forest);
@@ -3107,4 +2928,47 @@
     background: rgba(var(--card-rgb), 0.85);
     border: 1px solid rgba(var(--forest-rgb), 0.35);
   }
+
+  /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .reader-inner {
+    padding: 10px 26px 20px;
+  }
+  :global(html[data-density='compact']) .subject-block {
+    padding-bottom: 7px;
+  }
+  :global(html[data-density='compact']) .thread-subject {
+    font-size: 17px;
+  }
+  :global(html[data-density='compact']) .messages {
+    padding-top: 8px;
+  }
+  :global(html[data-density='compact']) .message-card + .message-card {
+    margin-top: 10px;
+    padding-top: 10px;
+  }
+  :global(html[data-density='compact']) .older-row + .message-card {
+    margin-top: 8px;
+    padding-top: 8px;
+  }
+  :global(html[data-density='compact']) .msg-head {
+    gap: 8px;
+  }
+  :global(html[data-density='compact']) .msg-action-btn {
+    width: 26px;
+    height: 26px;
+  }
+  :global(html[data-density='compact']) .attachments {
+    gap: 6px;
+    margin-top: 7px;
+  }
+  :global(html[data-density='compact']) .msg-body {
+    margin-top: 8px;
+  }
+  :global(html[data-density='compact']) .collapsed-head {
+    padding: 5px 9px;
+  }
+  :global(html[data-density='compact']) .older-row {
+    padding: 6px 11px;
+  }
+
 </style>
