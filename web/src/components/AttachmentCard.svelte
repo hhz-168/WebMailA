@@ -1,7 +1,6 @@
 <script lang="ts">
   import {
     Download,
-    Eye,
     File,
     FileArchive,
     FileImage,
@@ -11,7 +10,8 @@
   } from '@lucide/svelte'
   import type { Attachment } from '@/lib/types'
   import { attachmentExt, attachmentKindLabel, formatFileSize, isEditableOffice } from '@/lib/format'
-  import { isPreviewableAttachment } from '@/lib/attachmentPreview'
+  import { attachmentChipAction, isPreviewableAttachment, previewModeFor } from '@/lib/attachmentPreview'
+  import { attachmentUrl } from '@/lib/api'
 
   interface Props {
     attachment: Attachment
@@ -26,12 +26,29 @@
 
   const ext = $derived(attachmentExt(attachment.name))
   const editable = $derived(isEditableOffice(attachment.name))
-  const mode = $derived<'edit' | 'view'>(attachment.office && editable ? 'edit' : 'view')
+  const officeMode = $derived<'edit' | 'view'>(attachment.office && editable ? 'edit' : 'view')
   const previewable = $derived(isPreviewableAttachment(attachment.name, attachment.kind))
-  // When OnlyOffice Document Server is connected, Office files open in OnlyOffice first;
-  // the built-in read-only viewer stays available as a secondary action.
-  const officePrimary = $derived(attachment.office && onlyofficeEnabled)
-  const showOfficeButton = $derived(attachment.office && !onlyofficeEnabled && !previewable)
+  const isImage = $derived(previewModeFor(attachment.name, attachment.kind) === 'image')
+  // Outlook-style chip: clicking the chip previews (or opens Office / downloads
+  // when there is no built-in preview). OnlyOffice stays as its own button for
+  // previewable Office files; for non-previewable Office files the chip itself
+  // is the OnlyOffice entry (including the not-connected setup explanation).
+  const primary = $derived(attachmentChipAction({ previewable, office: attachment.office }))
+  const showOfficeButton = $derived(attachment.office && primary !== 'office' && onlyofficeEnabled)
+  const officeLabel = $derived(
+    primary === 'office' && !onlyofficeEnabled
+      ? '以 OnlyOffice 開啟'
+      : officeMode === 'edit' && primary === 'office'
+        ? '以 OnlyOffice 編輯'
+        : '以 OnlyOffice 檢視'
+  )
+  const primaryTitle = $derived(
+    primary === 'preview'
+      ? `檢視 ${attachment.name}（唯讀）`
+      : primary === 'office'
+        ? `${officeLabel}：${attachment.name}`
+        : `下載 ${attachment.name}`
+  )
   const kindClass = $derived(
     attachment.kind === 'doc'
       ? 'doc'
@@ -48,43 +65,69 @@
                 : 'other'
   )
 
-  const officeLabel = $derived(officePrimary ? '以 OnlyOffice 檢視' : mode === 'edit' ? '以 OnlyOffice 編輯' : '以 OnlyOffice 檢視')
+  let thumbFailed = $state(false)
+
+  function openPrimary() {
+    if (primary === 'preview') onView(emailId, attachment)
+    else if (primary === 'office') onOpenOffice(emailId, attachment, onlyofficeEnabled ? 'view' : officeMode)
+    else onDownload(emailId, attachment)
+  }
 </script>
 
-<div class="attachment-card" class:office={attachment.office}>
-  <span class="file-icon {kindClass}" aria-hidden="true">
-    {#if attachment.kind === 'slide'}
-      <Presentation size={21} strokeWidth={1.8} />
-    {:else if attachment.kind === 'sheet' || attachment.kind === 'csv'}
-      <FileSpreadsheet size={21} strokeWidth={1.8} />
-    {:else if attachment.kind === 'image'}
-      <FileImage size={21} strokeWidth={1.8} />
-    {:else if attachment.kind === 'archive'}
-      <FileArchive size={21} strokeWidth={1.8} />
-    {:else if attachment.kind === 'doc' || attachment.kind === 'pdf' || attachment.kind === 'text'}
-      <FileText size={21} strokeWidth={1.8} />
+<div class="attachment-chip" class:office={attachment.office}>
+  <button
+    type="button"
+    class="chip-main"
+    onclick={openPrimary}
+    title={primaryTitle}
+    aria-label={primaryTitle}
+  >
+    {#if isImage && !thumbFailed}
+      <img
+        class="chip-thumb"
+        src={attachmentUrl(emailId, attachment.id)}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        onerror={() => (thumbFailed = true)}
+      />
     {:else}
-      <File size={21} strokeWidth={1.8} />
+      <span class="file-icon {kindClass}" aria-hidden="true">
+        {#if attachment.kind === 'slide'}
+          <Presentation size={19} strokeWidth={1.8} />
+        {:else if attachment.kind === 'sheet' || attachment.kind === 'csv'}
+          <FileSpreadsheet size={19} strokeWidth={1.8} />
+        {:else if attachment.kind === 'image'}
+          <FileImage size={19} strokeWidth={1.8} />
+        {:else if attachment.kind === 'archive'}
+          <FileArchive size={19} strokeWidth={1.8} />
+        {:else if attachment.kind === 'doc' || attachment.kind === 'pdf' || attachment.kind === 'text'}
+          <FileText size={19} strokeWidth={1.8} />
+        {:else}
+          <File size={19} strokeWidth={1.8} />
+        {/if}
+      </span>
     {/if}
-  </span>
-
-  <div class="file-info">
-    <span class="file-name" title={attachment.name}>{attachment.name}</span>
-    <span class="file-meta">
-      <span class="file-ext">{ext}</span>
-      <span class="meta-dot">·</span>
-      {attachmentKindLabel(attachment.kind)}
-      <span class="meta-dot">·</span>
-      {formatFileSize(attachment.size)}
-      {#if attachment.office && !onlyofficeEnabled && !previewable}
+    <span class="file-info">
+      <span class="file-name" title={attachment.name}>{attachment.name}</span>
+      <span class="file-meta">
+        {formatFileSize(attachment.size)}
         <span class="meta-dot">·</span>
-        <span class="office-off" title="後端尚未設定 OnlyOffice Document Server，點擊開啟後會顯示設定說明">OnlyOffice 未連線</span>
-      {/if}
+        {attachmentKindLabel(attachment.kind)}
+        {#if ext}<span class="meta-dot">·</span><span class="file-ext">{ext}</span>{/if}
+        {#if attachment.office && !onlyofficeEnabled && !previewable}
+          <span class="meta-dot">·</span>
+          <span class="office-off" title="後端尚未設定 OnlyOffice Document Server，點擊開啟後會顯示設定說明">OnlyOffice 未連線</span>
+        {:else if primary === 'office'}
+          <span class="meta-dot">·</span>
+          <span class="office-hint">OnlyOffice</span>
+        {/if}
+      </span>
     </span>
-  </div>
+  </button>
 
-  <div class="file-actions">
-    {#if officePrimary}
+  <div class="chip-actions">
+    {#if showOfficeButton}
       <button
         type="button"
         class="office-btn"
@@ -93,45 +136,7 @@
         aria-label={`以 OnlyOffice 檢視 ${attachment.name}`}
       >
         <span class="office-mark" aria-hidden="true">O</span>
-        <span class="office-btn-text">{officeLabel}</span>
       </button>
-      {#if previewable}
-        <button
-          type="button"
-          class="view-btn compact"
-          onclick={() => onView(emailId, attachment)}
-          title={`內建檢視：${attachment.name}（唯讀）`}
-          aria-label={`內建檢視 ${attachment.name}`}
-        >
-          <Eye size={15} strokeWidth={2} />
-        </button>
-      {/if}
-    {:else}
-      {#if previewable}
-        <button
-          type="button"
-          class="view-btn"
-          onclick={() => onView(emailId, attachment)}
-          title={`檢視 ${attachment.name}（唯讀）`}
-          aria-label={`檢視 ${attachment.name}`}
-        >
-          <Eye size={15} strokeWidth={2} />
-          <span class="view-btn-text">檢視</span>
-        </button>
-      {/if}
-      {#if showOfficeButton}
-        <button
-          type="button"
-          class="office-btn"
-          class:view-only={mode === 'view'}
-          onclick={() => onOpenOffice(emailId, attachment, mode)}
-          title={`${officeLabel}：${attachment.name}`}
-          aria-label={officeLabel}
-        >
-          <span class="office-mark" aria-hidden="true">O</span>
-          <span class="office-btn-text">{officeLabel}</span>
-        </button>
-      {/if}
     {/if}
     <button
       type="button"
@@ -140,42 +145,63 @@
       title="下載附件"
       aria-label={`下載 ${attachment.name}`}
     >
-      <Download size={16} />
+      <Download size={15} />
     </button>
   </div>
 </div>
 
 <style>
-  .attachment-card {
+  .attachment-chip {
     display: flex;
-    align-items: center;
-    gap: 11px;
-    min-width: 0;
-    padding: 9px 10px 9px 10px;
-    border-radius: 15px;
+    align-items: stretch;
+    flex: 0 1 264px;
+    min-width: min(216px, 100%);
+    max-width: 100%;
+    border-radius: 12px;
     background: var(--card-strong);
     border: 1px solid var(--line);
     box-shadow: 0 8px 20px -18px rgba(var(--ink-rgb), 0.3);
+    overflow: hidden;
     transition:
       border-color 0.16s var(--ease),
       box-shadow 0.16s var(--ease),
       transform 0.16s var(--ease);
   }
 
-  .attachment-card:hover {
-    border-color: rgba(var(--forest-rgb), 0.26);
+  .attachment-chip:hover {
+    border-color: rgba(var(--forest-rgb), 0.3);
     box-shadow: 0 14px 26px -20px rgba(20, 45, 34, 0.42);
     transform: translateY(-1px);
+  }
+
+  .chip-main {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+    padding: 7px 4px 7px 8px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .chip-thumb {
+    width: 38px;
+    height: 38px;
+    flex: none;
+    border-radius: 9px;
+    object-fit: cover;
+    background: rgba(var(--ink-rgb), 0.055);
   }
 
   .file-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 40px;
-    height: 40px;
+    width: 38px;
+    height: 38px;
     flex: none;
-    border-radius: 12px;
+    border-radius: 9px;
     color: var(--ink-2);
     background: rgba(var(--ink-rgb), 0.055);
   }
@@ -215,11 +241,11 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
   }
 
   .file-name {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 700;
     color: var(--ink);
     overflow: hidden;
@@ -232,25 +258,22 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 4px;
+    gap: 3px;
     font-size: 11px;
     font-weight: 550;
     color: var(--muted);
+    white-space: nowrap;
   }
 
   .file-ext {
     font-size: 9.5px;
     font-weight: 800;
     letter-spacing: 0.05em;
-    padding: 1px 5px;
-    border-radius: 5px;
     color: var(--ink-3);
-    background: rgba(var(--ink-rgb), 0.06);
   }
 
   .meta-dot {
     opacity: 0.45;
-    margin: 0 1px;
   }
 
   .office-off {
@@ -258,69 +281,45 @@
     font-weight: 650;
   }
 
-  .file-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex: none;
+  .office-hint {
+    color: var(--ember-deep);
+    font-weight: 700;
   }
 
-  .view-btn,
+  .chip-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+    padding-right: 5px;
+  }
+
   .office-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 32px;
-    padding: 0 11px 0 9px;
-    border-radius: 10px;
-    font-size: 11.5px;
-    font-weight: 750;
-    color: #fffaf3;
-    white-space: nowrap;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    color: #fff6ee;
+    background: linear-gradient(180deg, #f67b4d, #e75d2d);
+    box-shadow: 0 8px 16px -10px rgba(226, 92, 42, 0.65);
     transition:
       filter 0.16s var(--ease),
       transform 0.16s var(--ease);
   }
 
-  .view-btn {
-    background: linear-gradient(180deg, #2b7560, var(--forest-solid));
-    box-shadow:
-      0 8px 16px -10px rgba(var(--forest-rgb), 0.7),
-      inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  }
-
-  .office-btn {
-    padding: 0 11px 0 8px;
-    color: #fff6ee;
-    background: linear-gradient(180deg, #f67b4d, #e75d2d);
-    box-shadow:
-      0 8px 16px -10px rgba(226, 92, 42, 0.65),
-      inset 0 1px 0 rgba(255, 255, 255, 0.2);
-  }
-
-  .view-btn.compact {
-    width: 32px;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .view-btn:hover,
   .office-btn:hover {
     filter: brightness(1.07);
     transform: translateY(-1px);
-  }
-
-  .view-btn:active,
-  .office-btn:active {
-    transform: translateY(0) scale(0.985);
   }
 
   .office-mark {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 18px;
+    width: 17px;
+    height: 17px;
     border-radius: 5px;
     font-size: 10px;
     font-weight: 850;
@@ -329,19 +328,37 @@
   }
 
   .download-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 10px;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
   }
 
+  /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .attachment-chip {
+    flex-basis: 232px;
+    min-width: min(196px, 100%);
+    border-radius: 10px;
+  }
+  :global(html[data-density='compact']) .chip-main {
+    gap: 8px;
+    padding: 5px 2px 5px 6px;
+  }
+  :global(html[data-density='compact']) .chip-thumb,
+  :global(html[data-density='compact']) .file-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+  }
+  :global(html[data-density='compact']) .file-name {
+    font-size: 12px;
+  }
+
+
   @media (max-width: 560px) {
-    .office-btn-text,
-    .view-btn-text {
-      display: none;
-    }
-    .office-btn,
-    .view-btn {
-      padding: 0 8px;
+    .attachment-chip,
+    :global(html[data-density='compact']) .attachment-chip {
+      flex-basis: 100%;
+      max-width: none;
     }
   }
 </style>

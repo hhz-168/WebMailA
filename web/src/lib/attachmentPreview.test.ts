@@ -71,3 +71,23 @@ describe('executable attachments never preview', () => {
     expect(previewModeFor('photo.png', 'image')).toBe('image')
   })
 })
+
+import { attachmentChipAction, pdfPasswordPrompt } from './attachmentPreview'
+
+describe('attachment chip primary action', () => {
+  it('previews previewable files, opens Office for non-previewable Office, else downloads', () => {
+    expect(attachmentChipAction({ previewable: true, office: true })).toBe('preview')
+    expect(attachmentChipAction({ previewable: true, office: false })).toBe('preview')
+    expect(attachmentChipAction({ previewable: false, office: true })).toBe('office')
+    expect(attachmentChipAction({ previewable: false, office: false })).toBe('download')
+  })
+})
+
+describe('pdf password prompt reason', () => {
+  it('marks only pdf.js INCORRECT_PASSWORD (2) as a wrong-password retry', () => {
+    expect(pdfPasswordPrompt(1)).toEqual({ incorrect: false })
+    expect(pdfPasswordPrompt(2)).toEqual({ incorrect: true })
+    expect(pdfPasswordPrompt(undefined)).toEqual({ incorrect: false })
+    expect(pdfPasswordPrompt('2')).toEqual({ incorrect: false })
+  })
+})

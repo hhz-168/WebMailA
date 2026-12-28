@@ -296,3 +296,24 @@ export function parseDelimited(input: string, delimiter: string, maxRows = MAX_S
   })
   return { rows: normalized, totalRows: Math.max(totalRows, rows.length), truncated, columnCount: width }
 }
+
+/** Primary action when an Outlook-style attachment chip itself is clicked. */
+export type AttachmentChipAction = 'preview' | 'office' | 'download'
+
+export function attachmentChipAction(opts: {
+  previewable: boolean
+  office: boolean
+}): AttachmentChipAction {
+  if (opts.previewable) return 'preview'
+  if (opts.office) return 'office'
+  return 'download'
+}
+
+/**
+ * pdf.js `loadingTask.onPassword(updatePassword, reason)` reason codes
+ * (PasswordResponses): 1 = NEED_PASSWORD, 2 = INCORRECT_PASSWORD.
+ * Anything else is treated as a first prompt so the user can still try.
+ */
+export function pdfPasswordPrompt(reason: unknown): { incorrect: boolean } {
+  return { incorrect: reason === 2 }
+}

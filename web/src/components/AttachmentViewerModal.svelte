@@ -10,6 +10,8 @@
     File as FileIcon,
     FileImage,
     FileSpreadsheet,
+    Eye,
+    EyeOff,
     FileText,
     Lock,
     Maximize2,
@@ -34,6 +36,7 @@
     MAX_TEXT_CHARS,
     fileExtLower,
     parseDelimited,
+    pdfPasswordPrompt,
     previewModeFor,
     previewModeLabel,
     sanitizeDocxHtml,
@@ -97,7 +100,7 @@
                     : ''
   )
 
-  let status = $state<'loading' | 'ready' | 'error'>('loading')
+  let status = $state<'loading' | 'ready' | 'error' | 'password'>('loading')
   let errorMsg = $state('')
   let abortCtrl: AbortController | null = null
 
@@ -116,6 +119,15 @@
   let pdfBusy = $state(false)
   let pdfStageEl: HTMLDivElement | undefined = $state()
   let pdfCanvasEl: HTMLCanvasElement | undefined = $state()
+  // Encrypted PDF: pdf.js asks via loadingTask.onPassword. The password is
+  // handed straight to pdf.js and never stored (no localStorage / state kept
+  // after submit); a wrong password re-fires onPassword as INCORRECT.
+  let pdfTask: { destroy: () => Promise<void> } | null = null
+  let pdfPasswordUpdate: ((password: string) => void) | null = null
+  let pdfPasswordInput = $state('')
+  let pdfPasswordIncorrect = $state(false)
+  let pdfPasswordVisible = $state(false)
+  let pdfPasswordEl: HTMLInputElement | undefined = $state()
 
   // DOCX
   let docHtml = $state('')
@@ -213,6 +225,10 @@
     status = 'loading'
     errorMsg = ''
     imageLoaded = false
+    pdfPasswordInput = ''
+    pdfPasswordIncorrect = false
+    pdfPasswordVisible = false
+    pdfPasswordUpdate = null
     if (mode === 'none' || mode === 'image') {
       status = 'ready'
       return
@@ -335,7 +351,18 @@
       cMapPacked: true,
       standardFontDataUrl: `${base}standard_fonts/`
     })
+    pdfTask = task
+    task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
+      if (abortCtrl?.signal.aborted) return
+      pdfPasswordUpdate = updatePassword
+      pdfPasswordIncorrect = pdfPasswordPrompt(reason).incorrect
+      pdfPasswordInput = ''
+      status = 'password'
+      void tick().then(() => pdfPasswordEl?.focus())
+    }
     const doc = (await task.promise) as PDFDocumentProxy
+    pdfPasswordUpdate = null
+    pdfPasswordInput = ''
     if (abortCtrl?.signal.aborted) {
       try {
         await doc.destroy()
@@ -352,6 +379,18 @@
     await tick()
     attachPdfResizeObserver()
     await renderPdfPage()
+  }
+
+  function submitPdfPassword() {
+    const update = pdfPasswordUpdate
+    const password = pdfPasswordInput
+    if (!update || !password) return
+    // Clear before handing over so the password is not retained in state;
+    // a wrong password re-prompts via onPassword with INCORRECT_PASSWORD.
+    pdfPasswordInput = ''
+    pdfPasswordIncorrect = false
+    status = 'loading'
+    update(password)
   }
 
   const MAX_CANVAS_PIXELS = 16_000_000
@@ -495,6 +534,14 @@
 
   function cleanup() {
     abortCtrl?.abort()
+    pdfPasswordInput = ''
+    pdfPasswordUpdate = null
+    try {
+      void pdfTask?.destroy()
+    } catch {
+      // ignore
+    }
+    pdfTask = null
     pdfRenderTask?.cancel()
     pdfResizeObs?.disconnect()
     if (resizeTimer) window.clearTimeout(resizeTimer)
@@ -574,6 +621,54 @@
           <span class="loader-ring"></span>
           <strong>正在載入附件…</strong>
           <span>{attachment.name}</span>
+        </div>
+      {:else if status === 'password'}
+        <div class="state-panel">
+          <span class="state-icon"><Lock size={24} strokeWidth={1.9} /></span>
+          <strong>這份 PDF 已加密</strong>
+          <span>請輸入開啟密碼以預覽。密碼只用於這次預覽，不會儲存；下載的仍是原始加密檔案。</span>
+          {#if pdfPasswordIncorrect}
+            <span class="password-error" role="alert">密碼不正確，請再試一次。</span>
+          {/if}
+          <div class="password-row">
+            <input
+              class="password-input"
+              class:incorrect={pdfPasswordIncorrect}
+              bind:this={pdfPasswordEl}
+              bind:value={pdfPasswordInput}
+              type={pdfPasswordVisible ? 'text' : 'password'}
+              placeholder="PDF 密碼"
+              aria-label="PDF 密碼"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !isImeComposing(e)) {
+                  e.preventDefault()
+                  submitPdfPassword()
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="btn btn-soft password-toggle"
+              onclick={() => (pdfPasswordVisible = !pdfPasswordVisible)}
+              title={pdfPasswordVisible ? '隱藏密碼' : '顯示密碼'}
+              aria-label={pdfPasswordVisible ? '隱藏密碼' : '顯示密碼'}
+            >
+              {#if pdfPasswordVisible}<EyeOff size={15} />{:else}<Eye size={15} />{/if}
+            </button>
+          </div>
+          <div class="state-actions">
+            <button type="button" class="btn btn-primary" disabled={!pdfPasswordInput} onclick={submitPdfPassword}>
+              <Lock size={15} />
+              解鎖預覽
+            </button>
+            <button type="button" class="btn btn-soft" onclick={() => void handleDownload()}>
+              <Download size={15} />
+              下載原檔
+            </button>
+          </div>
         </div>
       {:else if status === 'error'}
         <div class="state-panel error">
@@ -1096,6 +1191,64 @@
 
   .state-actions .office-mark {
     background: rgba(255, 255, 255, 0.18);
+  }
+
+  /* ---------- Encrypted PDF password prompt ---------- */
+  .password-error {
+    font-weight: 700;
+    color: #f0a08e !important;
+  }
+
+  .password-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: min(340px, 100%);
+    margin-top: 6px;
+  }
+
+  .password-input {
+    flex: 1;
+    min-width: 0;
+    height: 40px;
+    padding: 0 13px;
+    border-radius: 11px;
+    font-size: 14px;
+    color: var(--ink);
+    background: var(--card-strong);
+    border: 1px solid var(--line-strong);
+    outline: none;
+  }
+
+  .password-input:focus {
+    border-color: rgba(var(--forest-rgb), 0.55);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.18);
+  }
+
+  .password-input.incorrect {
+    border-color: rgba(var(--rose-rgb), 0.7);
+  }
+
+  .password-input.incorrect:focus {
+    box-shadow: 0 0 0 3px rgba(var(--rose-rgb), 0.2);
+  }
+
+  .password-toggle {
+    flex: none;
+    height: 40px;
+    padding: 0 12px;
+  }
+
+  /* The PDF stage is always dark; keep secondary actions legible on it. */
+  .viewer-body.canvas-mode .state-panel .btn-soft {
+    color: #e8f2ea;
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+  }
+
+  .viewer-body.canvas-mode .state-icon {
+    color: #bfe6d4;
+    background: rgba(93, 176, 145, 0.18);
   }
 
   /* ---------- Image ---------- */
