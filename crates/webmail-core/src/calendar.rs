@@ -449,13 +449,24 @@ fn convert_datetime(
             true,
         );
     }
-    // DATE-TIME: YYYYMMDDTHHMMSS[Z]
-    let (core, utc) = match value.strip_suffix('Z') {
+    // DATE-TIME: YYYYMMDDTHHMMSS[Z]. Some generators emit a
+    // lowercase t/z, omit seconds, or add fractional seconds;
+    // those used to fall through verbatim and the card showed the
+    // raw string instead of a converted time.
+    let (core, utc) = match value.strip_suffix(['Z', 'z']) {
         Some(rest) => (rest, true),
         None => (value, false),
     };
+    let core = core.split('.').next().unwrap_or(core);
+    let core_owned;
+    let core = if core.len() == 13 {
+        core_owned = format!("{core}00");
+        core_owned.as_str()
+    } else {
+        core
+    };
     if core.len() == 15
-        && core.as_bytes().get(8) == Some(&b'T')
+        && matches!(core.as_bytes().get(8), Some(b'T') | Some(b't'))
         && all_digits(core, &[(0, 8), (9, 15)])
         && chrono::NaiveDate::from_ymd_opt(
             core[0..4].parse().unwrap_or(0),
@@ -483,6 +494,90 @@ fn convert_datetime(
     }
     // Unrecognised shape: keep verbatim so the UI can still show something.
     (value.to_string(), tzid, false)
+}
+
+/// Parse an iCalendar DURATION (`P1W`, `P3D`, `PT1H30M`, `P1DT2H`)
+/// into seconds. None for malformed/oversized values.
+fn parse_duration_secs(value: &str) -> Option<i64> {
+    let v = value.trim().to_ascii_uppercase();
+    let (sign, v) = match v.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, v.strip_prefix('+').unwrap_or(&v)),
+    };
+    let v = v.strip_prefix('P')?;
+    if let Some(weeks) = v.strip_suffix('W') {
+        let w: i64 = weeks.parse().ok()?;
+        return (w <= 520).then_some(sign * w * 7 * 86_400);
+    }
+    let (date_part, time_part) = match v.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (v, ""),
+    };
+    let mut total: i64 = 0;
+    let mut seen = false;
+    let scan = |part: &str, units: &[(char, i64)], total: &mut i64, seen: &mut bool| -> Option<()> {
+        let mut num = String::new();
+        for ch in part.chars() {
+            if ch.is_ascii_digit() {
+                num.push(ch);
+            } else {
+                let mult = units.iter().find(|(u, _)| *u == ch).map(|(_, m)| *m)?;
+                let n: i64 = num.parse().ok()?;
+                if n > 100_000 {
+                    return None;
+                }
+                *total += n * mult;
+                *seen = true;
+                num.clear();
+            }
+        }
+        if num.is_empty() { Some(()) } else { None }
+    };
+    scan(date_part, &[('D', 86_400)], &mut total, &mut seen)?;
+    scan(time_part, &[('H', 3600), ('M', 60), ('S', 1)], &mut total, &mut seen)?;
+    seen.then_some(sign * total)
+}
+
+/// DTEND from DTSTART + DURATION, in the same stored ISO form
+/// (all-day stays a date; UTC keeps its Z; naive keeps its zone).
+fn dtend_from_duration(invite: &CalendarInvite, secs: i64) -> Option<String> {
+    if invite.all_day {
+        let start = chrono::NaiveDate::parse_from_str(&invite.dtstart, "%Y-%m-%d").ok()?;
+        let days = secs.div_euclid(86_400);
+        return Some((start + chrono::Duration::days(days)).format("%Y-%m-%d").to_string());
+    }
+    let (naive, utc) = match invite.dtstart.strip_suffix('Z') {
+        Some(rest) => (rest, true),
+        None => (invite.dtstart.as_str(), false),
+    };
+    let start = chrono::NaiveDateTime::parse_from_str(naive, "%Y-%m-%dT%H:%M:%S").ok()?;
+    let end = start + chrono::Duration::seconds(secs);
+    Some(format!("{}{}", end.format("%Y-%m-%dT%H:%M:%S"), if utc { "Z" } else { "" }))
+}
+
+/// Strip tags/entities from an X-ALT-DESC text/html value.
+fn strip_html_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut in_tag = false;
+    for ch in value.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate_chars(value: String, max: usize) -> String {
@@ -525,6 +620,8 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
         superseded: false,
     };
     let tz_offsets = vtimezone_offsets(&props);
+    let mut duration_secs: Option<i64> = None;
+    let mut alt_description = String::new();
     let mut in_event = false;
     // Nested components (VALARM etc.) carry their own DESCRIPTION /
     // SUMMARY-like properties that must not overwrite the event's.
@@ -552,6 +649,17 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
             }
             "STATUS" => invite.status = truncate_chars(prop.value.trim().to_ascii_uppercase(), 32),
             "RRULE" => invite.rrule = Some(truncate_chars(prop.value.trim().to_string(), 1000)),
+            "DURATION" => duration_secs = parse_duration_secs(&prop.value),
+            "X-ALT-DESC" => {
+                // Outlook sends the rich description only here when
+                // DESCRIPTION is absent; dropping it lost the body.
+                if alt_description.is_empty() {
+                    alt_description = truncate_chars(
+                        strip_html_text(&unescape_text(prop.value.trim())),
+                        10_000,
+                    );
+                }
+            }
             "DTSTART" => {
                 let (iso, tz, all_day) = convert_datetime(prop, &tz_offsets);
                 invite.dtstart = iso;
@@ -614,6 +722,19 @@ pub fn parse_calendar_invite(text: &str, method_hint: Option<&str>) -> Option<Ca
             method_hint.unwrap_or_default().trim().to_ascii_uppercase(),
             32,
         );
+    }
+    if invite.description.is_empty() && !alt_description.is_empty() {
+        invite.description = alt_description;
+    }
+    // DURATION instead of DTEND (RFC 5545 allows either): without
+    // this the card showed a start with no end at all.
+    if invite.dtend.is_none() {
+        if let Some(secs) = duration_secs {
+            if let Some(end) = dtend_from_duration(&invite, secs) {
+                invite.dtend = Some(end);
+                invite.dtend_timezone = invite.timezone.clone();
+            }
+        }
     }
     // Raw DTSTART/DTEND lines are echoed in RSVPs; cap them too.
     invite.dtstart = truncate_chars(invite.dtstart, 200);
@@ -922,6 +1043,27 @@ END:VCALENDAR\r\n";
             !rsvp.lines().any(|l| l.starts_with("ATTENDEE;PARTSTAT=ACCEPTED:mailto:victim")),
             "{rsvp}"
         );
+    }
+
+    #[test]
+    fn probe_slice_c_duration_and_shapes() {
+        // DURATION instead of DTEND: end must not vanish.
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u-dur\nDTSTART;TZID=Asia/Taipei:20261225T100000\nDURATION:PT1H30M\nSUMMARY:會議\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.dtend.as_deref(), Some("2026-12-25T11:30:00"), "duration dtend");
+        assert_eq!(inv.dtend_timezone.as_deref(), Some("Asia/Taipei"));
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u-dur2\nDTSTART;VALUE=DATE:20261225\nDURATION:P3D\nSUMMARY:全天\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.dtend.as_deref(), Some("2026-12-28"), "all-day duration");
+        // lowercase t/z and missing seconds are emitted by some generators.
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u-lc\nDTSTART:20261225t100000z\nDTEND:20261225T1100Z\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert_eq!(inv.dtstart, "2026-12-25T10:00:00Z");
+        assert_eq!(inv.dtend.as_deref(), Some("2026-12-25T11:00:00Z"));
+        // X-ALT-DESC html description fallback when no DESCRIPTION.
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u-alt\nDTSTART:20261225T100000Z\nSUMMARY:x\nX-ALT-DESC;FMTTYPE=text/html:<p>會議說明內容</p>\nEND:VEVENT\nEND:VCALENDAR\n";
+        let inv = parse_calendar_invite(ics, None).unwrap();
+        assert!(inv.description.contains("會議說明內容"), "x-alt-desc: {}", inv.description);
     }
 
 }

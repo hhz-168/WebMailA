@@ -128,7 +128,12 @@ pub(crate) fn strip_header_controls(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut prev_space = false;
     for ch in value.chars() {
-        if ch.is_control() {
+        // Bidi overrides/isolates and zero-width format chars are
+        // display-spoofing tools in From/Reply-To names (U+202E can
+        // visually reorder an address); treat them like controls.
+        if ch.is_control()
+            || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
             if !prev_space && !out.is_empty() {
                 out.push(' ');
                 prev_space = true;
@@ -2186,13 +2191,33 @@ impl Store {
 
     /// Oldest IMAP UID held locally for a server folder (legacy
     /// sync-state without oldest_uid derives its window edge here).
-    pub fn oldest_local_uid(&self, folder: &str) -> Option<u32> {
+    pub fn oldest_local_uid(
+        &self,
+        folder: &str,
+        uid_validity: Option<u32>,
+        account_key: &str,
+    ) -> Option<u32> {
         let state = self.state.read().unwrap();
         state
             .emails
             .iter()
+            // Locations from a previous account (same folder name) or a
+            // previous UIDVALIDITY must not define this account's
+            // covered window: a stray old UID would suppress backfill
+            // forever. Legacy mail without account/validity stamps is
+            // still counted.
+            .filter(|e| {
+                e.account_key
+                    .as_deref()
+                    .map(|k| k == account_key)
+                    .unwrap_or(true)
+            })
             .flat_map(|e| e.imap_locations.iter())
             .filter(|loc| crate::model::folder_names_equal(&loc.folder, folder))
+            .filter(|loc| match (loc.uid_validity, uid_validity) {
+                (Some(saved), Some(current)) => saved == current,
+                _ => true,
+            })
             .filter_map(|loc| loc.uid)
             .min()
     }
@@ -3807,6 +3832,17 @@ impl Store {
         }
         let ids: HashSet<&str> = req.ids.iter().map(|s| s.as_str()).collect();
         let mut state = self.state.write().unwrap();
+        // Re-check claims under the write lock (prepare_send may have
+        // claimed a draft after the pre-check above; deleting it here
+        // would make finalize fail after SMTP delivery).
+        {
+            let claimed = self.claimed_drafts.lock().unwrap_or_else(|e| e.into_inner());
+            if req.ids.iter().any(|id| claimed.contains(id)) {
+                return Err(StoreError::Conflict(
+                    "選取的郵件包含正在寄送的草稿，請等寄送完成後再操作".to_string(),
+                ));
+            }
+        }
         let snapshot = state.clone();
         let result = (|| -> Result<_, StoreError> {
         let mut updated = 0usize;
@@ -3938,26 +3974,32 @@ impl Store {
                 "archive" => {
                     if email.folder != "archive" {
                         self.move_email(email, "archive")?;
-                        updated += 1;
                     }
+                    // Already-in-target is idempotent success, matching
+                    // the server-move path; undo accounting relies on it.
+                    updated += 1;
                 }
                 "trash" => {
                     if email.folder != "trash" {
                         self.move_email(email, "trash")?;
-                        updated += 1;
                     }
+                    // Already-in-target is idempotent success, matching
+                    // the server-move path; undo accounting relies on it.
+                    updated += 1;
                 }
                 "junk" => {
                     if email.folder != "junk" {
                         self.move_email(email, "junk")?;
-                        updated += 1;
                     }
+                    // Already-in-target is idempotent success, matching
+                    // the server-move path; undo accounting relies on it.
+                    updated += 1;
                 }
                 "inbox" | "restore" => {
                     if email.folder != "inbox" {
                         self.move_email(email, "inbox")?;
-                        updated += 1;
                     }
+                    updated += 1;
                 }
                 "delete" => {
                     if matches!(email.folder.as_str(), "drafts" | "trash" | "junk") {
@@ -4200,12 +4242,23 @@ impl Store {
             if referenced.contains(&id) {
                 continue;
             }
-            if let Ok((info, file_path)) = self.upload(&id) {
-                let _ = info;
-                if fs::remove_file(&file_path).is_ok() {
-                    let _ = fs::remove_file(&path);
-                    removed += 1;
+            match self.upload(&id) {
+                Ok((_info, file_path)) => {
+                    if fs::remove_file(&file_path).is_ok() {
+                        let _ = fs::remove_file(&path);
+                        removed += 1;
+                    }
                 }
+                // Orphan metadata whose data file is already gone
+                // (crash between the two writes, manual cleanup):
+                // the record can never resolve again, so drop it
+                // instead of leaking it past every TTL sweep.
+                Err(StoreError::AttachmentNotFound) => {
+                    if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+                Err(_) => {}
             }
         }
         removed
@@ -4360,6 +4413,15 @@ impl Store {
             }
         }
         let mut state = self.state.write().unwrap();
+        // Re-check the claim under the write lock: prepare_send may have
+        // claimed the draft after the pre-check above.
+        if let Some(id) = req.id.as_deref().filter(|id| !id.is_empty()) {
+            if self.draft_claimed(id) {
+                return Err(StoreError::Conflict(
+                    "草稿正在寄送中，無法同時儲存編輯；請等寄送完成後再試".to_string(),
+                ));
+            }
+        }
         let snapshot = state.clone();
         let result = (|| -> Result<_, StoreError> {
         let existing_idx = req
@@ -4534,10 +4596,36 @@ impl Store {
             .as_deref()
             .and_then(|id| state.emails.iter().position(|e| e.id == id && e.folder == "drafts"));
         let draft = draft_idx.map(|i| state.emails[i].clone());
+        // The draft vanished between prepare_send's claim/exists check
+        // and here (concurrent bulk delete): sending draft-less would
+        // leak the claim and lose the draft-consumption semantics.
+        if req.draft_id.as_deref().map(|id| !id.is_empty()).unwrap_or(false) && draft.is_none() {
+            return Err(StoreError::Conflict(
+                "這封草稿已被寄出或刪除，不能重複寄送".to_string(),
+            ));
+        }
         let target = req
             .reply_to_email_id
             .as_deref()
+            .filter(|id| !id.is_empty())
             .and_then(|id| state.emails.iter().find(|e| e.id == id).cloned());
+        if req.reply_to_email_id.as_deref().map(|id| !id.is_empty()).unwrap_or(false)
+            && target.is_none()
+        {
+            return Err(StoreError::Conflict(
+                "要回覆的郵件已不存在，未寄出；請重新整理後再試".to_string(),
+            ));
+        }
+        if let (Some(thread), Some(t)) = (
+            req.reply_to_thread_id.as_deref().filter(|t| !t.is_empty()),
+            &target,
+        ) {
+            if thread != t.thread_id {
+                return Err(StoreError::Conflict(
+                    "回覆的對話串與郵件不一致，未寄出；請重新整理後再試".to_string(),
+                ));
+            }
+        }
 
         // Recipients: an absent field falls back to draft/target; an
         // explicitly empty list is honoured as empty (never resurrect
@@ -4549,7 +4637,14 @@ impl Store {
             }
             if to_raw.iter().all(|s| s.trim().is_empty()) {
                 if let Some(t) = &target {
-                    to_raw = vec![t.from.formatted()];
+                    // Reply-To wins over From (same rule as the UI's
+                    // replyTargets); falling back to From here sent
+                    // API replies to the wrong mailbox.
+                    to_raw = if t.reply_to.is_empty() {
+                        vec![t.from.formatted()]
+                    } else {
+                        t.reply_to.iter().map(|c| c.formatted()).collect()
+                    };
                 }
             }
         }
@@ -6654,14 +6749,16 @@ fn attachment_kind(mime: &str, name: &str) -> (String, bool) {
     if EXECUTABLE_EXTS.contains(&ext.as_str()) {
         return ("other".to_string(), false);
     }
-    let office = matches!(
-        ext.as_str(),
-        "docx" | "doc" | "odt" | "rtf" | "xlsx" | "xls" | "ods" | "pptx" | "ppt" | "odp" | "csv"
-    );
+    // Single source of truth with the editor: macro/template formats and
+    // MIME-only attachments must show the OnlyOffice button too.
+    let office_ext = office::file_extension(name);
+    let office_type = office::doc_type_for(&office_ext)
+        .or_else(|| office::extension_for_mime(mime).and_then(office::doc_type_for));
+    let office = office_type.is_some();
     let kind = match ext.as_str() {
-        "docx" | "doc" | "odt" | "rtf" => "doc",
-        "xlsx" | "xls" | "ods" => "sheet",
-        "pptx" | "ppt" | "odp" => "slide",
+        _ if office_type == Some("word") && ext != "txt" => "doc",
+        _ if office_type == Some("cell") && ext != "csv" => "sheet",
+        _ if office_type == Some("slide") => "slide",
         "pdf" => "pdf",
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" => "image",
         "csv" | "tsv" => "csv",
@@ -6896,6 +6993,15 @@ fn strip_md_markup(raw: &str) -> String {
             }
         }
         match ch {
+            // Intra-word underscores are identifier text (foo_bar), not
+            // emphasis; stripping them made such terms unsearchable and
+            // let the phrase "foo bar" false-hit foo_bar.
+            '_' if i > 0
+                && chars[i - 1].is_alphanumeric()
+                && chars.get(i + 1).map(|c| c.is_alphanumeric()).unwrap_or(false) =>
+            {
+                out.push('_')
+            }
             '*' | '_' | '`' | '~' | '#' | '>' | '|' => out.push(' '),
             '<' => {
                 // HTML tag in the .md: drop through '>'.
@@ -6938,10 +7044,15 @@ fn body_contains(body: &str, needle_normalized: &str) -> bool {
 }
 
 /// Split a query into tokens honoring quoted phrases: `"foo bar"`,
-/// `“foo bar”` and `「foo bar」` stay one term (quotes stripped).
-fn search_tokens(raw: &str) -> Vec<String> {
+/// `“foo bar”`, `「foo bar」` and full-width `＂foo bar＂` stay one
+/// term (quotes stripped). The bool marks tokens that contained a
+/// quoted section: quoted text is a plain phrase, never an operator
+/// (`"from:maya"` searches the literal text), matching the frontend
+/// detector in web/src/lib/searchQuery.ts.
+fn search_tokens(raw: &str) -> Vec<(String, bool)> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut quoted = false;
     let mut quote: Option<char> = None;
     for ch in raw.chars() {
         match quote {
@@ -6953,12 +7064,14 @@ fn search_tokens(raw: &str) -> Vec<String> {
                 }
             }
             None => match ch {
-                '"' => quote = Some('"'),
-                '“' => quote = Some('”'),
-                '「' => quote = Some('」'),
+                '"' => { quote = Some('"'); quoted = true; }
+                '\u{ff02}' => { quote = Some('\u{ff02}'); quoted = true; }
+                '“' => { quote = Some('”'); quoted = true; }
+                '「' => { quote = Some('」'); quoted = true; }
                 c if c.is_whitespace() || c == '\u{3000}' => {
                     if !current.is_empty() {
-                        tokens.push(std::mem::take(&mut current));
+                        tokens.push((std::mem::take(&mut current), quoted));
+                        quoted = false;
                     }
                 }
                 c => current.push(c),
@@ -6966,7 +7079,7 @@ fn search_tokens(raw: &str) -> Vec<String> {
         }
     }
     if !current.is_empty() {
-        tokens.push(current);
+        tokens.push((current, quoted));
     }
     tokens
 }
@@ -6987,8 +7100,14 @@ impl ParsedSearch {
             attachment: false,
             unknown_operator: false,
         };
-        for token in search_tokens(raw) {
+        for (token, quoted) in search_tokens(raw) {
             let lower = normalize_search_text(&token);
+            if quoted {
+                if !lower.is_empty() {
+                    parsed.terms.push(lower);
+                }
+                continue;
+            }
             if lower == "is:unread" || lower == "is:未讀" {
                 parsed.unread = true;
             } else if lower == "is:read" || lower == "is:已讀" {
@@ -9555,6 +9674,12 @@ mod tests {
         assert_eq!(attachment_kind("text/html", "photo.png").0, "image");
         assert_eq!(attachment_kind("image/png", "page.html").0, "text");
         assert!(!attachment_kind("application/pdf", "invoice.pdf.exe").1);
+        // Macro formats / trailing-space names / MIME-only: editor can open
+        // them, so the office flag (button) must agree.
+        assert!(attachment_kind("application/vnd.ms-excel.sheet.macroEnabled.12", "book.xlsm").1);
+        assert!(attachment_kind("application/octet-stream", "report.xlsx ").1);
+        assert!(attachment_kind("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "noext").1);
+        assert_eq!(attachment_kind("application/octet-stream", "deck.pptm").0, "slide");
     }
 
     #[test]
@@ -9957,6 +10082,70 @@ mod tests {
         assert_eq!(email.imap_folder.as_deref(), Some("INBOX"));
         // Second reconcile: nothing stale, honest zero.
         assert_eq!(store.reconcile_folder("INBOX", &present, Some(7)).unwrap(), 0);
+    }
+
+    #[test]
+    fn probe_slice_b_regressions() {
+        let (_dir, store) = test_store();
+        // (a) Quoted operator text is a phrase, not an operator.
+        let parsed = ParsedSearch::parse("\"from:maya\"");
+        assert!(parsed.from.is_empty(), "quoted from: must not become operator");
+        assert_eq!(parsed.terms, vec!["from:maya".to_string()]);
+        // Full-width quotes delimit a phrase too.
+        let parsed = ParsedSearch::parse("\u{ff02}quarterly report\u{ff02}");
+        assert_eq!(parsed.terms, vec!["quarterly report".to_string()]);
+        // Underscore identifiers survive markdown stripping.
+        assert!(body_contains("see foo_bar_baz here", "foo_bar_baz"));
+        // (b) prepare_send_inner with a vanished draft id must conflict,
+        // not silently send draft-less and leak the claim.
+        let req = SendRequest {
+            draft_id: Some("m-vanished".into()),
+            to: Some(vec!["a@example.com".into()]),
+            cc: None, bcc: None,
+            subject: Some("x".into()), body_md: Some("y".into()),
+            reply_to_thread_id: None, reply_to_email_id: None,
+            attachment_ids: Some(vec![]),
+        };
+        assert!(store.prepare_send_inner(req).is_err(), "vanished draft must error");
+        // (c) Unknown reply target must error, not silently send unthreaded.
+        let req = SendRequest {
+            draft_id: None,
+            to: Some(vec!["a@example.com".into()]),
+            cc: None, bcc: None,
+            subject: Some("x".into()), body_md: Some("y".into()),
+            reply_to_thread_id: None, reply_to_email_id: Some("m-nope".into()),
+            attachment_ids: Some(vec![]),
+        };
+        assert!(store.prepare_send_inner(req).is_err(), "unknown reply target must error");
+        // (d) Bulk move already-in-target counts as idempotent success
+        // (consistent with the server-move path / undo accounting).
+        let inbox_id = store.state.read().unwrap().emails.iter()
+            .find(|e| e.folder == "inbox").unwrap().id.clone();
+        let result = store.bulk(BulkRequest {
+            ids: vec![inbox_id], action: "inbox".into(), label: None,
+        }).unwrap();
+        assert_eq!(result.updated, 1, "already-in-target must count for undo");
+        // (e) Orphan staged-upload metadata (data file gone) is cleaned.
+        let up = store.store_upload(Some("gone.txt"), Some("text/plain"), b"gone".to_vec()).unwrap();
+        let (_info, path) = store.upload(&up.id).unwrap();
+        fs::remove_file(&path).unwrap();
+        let removed = store.cleanup_stale_uploads(std::time::Duration::ZERO);
+        assert!(removed >= 1, "orphan meta removed, got {removed}");
+        assert!(!store.upload_record_path(&up.id).exists(), "orphan meta file gone");
+        // (f) Bidi/zero-width format chars in display names are stripped
+        // (Reply-To/From spoofing via U+202E etc.).
+        assert!(!strip_header_controls("a\u{202e}b\u{200b}c").contains('\u{202e}'));
+        // (g) Legacy oldest-uid derivation ignores other-account /
+        // other-validity locations in the same folder name.
+        {
+            let mut state = store.state.write().unwrap();
+            for e in state.emails.iter_mut() { e.imap_locations.clear(); }
+            state.emails[0].account_key = Some("other".into());
+            state.emails[0].imap_locations = vec![ImapLocation { folder: "INBOX".into(), uid: Some(5), uid_validity: Some(99) }];
+            state.emails[1].account_key = Some("cur".into());
+            state.emails[1].imap_locations = vec![ImapLocation { folder: "INBOX".into(), uid: Some(50), uid_validity: Some(7) }];
+        }
+        assert_eq!(store.oldest_local_uid("INBOX", Some(7), "cur"), Some(50));
     }
 
     #[test]

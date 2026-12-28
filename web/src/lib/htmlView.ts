@@ -25,6 +25,23 @@ const PLACEHOLDER_SVG =
  * background= and CSS url() — every form buildHtmlSrcdoc blocks,
  * so blocked content always comes with a way to load it. */
 export function countRemoteImages(html: string): number {
+  // Browsers entity-decode attribute values before fetching, so
+  // src="https&#58;//…" is a remote image the banner must count
+  // (buildHtmlSrcdoc parks it; without the count there is no
+  // button to load it). Decode numeric references for scheme
+  // characters only, so encoded markup in text stays uncounted.
+  const decoded = html
+    .replace(/&#(\d+);?/g, (whole, dec: string) => {
+      const ch = String.fromCodePoint(Number(dec))
+      return /[a-zA-Z0-9:/.]/.test(ch) ? ch : whole
+    })
+    .replace(/&#x([0-9a-fA-F]+);?/g, (whole, hex: string) => {
+      const ch = String.fromCodePoint(parseInt(hex, 16))
+      return /[a-zA-Z0-9:/.]/.test(ch) ? ch : whole
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&sol;/gi, '/')
+  html = decoded
   const remote = String.raw`(?:https?:)?//`
   const patterns = [
     // img/input/source/video/audio/track src, poster, data-src
@@ -81,7 +98,8 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   const doc = new DOMParser().parseFromString(html, 'text/html')
   const cidMap = new Map<string, string>()
   for (const att of options.attachments) {
-    if (att.contentId) {
+    if (att.contentId && !cidMap.has(decodeCid(att.contentId))) {
+      // Duplicate Content-IDs: first part wins, as in mail clients.
       cidMap.set(
         decodeCid(att.contentId),
         apiUrl(`/api/emails/${options.emailId}/attachments/${att.id}`)
@@ -107,8 +125,54 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   }
   const blockedTitle = '遠端圖片已封鎖，點上方「顯示圖片」顯示'
 
+  // <base href> + meta refresh are captured before removal:
+  // relative URLs resolve against the base (then the remote
+  // block applies), and a refresh target becomes a visible link
+  // instead of blanking the mail (never auto-followed).
+  let baseUrl: string | null = null
+  const baseHref = doc.querySelector('base[href]')?.getAttribute('href')?.trim() ?? ''
+  if (/^https?:\/\//i.test(baseHref)) baseUrl = baseHref
+  const resolveUrl = (raw: string): string => {
+    const url = raw.trim()
+    if (
+      !baseUrl ||
+      !url ||
+      url.startsWith('#') ||
+      url.startsWith('//') ||
+      /^[a-z][a-z0-9+.-]*:/i.test(url)
+    ) {
+      return url
+    }
+    try {
+      return new URL(url, baseUrl).href
+    } catch {
+      return url
+    }
+  }
+  let refreshUrl: string | null = null
+  doc.querySelectorAll('meta').forEach((el) => {
+    if ((el.getAttribute('http-equiv') ?? '').trim().toLowerCase() === 'refresh') {
+      const content = el.getAttribute('content') ?? ''
+      const match = content.match(/url\s*=\s*['"]?([^'"]+)['"]?/i)
+      if (match) {
+        const resolved = resolveUrl(match[1].trim())
+        if (/^https?:\/\//i.test(resolved)) refreshUrl = resolved
+      }
+    }
+  })
+
   // --- Elements that never carry readable content ---
   doc.querySelectorAll('script, link, meta, base').forEach((el) => el.remove())
+  // SMIL animation can rewrite href to javascript: at click time.
+  doc.querySelectorAll('animate, animateTransform, animateMotion, set, mpath').forEach((el) => {
+    if ((el.textContent ?? '').trim()) {
+      const span = doc.createElement('span')
+      span.append(...el.childNodes)
+      el.replaceWith(span)
+    } else {
+      el.remove()
+    }
+  })
   // Head <title> is metadata; a body/svg <title> is visible text.
   doc.querySelectorAll('title').forEach((el) => {
     if (el.parentElement?.tagName === 'HEAD') {
@@ -122,7 +186,27 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
 
   // --- Fallback-content elements: keep the readable version ---
   const unwrap = (el: Element) => el.replaceWith(...el.childNodes)
-  doc.querySelectorAll('form, fieldset').forEach(unwrap)
+  doc.querySelectorAll('fieldset').forEach(unwrap)
+  doc.querySelectorAll('form').forEach((el) => {
+    // Unwrapping must not lose where the form submits: the action
+    // is often the payment/landing link itself.
+    const action = resolveUrl(el.getAttribute('action') ?? '')
+    const children = [...el.childNodes]
+    if (/^(https?:|mailto:)/i.test(action)) {
+      const p = doc.createElement('p')
+      const a = doc.createElement('a')
+      a.setAttribute('href', action)
+      a.textContent = `表單連結：${action}`
+      p.appendChild(a)
+      el.replaceWith(...children, p)
+    } else {
+      el.replaceWith(...children)
+    }
+  })
+  // Closed <dialog> / [popover] hide mail content like closed
+  // <details>; open/show them.
+  doc.querySelectorAll('dialog').forEach((el) => el.setAttribute('open', ''))
+  doc.querySelectorAll('[popover]').forEach((el) => el.removeAttribute('popover'))
   // <template> content is inert/invisible; mail that wraps the
   // body in one rendered blank. Unwrap its content fragment.
   doc.querySelectorAll('template').forEach((el) => {
@@ -144,18 +228,42 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     body.append(...doc.documentElement.childNodes)
     doc.documentElement.appendChild(body)
   }
+  if (refreshUrl && doc.body) {
+    const p = doc.createElement('p')
+    const a = doc.createElement('a')
+    a.setAttribute('href', refreshUrl)
+    a.textContent = `此郵件要求轉址至：${refreshUrl}`
+    p.appendChild(a)
+    doc.body.insertBefore(p, doc.body.firstChild)
+  }
   doc.querySelectorAll('iframe, object').forEach((el) => {
     const hasText = (el.textContent ?? '').trim().length > 0
     if (hasText) {
       const div = doc.createElement('div')
       div.append(...el.childNodes)
       el.replaceWith(div)
-    } else {
-      const src = el.getAttribute('src') ?? el.getAttribute('data') ?? ''
-      const div = doc.createElement('div')
-      div.textContent = src ? `【嵌入內容已封鎖：${src}】` : '【嵌入內容已封鎖】'
-      el.replaceWith(div)
+      return
     }
+    // srcdoc carries the embedded document inline; its text is
+    // the content. Extract as text only (never re-inject HTML).
+    const srcdoc = el.getAttribute('srcdoc')
+    if (srcdoc) {
+      const inner = new DOMParser().parseFromString(srcdoc, 'text/html')
+      const text = (inner.body?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 4000)
+      if (text) {
+        const div = doc.createElement('div')
+        div.textContent = text
+        el.replaceWith(div)
+        return
+      }
+    }
+    const paramSrc =
+      el.querySelector('param[name="movie"], param[name="src"], param[name="data"]')
+        ?.getAttribute('value') ?? ''
+    const src = resolveUrl(el.getAttribute('src') ?? el.getAttribute('data') ?? paramSrc)
+    const div = doc.createElement('div')
+    div.textContent = src ? `【嵌入內容已封鎖：${src}】` : '【嵌入內容已封鎖】'
+    el.replaceWith(div)
   })
   doc.querySelectorAll('embed').forEach((el) => {
     const src = el.getAttribute('src') ?? ''
@@ -179,27 +287,57 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   // --- Form controls: values are content (amounts, codes) ---
   doc.querySelectorAll('button').forEach((el) => {
     const span = doc.createElement('span')
-    span.append(...el.childNodes, ' ')
-    el.replaceWith(span)
+    if ((el.textContent ?? '').trim()) {
+      span.append(...el.childNodes, ' ')
+    } else {
+      span.textContent = (el.getAttribute('value') ?? '') + ' '
+    }
+    const formaction = resolveUrl(el.getAttribute('formaction') ?? '')
+    if (/^(https?:|mailto:)/i.test(formaction)) {
+      const a = doc.createElement('a')
+      a.setAttribute('href', formaction)
+      a.textContent = span.textContent?.trim() || '表單連結'
+      el.replaceWith(a, ' ')
+    } else {
+      el.replaceWith(span)
+    }
   })
   doc.querySelectorAll('textarea').forEach((el) => {
     const span = doc.createElement('span')
-    span.textContent = ((el as HTMLTextAreaElement).value || el.textContent || '') + ' '
+    span.textContent =
+      ((el as HTMLTextAreaElement).value ||
+        el.textContent ||
+        el.getAttribute('placeholder') ||
+        '') + ' '
     el.replaceWith(span)
   })
   doc.querySelectorAll('select').forEach((el) => {
     const select = el as HTMLSelectElement
-    const chosen =
-      select.querySelector('option[selected]') ?? select.querySelector('option')
+    const options = [...select.querySelectorAll('option')]
+    const selected = options.filter((o) => o.hasAttribute('selected'))
     const span = doc.createElement('span')
-    span.textContent = (chosen?.textContent ?? '') + ' '
+    if (select.hasAttribute('multiple') || selected.length > 1) {
+      // Every chosen option is content, not just the first.
+      span.textContent =
+        selected.map((o) => (o.textContent ?? '').trim()).filter(Boolean).join('、') + ' '
+    } else {
+      const chosen = selected[0] ?? options[0]
+      span.textContent = (chosen?.textContent ?? '') + ' '
+    }
     el.replaceWith(span)
   })
   doc.querySelectorAll('input, keygen').forEach((el) => {
     const input = el as HTMLInputElement
     const type = (input.getAttribute('type') ?? 'text').toLowerCase()
-    if (type === 'hidden' || type === 'file') {
+    if (type === 'hidden') {
       el.remove()
+      return
+    }
+    if (type === 'file') {
+      const span = doc.createElement('span')
+      span.textContent =
+        (input.getAttribute('value') || input.getAttribute('placeholder') || '') + ' '
+      el.replaceWith(span)
       return
     }
     if (type === 'image') {
@@ -218,7 +356,9 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       const value = input.getAttribute('value') ?? ''
       span.textContent = value && value !== 'on' ? `${mark} ${value}` : mark
     } else {
-      span.textContent = (input.getAttribute('value') ?? '') + ' '
+      // No value: the placeholder is the field's only label.
+      span.textContent =
+        (input.getAttribute('value') ?? input.getAttribute('placeholder') ?? '') + ' '
     }
     el.replaceWith(span)
   })
@@ -229,12 +369,12 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       .replace(/@import[^;]+;/gi, '')
       .replace(/expression\s*\([^)]*\)/gi, '')
       .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (whole, _q, rawUrl: string) => {
-        const url = rawUrl.trim()
+        const url = resolveUrl(rawUrl.trim())
         const local = cidUrl(url)
         if (local) return `url("${local}")`
         if (/^data:/i.test(url) || isOwnApiUrl(url)) return whole
         if (isRemoteImageUrl(url)) {
-          return options.loadRemoteImages ? whole : 'none'
+          return options.loadRemoteImages ? `url("${url}")` : 'none'
         }
         // Relative / javascript: / unknown: never fetch from the
         // app origin or execute.
@@ -257,7 +397,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     if (style) {
       el.setAttribute('style', cleanCssUrls(style))
     }
-    const bg = el.getAttribute('background')
+    const bg = el.getAttribute('background') ? resolveUrl(el.getAttribute('background') ?? '') : null
     if (bg) {
       const local = cidUrl(bg)
       if (local) {
@@ -313,6 +453,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       img.removeAttribute('data-srcset')
     }
     if (!src) return
+    src = resolveUrl(src)
     const local = cidUrl(src)
     if (local) {
       img.setAttribute('src', local)
@@ -346,11 +487,14 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   doc.querySelectorAll('picture').forEach((picture) => {
     const img = picture.querySelector('img')
     const sources = [...picture.querySelectorAll('source')]
-    if (img && !(img.getAttribute('src') ?? '').trim()) {
+    const imgSrc = (img?.getAttribute('src') ?? '').trim()
+    if (img && (!imgSrc || /^data:/i.test(imgSrc) || imgSrc === PLACEHOLDER_SVG)) {
       for (const source of sources) {
-        const candidate =
+        const candidate = resolveUrl(
           srcsetFirst(source.getAttribute('srcset') ?? '') ||
-          (source.getAttribute('src') ?? '')
+            srcsetFirst(source.getAttribute('data-srcset') ?? '') ||
+            (source.getAttribute('src') ?? '')
+        )
         if (candidate) {
           // Re-run the img logic by parking/loading directly.
           const local = cidUrl(candidate)
@@ -369,8 +513,9 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   // SVG <image>/<use> hrefs.
   doc.querySelectorAll('image, use').forEach((el) => {
     for (const name of ['href', 'xlink:href']) {
-      const value = el.getAttribute(name)
-      if (!value) continue
+      const rawValue = el.getAttribute(name)
+      if (!rawValue) continue
+      const value = resolveUrl(rawValue)
       const local = cidUrl(value)
       if (local) {
         el.setAttribute('href', local)
@@ -390,7 +535,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   doc.querySelectorAll('video, audio').forEach((el) => {
     el.setAttribute('controls', '')
     el.setAttribute('preload', 'none')
-    const poster = el.getAttribute('poster')
+    const poster = el.getAttribute('poster') ? resolveUrl(el.getAttribute('poster') ?? '') : null
     if (poster) {
       const local = cidUrl(poster)
       if (local) el.setAttribute('poster', local)
@@ -403,7 +548,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     }
   })
   doc.querySelectorAll('video[src], audio[src], source[src], track[src]').forEach((el) => {
-    const src = (el.getAttribute('src') ?? '').trim()
+    const src = resolveUrl((el.getAttribute('src') ?? '').trim())
     const local = cidUrl(src)
     if (local) {
       el.setAttribute('src', local)
@@ -420,7 +565,11 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
 
   // --- Links (a + area) ---
   doc.querySelectorAll('a, area').forEach((a) => {
-    const href = (a.getAttribute('href') ?? '').trim()
+    // SVG links carry xlink:href; it must go through the same
+    // scheme cleaning as href (javascript: included).
+    const rawHref = a.getAttribute('href') ?? a.getAttribute('xlink:href') ?? ''
+    a.removeAttribute('xlink:href')
+    const href = resolveUrl(rawHref.trim())
     if (/^(https?:|mailto:)/i.test(href)) {
       a.setAttribute('href', href)
       a.setAttribute('target', '_blank')

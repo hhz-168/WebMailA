@@ -152,20 +152,73 @@ export const MAIL_PRESETS: MailPreset[] = [
   }
 ]
 
-export function matchPreset(form: {
+export interface PresetFormFields {
   imapHost: string
   imapPort: number
+  imapSecurity?: string
   smtpHost: string
   smtpPort: number
-}): MailPreset | null {
+  smtpSecurity?: string
+}
+
+export function matchPreset(form: PresetFormFields): MailPreset | null {
+  const imapHost = form.imapHost.trim().toLowerCase()
+  const smtpHost = form.smtpHost.trim().toLowerCase()
   return (
     MAIL_PRESETS.find(
       (p) =>
         p.id !== 'custom' &&
-        p.imapHost === form.imapHost.trim() &&
-        p.smtpHost === form.smtpHost.trim() &&
+        p.imapHost === imapHost &&
+        p.smtpHost === smtpHost &&
         p.imapPort === Number(form.imapPort) &&
-        p.smtpPort === Number(form.smtpPort)
+        p.smtpPort === Number(form.smtpPort) &&
+        // Encryption is part of the preset's promise: Gmail hosts with
+        // "none" must not light the Gmail chip or show its hint as if
+        // the form matched the provider's documented setup.
+        (form.imapSecurity === undefined || p.imapSecurity === form.imapSecurity) &&
+        (form.smtpSecurity === undefined || p.smtpSecurity === form.smtpSecurity)
     ) ?? null
+  )
+}
+
+/**
+ * Which preset chip/hint to show. An exact field match always wins over
+ * the last clicked chip: after manually editing the hosts to another
+ * provider (or clicking a chip, then editing away), showing the stale
+ * chip would claim a provider the form no longer points at. The clicked
+ * chip is only the fallback while fields are mid-edit and match nothing
+ * (so its hint stays visible), and 'custom' only while nothing matches.
+ */
+export function resolveActivePreset(
+  selectedPresetId: string,
+  form: PresetFormFields
+): MailPreset | null {
+  return (
+    matchPreset(form) ??
+    MAIL_PRESETS.find((p) => p.id === selectedPresetId) ??
+    null
+  )
+}
+
+/**
+ * True when applying `preset` would destroy a hand-entered server
+ * configuration: the current hosts are non-empty, differ from the
+ * target, and match no known preset (so there is no chip to click to
+ * get them back). Switching between known presets needs no confirm —
+ * it is reversible by clicking the previous chip. 'custom' never
+ * overwrites fields.
+ */
+export function presetWouldOverwriteManualConfig(
+  form: PresetFormFields,
+  preset: MailPreset
+): boolean {
+  if (preset.id === 'custom') return false
+  if (!form.imapHost.trim() && !form.smtpHost.trim()) return false
+  if (matchPreset(form)) return false
+  return (
+    form.imapHost.trim().toLowerCase() !== preset.imapHost ||
+    form.smtpHost.trim().toLowerCase() !== preset.smtpHost ||
+    Number(form.imapPort) !== preset.imapPort ||
+    Number(form.smtpPort) !== preset.smtpPort
   )
 }

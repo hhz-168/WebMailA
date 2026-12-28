@@ -34,11 +34,19 @@
   import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { normalizeSafeImageSender } from '@/lib/remoteImages'
-  import { MAIL_PRESETS, matchPreset, type MailPreset } from '@/lib/presets'
+  import {
+    MAIL_PRESETS,
+    presetWouldOverwriteManualConfig,
+    resolveActivePreset,
+    type MailPreset
+  } from '@/lib/presets'
   import {
     accountIdentityKey,
+    foldFoldersIntoBaseline,
     folderPickerMessage,
-    folderPickerState
+    folderPickerState,
+    orphanSelectedFolders,
+    preserveDirtyFields
   } from '@/lib/settingsFolders'
   import { applyRemoteImageSettings } from '@/lib/remoteImages.svelte'
 
@@ -51,15 +59,18 @@
     { id: 'data', label: '資料', hint: '郵件庫、匯入、備份' }
   ]
   let activeCategory = $state<SettingsCategory>('account')
+  // ≤720px the nav becomes a horizontal strip (see CSS); keep the
+  // tablist orientation truthful for assistive tech.
+  let narrowNav = $state(false)
   let categoryNavEl: HTMLElement | null = null
 
   function selectCategory(id: SettingsCategory, focus = false) {
     activeCategory = id
-    if (focus) {
-      categoryNavEl
-        ?.querySelector<HTMLElement>(`[data-category="${id}"]`)
-        ?.focus()
-    }
+    const item = categoryNavEl?.querySelector<HTMLElement>(`[data-category="${id}"]`)
+    // Narrow windows turn the nav into a horizontal strip; keep the
+    // active tab in view when arrow-keying across it.
+    item?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (focus) item?.focus()
   }
 
   function handleCategoryKeydown(event: KeyboardEvent) {
@@ -86,6 +97,7 @@
     data: []
   }
   function categoryDirty(id: SettingsCategory): boolean {
+    if (id === 'security' && newSafeSender.trim()) return true
     if (!baselineJson) return false
     try {
       const base = JSON.parse(baselineJson) as Record<string, unknown>
@@ -158,6 +170,10 @@
   let microsoftAccountEmail = $state('')
   let microsoftNeedsRelogin = $state(false)
   let microsoftWaiting = $state(false)
+  let microsoftStarting = $state(false)
+  let microsoftDisconnecting = $state(false)
+  let newSafeSender = $state('')
+  let safeSenderError = $state('')
   let microsoftPollTimer: ReturnType<typeof setInterval> | null = null
   let testResult = $state<{ imap: ProtocolCheck; smtp: ProtocolCheck } | null>(null)
   // Guard state for "test failed, save anyway?": the last failure is
@@ -174,6 +190,9 @@
   let foldersError = $state('')
   // Account identity the loaded folder list belongs to (state machine).
   let foldersLoadedKey = $state('')
+  // Identity whose server defaults were already adopted once; a manual
+  // refresh must not resurrect defaults over a deliberate uncheck-all.
+  let foldersAdoptedKey = $state('')
   let vaultPath = $state('')
   let storageBytes = $state(0)
   let selectedPresetId = $state('')
@@ -186,7 +205,9 @@
   function formJson(): string {
     return JSON.stringify({ ...form, password: form.password ? '•' : '' })
   }
-  const isDirty = $derived(baselineJson !== '' && formJson() !== baselineJson)
+  const isDirty = $derived(
+    (baselineJson !== '' && formJson() !== baselineJson) || newSafeSender.trim() !== ''
+  )
 
   const SPECIAL_LABELS: Record<string, string> = {
     sent: '已寄出',
@@ -198,7 +219,7 @@
     flagged: '已加星號（虛擬）'
   }
 
-  async function loadServerFolders() {
+  async function loadServerFolders(options?: { adoptDefaults?: boolean }) {
     if (foldersLoading || !form.imapHost.trim()) return
     foldersLoading = true
     foldersError = ''
@@ -208,12 +229,26 @@
       serverFolders = folders
       foldersLoadedKey = keyAtLoad
       // First discovery with no stored selection: adopt the server-side
-      // defaults (INBOX + special-use folders) into the form.
-      if (form.imapFolders.length === 0) {
+      // defaults (INBOX + special-use folders) into the form. Only on
+      // initial/test/OAuth loads (never a manual refresh, which would
+      // resurrect defaults over a deliberate uncheck-all), only once
+      // per account identity, and only if the identity did not change
+      // while loading (otherwise these are another account's folders).
+      if (
+        options?.adoptDefaults &&
+        form.imapFolders.length === 0 &&
+        foldersAdoptedKey !== keyAtLoad &&
+        keyAtLoad === accountIdentityKey(form) &&
+        !saving &&
+        !syncing &&
+        !justSaved
+      ) {
+        foldersAdoptedKey = keyAtLoad
         form.imapFolders = folders.filter((f) => f.selected && f.selectable).map((f) => f.name)
-        // Adopting server defaults on open is not a user edit; fold it
-        // into the baseline so closing does not prompt about it.
-        if (baselineJson) baselineJson = formJson()
+        // Adopting server defaults on open is not a user edit; fold
+        // only the folder selection into the baseline so closing does
+        // not prompt about it — other unsaved edits stay dirty.
+        baselineJson = foldFoldersIntoBaseline(baselineJson, form.imapFolders)
       }
     } catch (err) {
       foldersError = (err as Error).message || '無法列出伺服器資料夾'
@@ -229,7 +264,7 @@
   }
 
   function toggleSyncFolder(folder: ImapFolderInfo) {
-    if (!folder.selectable) return
+    if (!folder.selectable || folderState !== 'ready') return
     if (syncFolderSelected(folder)) {
       form.imapFolders = form.imapFolders.filter(
         (f) => !folderPathsEqual(f, folder.name, folder.delimiter ?? '')
@@ -237,6 +272,11 @@
     } else {
       form.imapFolders = [...form.imapFolders, folder.name]
     }
+    markDirty()
+  }
+
+  function removeOrphanFolder(name: string) {
+    form.imapFolders = form.imapFolders.filter((f) => f !== name)
     markDirty()
   }
 
@@ -276,13 +316,18 @@
     microsoftClientId: ''
   })
 
-  const busy = $derived(saving || testing || syncing)
+  const busy = $derived(
+    saving || testing || syncing || microsoftStarting || microsoftDisconnecting
+  )
+  // While waiting for the browser OAuth grant the form is locked (but
+  // the dialog can still be closed after a confirm, and categories can
+  // be browsed): editing/saving/testing underneath the poll would race
+  // the hydrate that lands when the grant arrives.
+  const formLocked = $derived(busy || microsoftWaiting)
 
   const imapReady = $derived(form.imapHost.trim().length > 0)
   const smtpReady = $derived(form.smtpHost.trim().length > 0)
-  const activePreset = $derived(
-    MAIL_PRESETS.find((p) => p.id === selectedPresetId) ?? matchPreset(form)
-  )
+  const activePreset = $derived(resolveActivePreset(selectedPresetId, form))
   const credentialReadyNow = $derived(
     form.authMode === 'microsoftOAuth2'
       ? microsoftConnected && !microsoftNeedsRelogin
@@ -299,6 +344,27 @@
     })
   )
   const folderStateMessage = $derived(folderPickerMessage(folderState))
+  const orphanFolders = $derived(
+    orphanSelectedFolders(
+      form.imapFolders,
+      serverFolders.map((f) => f.name)
+    )
+  )
+  // A blank password field keeps the stored password on save, so after
+  // switching servers the old provider's password would silently be
+  // reused for the new host unless the user is told.
+  const passwordForOtherServer = $derived.by(() => {
+    if (form.authMode !== 'password') return false
+    if (!hasPassword && !form.password) return false
+    if (!baselineJson) return false
+    try {
+      const base = JSON.parse(baselineJson) as { imapHost?: string }
+      const baseHost = (base.imapHost ?? '').trim().toLowerCase()
+      return baseHost !== '' && baseHost !== form.imapHost.trim().toLowerCase()
+    } catch {
+      return false
+    }
+  })
 
   const testRows = $derived(
     testResult
@@ -310,10 +376,15 @@
   )
 
   onMount(() => {
+    const mq = window.matchMedia('(max-width: 720px)')
+    narrowNav = mq.matches
+    const onMq = (e: MediaQueryListEvent) => (narrowNav = e.matches)
+    mq.addEventListener('change', onMq)
     void loadSettings()
     void refreshIdleStatus()
     const timer = setInterval(() => void refreshIdleStatus(), 5000)
     return () => {
+      mq.removeEventListener('change', onMq)
       clearInterval(timer)
       stopMicrosoftPolling()
     }
@@ -368,14 +439,14 @@
     return `上次同步 ${when.toLocaleString()}${idleStatus.lastAdded > 0 ? `（新增 ${idleStatus.lastAdded} 封）` : ''}`
   })
 
-  function hydrate(s: SettingsPublic) {
+  function hydrate(s: SettingsPublic, options?: { preserveDirty?: boolean }) {
     if (s.vaultPath) vaultPath = s.vaultPath
     if (s.storageBytes) storageBytes = s.storageBytes
     hasPassword = s.hasPassword
     microsoftConnected = s.microsoftConnected ?? false
     microsoftAccountEmail = s.microsoftAccountEmail ?? ''
     microsoftNeedsRelogin = s.microsoftNeedsRelogin ?? false
-    form = {
+    const fresh: SettingsUpdate = {
       name: s.name ?? '',
       email: s.email ?? '',
       username: s.username ?? '',
@@ -395,7 +466,16 @@
       authMode: s.authMode || 'password',
       microsoftClientId: s.microsoftClientId ?? ''
     }
-    baselineJson = formJson()
+    // Background refreshes (OAuth grant landing, disconnect) must not
+    // silently reset unsaved edits in other categories.
+    form = options?.preserveDirty
+      ? preserveDirtyFields(
+          baselineJson,
+          form as unknown as Record<string, unknown>,
+          fresh as unknown as Record<string, unknown>
+        ) as unknown as SettingsUpdate
+      : fresh
+    baselineJson = JSON.stringify({ ...fresh, password: fresh.password ? '•' : '' })
     applyRemoteImageSettings(s)
   }
 
@@ -406,7 +486,7 @@
       const settings = await api.getSettings()
       hydrate(settings)
       if (settings.imapConfigured && settings.credentialReady) {
-        void loadServerFolders()
+        void loadServerFolders({ adoptDefaults: true })
       }
     } catch (err) {
       loadError = (err as Error).message || '無法載入帳號設定'
@@ -438,7 +518,19 @@
     }
   }
 
-  function applyPreset(preset: MailPreset) {
+  async function applyPreset(preset: MailPreset) {
+    // Switching between known presets is reversible (click the old
+    // chip back; email/name/password/client ID are never touched), but
+    // a hand-entered server config matches no chip and would be lost.
+    if (presetWouldOverwriteManualConfig(form, preset)) {
+      const ok = await confirmDialog({
+        title: '覆寫手動伺服器設定',
+        message: `目前的 IMAP/SMTP 伺服器是手動填寫的（${form.imapHost || '—'} / ${form.smtpHost || '—'}），套用「${preset.label}」會覆寫主機、連接埠與加密方式，且無法復原。電子郵件、顯示名稱、密碼與 client ID 不會被更動。確定套用？`,
+        confirmLabel: '套用 preset',
+        danger: true
+      })
+      if (!ok) return
+    }
     editVersion += 1
     selectedPresetId = preset.id
     if (preset.id !== 'custom') {
@@ -486,9 +578,6 @@
     errorMessage = ''
     markTestStale()
   }
-
-  let newSafeSender = $state('')
-  let safeSenderError = $state('')
 
   function addSafeSender() {
     const entry = normalizeSafeImageSender(newSafeSender)
@@ -551,6 +640,7 @@
    */
   async function handleMicrosoftLogin() {
     if (busy || microsoftWaiting) return
+    microsoftStarting = true
     errorMessage = ''
     try {
       const { authorizeUrl } = await api.microsoftOAuthStart(buildPayload())
@@ -572,14 +662,14 @@
             const settings = await api.getSettings()
             if (settings.microsoftConnected && !settings.microsoftNeedsRelogin) {
               stopMicrosoftPolling()
-              hydrate(settings)
+              hydrate(settings, { preserveDirty: true })
               await onSaved(settings)
               pushToast(
                 'Microsoft 登入成功',
                 'success',
                 `已連結 ${settings.microsoftAccountEmail || settings.email}，可以開始同步`
               )
-              void loadServerFolders()
+              void loadServerFolders({ adoptDefaults: true })
             } else if (Date.now() - startedAt > 5 * 60 * 1000) {
               stopMicrosoftPolling()
               errorMessage =
@@ -593,6 +683,8 @@
     } catch (err) {
       stopMicrosoftPolling()
       errorMessage = (err as Error).message || '無法開始 Microsoft 登入'
+    } finally {
+      microsoftStarting = false
     }
   }
 
@@ -601,23 +693,28 @@
     const ok = await confirmDialog({
       title: '解除 Microsoft 授權',
       message:
-        '將清除本機儲存的 Microsoft 授權 token，之後需重新登入才能收發信。Microsoft 個人帳號沒有撤銷端點；若要完全撤銷同意，還需到 Microsoft 帳號「隱私權 → 應用程式與服務」移除此應用程式。確定解除？',
+        '將清除本機儲存的 Microsoft 授權 token，之後需重新登入才能收發信。Microsoft 個人帳號沒有撤銷端點；若要完全撤銷同意，還需到 Microsoft 帳號「隱私權 → 應用程式與服務」移除此應用程式。' +
+        (isDirty ? '表單中未儲存的變更會保留，不會被清除。' : '') +
+        '確定解除？',
       confirmLabel: '解除授權',
       danger: true
     })
     if (!ok) return
+    microsoftDisconnecting = true
     try {
       const { settings, message } = await api.microsoftOAuthDisconnect()
-      hydrate(settings)
+      hydrate(settings, { preserveDirty: true })
       await onSaved(settings)
       pushToast('已解除 Microsoft 授權', 'success', message)
     } catch (err) {
       errorMessage = (err as Error).message || '解除授權失敗'
+    } finally {
+      microsoftDisconnecting = false
     }
   }
 
   async function handleTest() {
-    if (busy) return
+    if (busy || microsoftWaiting) return
     testing = true
     errorMessage = ''
     testResult = null
@@ -638,7 +735,7 @@
         return
       }
       testResult = result
-      if (result.imap.ok) void loadServerFolders()
+      if (result.imap.ok) void loadServerFolders({ adoptDefaults: true })
     } catch (err) {
       testError = (err as Error).message || '連線測試失敗'
       errorMessage = testError
@@ -648,7 +745,7 @@
   }
 
   async function handleSave(options?: { silent?: boolean }): Promise<SettingsPublic | null> {
-    if (saving || testing || syncing) return null
+    if (busy || microsoftWaiting) return null
     if (!(await confirmSaveDespiteTestFailure())) return null
     saving = true
     errorMessage = ''
@@ -672,7 +769,7 @@
   }
 
   async function handleSync() {
-    if (busy) return
+    if (busy || microsoftWaiting) return
     // Sync saves first, so the failed-test guard applies here too.
     if (!(await confirmSaveDespiteTestFailure())) return
     syncing = true
@@ -701,6 +798,16 @@
 
   async function requestClose() {
     if (busy) return
+    if (microsoftWaiting) {
+      const ok = await confirmDialog({
+        title: 'Microsoft 授權進行中',
+        message:
+          '正在等待瀏覽器完成 Microsoft 登入。關閉設定不會取消瀏覽器那邊的授權，但這裡會停止等待；完成登入後重新開啟設定即可看到連結狀態。確定關閉？',
+        confirmLabel: '關閉設定',
+        danger: true
+      })
+      if (!ok) return
+    }
     if (isDirty) {
       const ok = await confirmDialog({
         title: '捨棄未儲存的變更',
@@ -710,12 +817,16 @@
       })
       if (!ok) return
     }
+    stopMicrosoftPolling()
     onClose()
   }
 
   let scrollEl: HTMLDivElement | null = null
 
   function handleKeydown(event: KeyboardEvent) {
+    // Category tabs / confirm dialog already handled (and prevented)
+    // this key: arrows/Home/End there must not also scroll the body.
+    if (event.defaultPrevented) return
     if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
       void requestClose()
@@ -725,6 +836,7 @@
     // panel/a button (not an editable field), PageUp/PageDown/arrows
     // otherwise do nothing because the scroll container is a plain div.
     if (!scrollEl || isImeComposing(event)) return
+    if (event.metaKey || event.ctrlKey || event.altKey) return
     const t = event.target as HTMLElement | null
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
     const page = Math.max(120, scrollEl.clientHeight * 0.9)
@@ -778,7 +890,7 @@
       <nav
         class="settings-nav"
         role="tablist"
-        aria-orientation="vertical"
+        aria-orientation={narrowNav ? 'horizontal' : 'vertical'}
         aria-label="設定分類"
         bind:this={categoryNavEl}
         onkeydown={handleCategoryKeydown}
@@ -787,6 +899,8 @@
           <button
             type="button"
             role="tab"
+            id={`settings-tab-${cat.id}`}
+            aria-controls="settings-category-panel"
             data-category={cat.id}
             aria-selected={activeCategory === cat.id}
             tabindex={activeCategory === cat.id ? 0 : -1}
@@ -802,8 +916,14 @@
           <p class="nav-dirty-note">有未儲存變更，儲存會一次套用所有分類。</p>
         {/if}
       </nav>
-    <div class="settings-scroll scroll-area" bind:this={scrollEl}>
-    <fieldset class="settings-body" disabled={busy}>
+    <div
+      class="settings-scroll scroll-area"
+      id="settings-category-panel"
+      role="tabpanel"
+      aria-labelledby={`settings-tab-${activeCategory}`}
+      bind:this={scrollEl}
+    >
+    <fieldset class="settings-body" disabled={formLocked}>
       {#if loading}
         <div class="state-box" role="status">
           <RotateCw size={20} class="spinning" />
@@ -884,7 +1004,7 @@
                 type="button"
                 class="preset-chip"
                 class:active={activePreset?.id === preset.id}
-                onclick={() => applyPreset(preset)}
+                onclick={() => void applyPreset(preset)}
               >
                 {preset.label}
               </button>
@@ -968,6 +1088,12 @@
             </label>
             {/if}
           </div>
+          {#if passwordForOtherServer}
+            <p class="preset-hint" role="alert">
+              <CircleAlert size={13} />
+              伺服器已變更：目前的密碼（已儲存或已輸入）可能是先前服務商的。密碼欄留空儲存會沿用本機已儲存的舊密碼，請確認已改填此服務商的密碼／應用程式密碼／授權碼。
+            </p>
+          {/if}
           {#if isMicrosoftOAuth}
             <div class="oauth-panel">
               <label class="field wide">
@@ -1183,7 +1309,7 @@
                 {#if folderState === 'error' && foldersError}<br />{foldersError}{/if}
                 {#if form.imapFolders.length > 0}<br />已保留勾選 {form.imapFolders.length} 個資料夾。{/if}
               </p>
-              {#if folderState === 'error' || folderState === 'stale' || folderState === 'untested'}
+              {#if folderState === 'error' || folderState === 'stale' || folderState === 'untested' || folderState === 'empty'}
                 <button
                   type="button"
                   class="btn btn-soft folder-retry"
@@ -1193,6 +1319,28 @@
                   <RefreshCw size={13} /> {folderState === 'error' ? '重試載入資料夾' : '測試並載入資料夾'}
                 </button>
               {/if}
+            {/if}
+            {#if folderState === 'ready' && foldersError}
+              <p class="folder-error" role="alert">
+                <CircleAlert size={13} />
+                重新整理清單失敗，顯示的是上次載入的清單，勾選仍可修改：{foldersError}
+              </p>
+            {/if}
+            {#if (folderState === 'ready' || folderState === 'empty') && orphanFolders.length > 0}
+              <p class="folder-error" role="alert">
+                <CircleAlert size={13} />
+                以下已勾選資料夾不在伺服器清單中（可能已刪除/改名，或是其他帳號留下的），儲存會繼續保留它們：
+              </p>
+              <ul class="safe-sender-list orphan-list">
+                {#each orphanFolders as name (name)}
+                  <li>
+                    <span>{name}</span>
+                    <button type="button" aria-label={`移除已勾選資料夾 ${name}`} onclick={() => removeOrphanFolder(name)}>
+                      <X size={13} /> 移除勾選
+                    </button>
+                  </li>
+                {/each}
+              </ul>
             {/if}
             {#if serverFolders.length > 0}
               <ul class="folder-list">
@@ -1502,7 +1650,7 @@
           type="button"
           class="btn btn-ember"
           onclick={() => void handleSync()}
-          disabled={loading || busy || !imapReady}
+          disabled={loading || busy || microsoftWaiting || !imapReady}
           title={imapReady ? '儲存設定並立即從 IMAP 收信' : '請先填寫 IMAP 伺服器'}
         >
           {#if syncing}
@@ -1517,7 +1665,7 @@
           type="button"
           class="btn btn-outline"
           onclick={() => void handleTest()}
-          disabled={loading || busy}
+          disabled={loading || busy || microsoftWaiting}
         >
           {#if testing}
             <RotateCw size={15} class="spinning" />
@@ -1534,7 +1682,7 @@
           type="button"
           class="btn btn-primary"
           onclick={() => void handleSave()}
-          disabled={loading || busy || Boolean(loadError)}
+          disabled={loading || busy || microsoftWaiting || Boolean(loadError)}
         >
           {#if saving}
             <RotateCw size={15} class="spinning" />
@@ -2029,6 +2177,7 @@
   }
 
   .folder-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2628,7 +2777,7 @@
     border-color: rgba(var(--ink-rgb), 0.12);
   }
   .settings-nav-item:focus-visible { outline: 2px solid var(--forest); outline-offset: 1px; }
-  .nav-label { font-size: 13.5px; font-weight: 750; display: inline-flex; align-items: center; gap: 6px; }
+  .nav-label { font-size: 13.5px; font-weight: 750; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .nav-hint { font-size: 11px; color: var(--muted); }
   .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ember, #d97706); display: inline-block; }
   .nav-dirty-note { font-size: 11px; color: var(--muted); line-height: 1.5; margin: 8px 4px 0; }
@@ -2640,6 +2789,7 @@
   .data-list dt { color: var(--muted); font-weight: 700; }
   .data-list dd { margin: 0; overflow-wrap: anywhere; }
   .folder-retry { margin-top: 8px; }
+  .orphan-list { margin-top: 8px; }
   @media (max-width: 720px) {
     .settings-layout { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
     .settings-nav {

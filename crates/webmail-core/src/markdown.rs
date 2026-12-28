@@ -32,7 +32,76 @@ const MAX_RENDER_DEPTH: usize = 48;
 const MAX_PLAIN_TEXT_CHARS: usize = 512 * 1024;
 const MAX_MD_CHARS: usize = 512 * 1024;
 
+thread_local! {
+    /// `<base href>` of the message being converted, for resolving
+    /// relative link/image URLs. Set/restored by html_to_markdown;
+    /// conversion is synchronous and never re-enters itself.
+    static BASE_HREF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn find_base_href(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<base") {
+        let start = from + rel;
+        let end = lower[start..].find('>').map(|e| start + e)?;
+        let attrs = parse_attrs(&html[start + 5..end]);
+        if let Some((_, href)) = attrs.iter().find(|(n, _)| n == "href") {
+            let href = href.trim();
+            let l = href.to_ascii_lowercase();
+            if l.starts_with("https://") || l.starts_with("http://") {
+                return Some(href.to_string());
+            }
+        }
+        from = end + 1;
+    }
+    None
+}
+
+/// `<meta http-equiv="refresh" content="0;url=...">` is the whole
+/// message in some bank mail; surface the target as a link instead
+/// of blanking the mail (never auto-follow it).
+fn find_meta_refresh(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<meta") {
+        let start = from + rel;
+        let Some(end_rel) = lower[start..].find('>') else { break };
+        let end = start + end_rel;
+        let attrs = parse_attrs(&html[start + 5..end]);
+        let get = |n: &str| attrs.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        if get("http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh")) {
+            if let Some(content) = get("content") {
+                if let Some(pos) = content.to_ascii_lowercase().find("url=") {
+                    let url = content[pos + 4..].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    if let Some(url) = md_url(url) {
+                        return Some(url);
+                    }
+                }
+            }
+        }
+        from = end + 1;
+    }
+    None
+}
+
 pub fn html_to_markdown(html: &str) -> String {
+    let previous_base = BASE_HREF.with(|b| b.borrow_mut().replace(find_base_href(html).unwrap_or_default()));
+    let md = html_to_markdown_inner(html);
+    // Meta refresh target (head is stripped during conversion);
+    // resolve while <base> is still in scope.
+    let refresh = find_meta_refresh(html);
+    BASE_HREF.with(|b| *b.borrow_mut() = previous_base);
+    if let Some(url) = refresh {
+        if !md.contains(&url) {
+            let link = format!("[轉址連結]({url})");
+            return if md.trim().is_empty() { link } else { format!("{md}\n\n{link}") };
+        }
+    }
+    md
+}
+
+fn html_to_markdown_inner(html: &str) -> String {
     let cleaned = strip_non_content_html(html);
     if cleaned.len() > MAX_HTML_BYTES_FOR_MD {
         return html_to_plain_text(&cleaned);
@@ -65,27 +134,74 @@ impl HtmlNode {
     fn attr(&self, name: &str) -> Option<&str> {
         self.attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+    /// Fully hidden (display/visibility/opacity/clip/preheader
+    /// class): the whole subtree is invisible in a browser.
     fn is_hidden(&self) -> bool {
         if self.attr("hidden").is_some() {
             return true;
         }
-        if let Some(style) = self.attr("style") {
-            let compact: String = style.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-            if compact.contains("display:none")
-                || compact.contains("visibility:hidden")
-                || compact.contains("mso-hide:all")
-                || compact.contains("opacity:0;")
-                || compact.ends_with("opacity:0")
-                || compact.contains("font-size:0;")
-                || compact.ends_with("font-size:0")
-                || compact.contains("font-size:0px")
-                || compact.contains("color:transparent")
+        if let Some(class) = self.attr("class") {
+            if class
+                .split_whitespace()
+                .any(|t| matches!(t.to_ascii_lowercase().as_str(), "preheader" | "hidden" | "d-none" | "hide"))
             {
                 return true;
             }
         }
-        false
+        let Some(style) = self.attr("style") else { return false };
+        let mut zero_box = false;
+        let mut overflow_hidden = false;
+        for decl in style.split(';') {
+            let Some((key, value)) = decl.split_once(':') else { continue };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
+            let zero = is_zero_css_value(&value);
+            match key.as_str() {
+                "display" if value == "none" => return true,
+                "visibility" if value == "hidden" || value == "collapse" => return true,
+                "mso-hide" if value == "all" => return true,
+                "content-visibility" if value == "hidden" => return true,
+                "opacity" if zero => return true,
+                "clip" if value.starts_with("rect(") && value[5..].trim_end_matches(')').split(|c| c == ',' || c == ' ').filter(|t| !t.is_empty()).all(is_zero_css_value) => return true,
+                "clip-path" if value.starts_with("inset(") => {
+                    let inner = value[6..].trim_end_matches(')');
+                    if inner.split_whitespace().next().is_some_and(|t| t.trim_end_matches('%').parse::<f64>().map(|v| v >= 50.0).unwrap_or(false)) {
+                        return true;
+                    }
+                }
+                "transform" if value == "scale(0)" || value == "scale(0,0)" || value == "scale(0.0)" => return true,
+                "max-height" | "height" if zero => zero_box = true,
+                "overflow" | "overflow-y" if value == "hidden" => overflow_hidden = true,
+                _ => {}
+            }
+        }
+        zero_box && overflow_hidden
     }
+
+    /// Text-only hidden (font-size:0 whitespace hack around banner
+    /// images, color:transparent): text is invisible but images in
+    /// the subtree still show, so only the media is kept.
+    fn is_text_hidden(&self) -> bool {
+        let Some(style) = self.attr("style") else { return false };
+        style.split(';').any(|decl| {
+            let Some((key, value)) = decl.split_once(':') else { return false };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
+            (key == "font-size" && is_zero_css_value(&value))
+                || (key == "color" && value == "transparent")
+        })
+    }
+}
+
+fn is_zero_css_value(value: &str) -> bool {
+    let v = value.trim().trim_end_matches("!important").trim();
+    let num_end = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
+    if num_end == 0 {
+        return false;
+    }
+    let unit = &v[num_end..];
+    matches!(unit, "" | "px" | "em" | "rem" | "%" | "pt")
+        && v[..num_end].parse::<f64>().map(|n| n == 0.0).unwrap_or(false)
 }
 
 const VOID_TAGS: &[&str] = &[
@@ -101,7 +217,7 @@ const VOID_TAGS: &[&str] = &[
 /// metadata; strip_non_content_html rescues body content that
 /// malformed mail parked inside an unclosed/misnested head.
 const SKIP_TAGS: &[&str] = &[
-    "script", "style", "head", "link", "meta", "base", "embed",
+    "script", "style", "head", "link", "meta", "base",
 ];
 
 /// Named entities mail actually uses (quotes, currency, symbols).
@@ -188,8 +304,125 @@ fn named_entity(name: &str) -> Option<char> {
         "heart" => '♥',
         "phone" => '☎',
         "envelope" => '✉',
+        "zwnj" => '\u{200c}',
+        "zwj" => '\u{200d}',
+        "shy" => '\u{00ad}',
+        "Tab" => '\t',
+        "NewLine" => '\n',
+        "dollar" => '$',
+        "percnt" => '%',
+        "commat" => '@',
+        "sol" => '/',
+        "bsol" => '\\',
+        "colon" => ':',
+        "semi" => ';',
+        "lpar" => '(',
+        "rpar" => ')',
+        "lbrack" => '[',
+        "rbrack" => ']',
+        "lcub" => '{',
+        "rcub" => '}',
+        "verbar" => '|',
+        "quest" => '?',
+        "excl" => '!',
+        "num" => '#',
+        "plus" => '+',
+        "equals" => '=',
+        "ast" => '*',
+        "lowbar" => '_',
+        "grave" => '`',
+        "Hat" => '^',
+        "tilde" => '~',
+        "period" => '.',
+        "comma" => ',',
+        "hyphen" => '\u{2010}',
+        "checkmark" => '✓',
+        "starf" => '★',
+        "female" => '♀',
+        "male" => '♂',
+        "spades" => '♠',
+        "clubs" => '♣',
+        "hearts" => '♥',
+        "diams" => '♦',
+        "sum" => '∑',
+        "prod" => '∏',
+        "int" => '∫',
+        "alpha" => 'α',
+        "beta" => 'β',
+        "gamma" => 'γ',
+        "delta" => 'δ',
+        "epsilon" => 'ε',
+        "theta" => 'θ',
+        "lambda" => 'λ',
+        "mu" => 'μ',
+        "pi" => 'π',
+        "sigma" => 'σ',
+        "phi" => 'φ',
+        "omega" => 'ω',
+        "Omega" => 'Ω',
+        "Delta" => 'Δ',
         _ => return None,
     })
+}
+
+/// Decode one entity at `s[i]` (which must be '&'): named/numeric
+/// with ';', numeric without ';' (legacy bank mail), and legacy
+/// named references without ';'. Returns (char, bytes consumed).
+/// Byte-safe: entity syntax is ASCII, scanning never slices inside
+/// a multi-byte character.
+fn decode_entity_at(s: &str, i: usize) -> Option<(char, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(i) != Some(&b'&') {
+        return None;
+    }
+    let window_end = (i + 14).min(s.len());
+    if let Some(semi) = bytes[i..window_end].iter().position(|&b| b == b';') {
+        if let Some(entity) = s.get(i + 1..i + semi) {
+            let decoded = named_entity(entity).or_else(|| {
+                entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32)
+            });
+            if let Some(ch) = decoded {
+                return Some((ch, semi + 1));
+            }
+        }
+    }
+    // Numeric reference without ';' (&#169 / &#xA9): browsers decode
+    // it; leaving it literal garbled the amount/copyright line.
+    let rest = &s[i + 1..];
+    if let Some(hex) = rest.strip_prefix("#x").or_else(|| rest.strip_prefix("#X")) {
+        let digits: usize = hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if (1..=6).contains(&digits) {
+            if let Some(ch) = u32::from_str_radix(&hex[..digits], 16).ok().and_then(char::from_u32) {
+                return Some((ch, 1 + 2 + digits));
+            }
+        }
+    } else if let Some(dec) = rest.strip_prefix('#') {
+        let digits: usize = dec.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=7).contains(&digits) {
+            if let Some(ch) = dec[..digits].parse::<u32>().ok().and_then(char::from_u32) {
+                return Some((ch, 1 + 1 + digits));
+            }
+        }
+    }
+    // Legacy named entities without ';' (&amp &nbsp &copy followed by
+    // space/punctuation/end) are common in old bank mail.
+    for name in ["nbsp", "quot", "copy", "reg", "amp", "lt", "gt"] {
+        if let Some(after) = rest.strip_prefix(name) {
+            if after.is_empty()
+                || after.starts_with(|c: char| c.is_whitespace() || !c.is_ascii_alphanumeric())
+            {
+                if let Some(ch) = named_entity(name) {
+                    return Some((ch, 1 + name.len()));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn decode_entities(s: &str) -> String {
@@ -201,45 +434,11 @@ fn decode_entities(s: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            let window_end = (i + 13).min(s.len());
-            if let Some(semi) = bytes[i..window_end].iter().position(|&b| b == b';') {
-                let entity = &s[i + 1..i + semi];
-                let decoded = match entity {
-                    _ if named_entity(entity).is_some() => named_entity(entity),
-                    _ => entity
-                        .strip_prefix("#x")
-                        .or_else(|| entity.strip_prefix("#X"))
-                        .and_then(|h| u32::from_str_radix(h, 16).ok())
-                        .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                        .and_then(char::from_u32),
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += semi + 1;
-                    continue;
-                }
+            if let Some((ch, consumed)) = decode_entity_at(s, i) {
+                out.push(ch);
+                i += consumed;
+                continue;
             }
-        }
-        // Legacy entities without ';' (&amp &nbsp &copy followed by
-        // space/punctuation/end) are common in old bank mail.
-        if bytes[i] == b'&' {
-        let rest = &s[i + 1..];
-        let mut legacy: Option<(&str, char)> = None;
-        for name in ["nbsp", "quot", "copy", "amp", "lt", "gt"] {
-            if let Some(after) = rest.strip_prefix(name) {
-                if after.is_empty()
-                    || after.starts_with(|c: char| c.is_whitespace() || !c.is_ascii_alphanumeric())
-                {
-                    legacy = named_entity(name).map(|ch| (name, ch));
-                    break;
-                }
-            }
-        }
-        if let Some((name, ch)) = legacy {
-            out.push(ch);
-            i += 1 + name.len();
-            continue;
-        }
         }
         let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         out.push_str(&s[i..i + ch_len]);
@@ -296,7 +495,9 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
             "href" | "src" | "alt" | "title" | "colspan" | "rowspan" | "width" | "height"
                 | "style" | "hidden" | "background" | "srcset" | "data-src" | "data-original"
                 | "data-lazy-src" | "poster" | "value" | "type" | "selected" | "checked"
-                | "data"
+                | "data" | "placeholder" | "multiple" | "class" | "action" | "formaction"
+                | "srcdoc" | "data-srcset" | "http-equiv" | "content" | "name" | "label"
+                | "xlink:href"
         ) && attrs.len() < 16
         {
             attrs.push((name, decode_entities(&value)));
@@ -520,6 +721,25 @@ fn md_url(raw: &str) -> Option<String> {
         return None;
     }
     let lower = url.to_ascii_lowercase();
+    // Relative URL + <base href>: resolve instead of dropping the
+    // link/image (bank mail ships base + relative banner/pay links).
+    let has_scheme = lower.contains("://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:")
+        || lower.starts_with("cid:")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || url.starts_with('#')
+        || url.starts_with("//");
+    if !has_scheme {
+        let base = BASE_HREF.with(|b| b.borrow().clone()).unwrap_or_default();
+        if !base.is_empty() {
+            if let Some(resolved) = resolve_relative_url(&base, url) {
+                return md_url(&resolved);
+            }
+        }
+    }
     let ok = lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("//")
@@ -540,6 +760,37 @@ fn md_url(raw: &str) -> Option<String> {
             .replace('<', "%3C")
             .replace('>', "%3E"),
     )
+}
+
+fn resolve_relative_url(base: &str, rel: &str) -> Option<String> {
+    let rel = rel.trim();
+    if rel.is_empty() || rel.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let scheme_end = base.find("://")? + 3;
+    let authority_end = base[scheme_end..].find('/').map(|i| scheme_end + i).unwrap_or(base.len());
+    if let Some(path) = rel.strip_prefix('/') {
+        return Some(format!("{}/{path}", &base[..authority_end]));
+    }
+    // Base directory: everything up to the last '/' in the path.
+    let dir = match base.rfind('/') {
+        Some(i) if i >= authority_end => &base[..=i],
+        _ => return Some(format!("{base}/{rel}")),
+    };
+    let mut segments: Vec<&str> = dir[scheme_end..].split('/').filter(|seg| !seg.is_empty()).collect();
+    // segments[0] is the authority; keep it pinned.
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if segments.len() > 1 {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(format!("{}{}", &base[..scheme_end], segments.join("/")))
 }
 
 /// First candidate URL of a srcset value (`a.png 1x, b.png 2x`).
@@ -567,7 +818,11 @@ fn image_src(node: &HtmlNode) -> Option<String> {
     if !src.is_empty() {
         return Some(src);
     }
-    node.attr("srcset").and_then(srcset_first)
+    node.attr("srcset")
+        .and_then(srcset_first)
+        .or_else(|| node.attr("data-srcset").and_then(srcset_first))
+        .or_else(|| node.attr("href").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+        .or_else(|| node.attr("xlink:href").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
 }
 
 fn image_markdown(node: &HtmlNode) -> String {
@@ -644,29 +899,78 @@ fn input_markdown(node: &HtmlNode) -> String {
             }
         }
         "image" => image_markdown(node),
-        _ => escape_md_text(&collapse_ws(node.attr("value").unwrap_or(""))),
+        // Value is content; with no value the placeholder is the
+        // only label the field carries (驗證碼/金額欄位).
+        _ => {
+            let value = collapse_ws(node.attr("value").unwrap_or(""));
+            let text = if value.is_empty() {
+                collapse_ws(node.attr("placeholder").unwrap_or(""))
+            } else {
+                value
+            };
+            escape_md_text(&text)
+        }
     }
 }
 
 fn select_text(nodes: &[HtmlNode], id: usize) -> String {
-    let mut first = String::new();
-    for &child in &nodes[id].children {
-        if nodes[child].name == "option" {
-            let text = collapse_ws(&node_text(nodes, child, 1024));
-            if nodes[child].attr("selected").is_some() {
-                return text;
-            }
-            if first.is_empty() {
-                first = text;
-            }
-        } else if nodes[child].name == "optgroup" {
-            let text = select_text(nodes, child);
-            if !text.is_empty() {
-                return text;
+    fn collect(nodes: &[HtmlNode], id: usize, out: &mut Vec<(bool, String)>) {
+        for &child in &nodes[id].children {
+            match nodes[child].name.as_str() {
+                "option" => {
+                    let text = collapse_ws(&node_text(nodes, child, 1024));
+                    if !text.is_empty() {
+                        out.push((nodes[child].attr("selected").is_some(), text));
+                    }
+                }
+                "optgroup" => collect(nodes, child, out),
+                _ => {}
             }
         }
     }
-    first
+    let mut options = Vec::new();
+    collect(nodes, id, &mut options);
+    let selected: Vec<&str> = options.iter().filter(|(sel, _)| *sel).map(|(_, t)| t.as_str()).collect();
+    if nodes[id].attr("multiple").is_some() || selected.len() > 1 {
+        // Multi-select: every chosen option is content, not just
+        // the first (the rest vanished from the archived mail).
+        if !selected.is_empty() {
+            return selected.join("、");
+        }
+    }
+    if let Some(first_selected) = selected.first() {
+        return first_selected.to_string();
+    }
+    options.first().map(|(_, t)| t.clone()).unwrap_or_default()
+}
+
+/// Media inside a text-hidden (font-size:0 / color:transparent)
+/// subtree: the banner image shows in a browser even though its
+/// caption text does not, so keep the media, drop the text.
+fn collect_media_markdown(nodes: &[HtmlNode], id: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut stack: Vec<usize> = vec![id];
+    while let Some(cur) = stack.pop() {
+        let node = &nodes[cur];
+        if SKIP_TAGS.contains(&node.name.as_str()) || node.is_hidden() {
+            continue;
+        }
+        match node.name.as_str() {
+            "img" | "image" => {
+                let md = image_markdown(node);
+                if !md.is_empty() {
+                    parts.push(md);
+                }
+            }
+            "video" | "audio" => {
+                if let Some(poster) = node.attr("poster").and_then(md_url) {
+                    parts.push(format!("![影片預覽]({poster})"));
+                }
+            }
+            _ => stack.extend(node.children.iter().rev().copied()),
+        }
+    }
+    parts.join("\n\n")
 }
 
 fn render_inline_children(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
@@ -682,6 +986,9 @@ fn render_inline(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     if SKIP_TAGS.contains(&node.name.as_str()) || node.is_hidden() {
         return String::new();
     }
+    if node.is_text_hidden() {
+        return collect_media_markdown(nodes, id);
+    }
     if depth > MAX_RENDER_DEPTH {
         return escape_md_text(&collapse_ws(&node_text(nodes, id, 4096)));
     }
@@ -689,12 +996,37 @@ fn render_inline(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
         "#text" => escape_md_text(&node.text.replace('\u{a0}', " ")),
         "br" => "\n".to_string(),
         "wbr" => String::new(),
-        "img" => image_markdown(node),
+        "img" | "image" => image_markdown(node),
+        "embed" => match node.attr("src").and_then(md_url) {
+            Some(url) => format!("[嵌入內容]({url})"),
+            None => String::new(),
+        },
+        "button" => {
+            let inner = render_inline_children(nodes, id, depth + 1);
+            let text = if inner.trim().is_empty() {
+                escape_md_text(&collapse_ws(node.attr("value").unwrap_or("")))
+            } else {
+                inner.trim().to_string()
+            };
+            match node.attr("formaction").and_then(md_url) {
+                Some(url) if !text.is_empty() => format!("[{text}]({url})"),
+                Some(url) => format!("[表單連結]({url})"),
+                None => text,
+            }
+        }
         // Form controls carry content in legacy/bank mail (amounts,
         // codes, chosen options). Render the value as text; hidden
         // fields stay hidden, passwords stay masked.
         "input" => input_markdown(node),
-        "textarea" => escape_md_text(&collapse_ws(&node_text(nodes, id, 8192))),
+        "textarea" => {
+            let text = collapse_ws(&node_text(nodes, id, 8192));
+            let text = if text.is_empty() {
+                collapse_ws(node.attr("placeholder").unwrap_or(""))
+            } else {
+                text
+            };
+            escape_md_text(&text)
+        }
         "select" => escape_md_text(&select_text(nodes, id)),
         "area" => {
             let alt = collapse_ws(node.attr("alt").unwrap_or(""));
@@ -763,6 +1095,14 @@ fn render_block_children(nodes: &[HtmlNode], id: usize, depth: usize) -> String 
         if SKIP_TAGS.contains(&cnode.name.as_str()) || cnode.is_hidden() {
             continue;
         }
+        if cnode.is_text_hidden() {
+            flush(&mut blocks, &mut inline_buf);
+            let media = collect_media_markdown(nodes, child);
+            if !media.trim().is_empty() {
+                blocks.push(media);
+            }
+            continue;
+        }
         if INLINE_TAGS.contains(&cnode.name.as_str()) {
             inline_buf.push_str(&render_inline(nodes, child, depth + 1));
         } else {
@@ -781,6 +1121,9 @@ fn render_block(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     let node = &nodes[id];
     if SKIP_TAGS.contains(&node.name.as_str()) || node.is_hidden() {
         return String::new();
+    }
+    if node.is_text_hidden() {
+        return collect_media_markdown(nodes, id);
     }
     if depth > MAX_RENDER_DEPTH {
         return escape_md_text(&collapse_ws(&node_text(nodes, id, 8192)));
@@ -809,9 +1152,30 @@ fn render_block(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
         // Fallback-content elements: children are the readable
         // version when the embed cannot run (mail never runs it).
         "noscript" | "template" | "svg" | "math" | "canvas" | "details" | "figure" | "map"
-        | "form" | "fieldset" => {
+        | "fieldset" => {
             render_block_children(nodes, id, depth + 1)
         }
+        "form" => {
+            // Unwrapping the form must not lose where it submits:
+            // the action is often the payment/landing link itself.
+            let inner = render_block_children(nodes, id, depth + 1);
+            match node.attr("action").and_then(md_url) {
+                Some(url) if !inner.contains(&url) => {
+                    if inner.trim().is_empty() {
+                        format!("[表單連結]({url})")
+                    } else {
+                        format!("{inner}\n\n[表單連結]({url})")
+                    }
+                }
+                _ => inner,
+            }
+        }
+        "button" => render_inline(nodes, id, depth + 1),
+        "embed" => match node.attr("src").and_then(md_url) {
+            Some(url) => format!("[嵌入內容]({url})"),
+            None => String::new(),
+        },
+        "image" => image_markdown(node),
         "picture" => {
             let inner = render_block_children(nodes, id, depth + 1);
             if inner.contains("![") {
@@ -823,6 +1187,7 @@ fn render_block(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
                         nodes[c]
                             .attr("srcset")
                             .and_then(srcset_first)
+                            .or_else(|| nodes[c].attr("data-srcset").and_then(srcset_first))
                             .or_else(|| nodes[c].attr("src").map(|v| v.to_string()))
                     } else {
                         None
@@ -834,15 +1199,40 @@ fn render_block(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
                 }
             }
         }
-        "textarea" => escape_md_text(&collapse_ws(&node_text(nodes, id, 8192))),
+        "textarea" => {
+            let text = collapse_ws(&node_text(nodes, id, 8192));
+            let text = if text.is_empty() {
+                collapse_ws(node.attr("placeholder").unwrap_or(""))
+            } else {
+                text
+            };
+            escape_md_text(&text)
+        }
         "select" => escape_md_text(&select_text(nodes, id)),
         "input" => input_markdown(node),
         "iframe" | "object" => {
             let inner = render_block_children(nodes, id, depth + 1);
             if !inner.trim().is_empty() {
                 inner
+            } else if let Some(srcdoc) = node.attr("srcdoc") {
+                // srcdoc carries the whole embedded document inline;
+                // its text is the content, not a blocked embed.
+                let text = html_to_plain_text(srcdoc);
+                let text: String = text.chars().take(4000).collect();
+                if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    text.trim().to_string()
+                }
             } else {
-                let src = node.attr("src").or_else(|| node.attr("data")).unwrap_or("");
+                let param_src = node.children.iter().find_map(|&c| {
+                    if nodes[c].name == "param" {
+                        nodes[c].attr("value")
+                    } else {
+                        None
+                    }
+                });
+                let src = node.attr("src").or_else(|| node.attr("data")).or(param_src).unwrap_or("");
                 match md_url(src) {
                     Some(url) => format!("[嵌入內容]({url})"),
                     None => String::new(),
@@ -939,42 +1329,91 @@ fn render_list(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
 /// Direct rows of a table (through thead/tbody/tfoot, never into a
 /// nested table). Each row is its direct td/th cells.
 fn table_rows(nodes: &[HtmlNode], id: usize) -> Vec<Vec<usize>> {
-    let mut rows = Vec::new();
-    let collect = |nodes: &[HtmlNode], parent: usize, rows: &mut Vec<Vec<usize>>| {
+    fn cells_of(nodes: &[HtmlNode], tr: usize) -> Vec<usize> {
+        nodes[tr]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| matches!(nodes[c].name.as_str(), "td" | "th") && !nodes[c].is_hidden())
+            .collect()
+    }
+    fn collect(nodes: &[HtmlNode], parent: usize, rows: &mut Vec<Vec<usize>>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let mut loose_cells: Vec<usize> = Vec::new();
         for &child in &nodes[parent].children {
             match nodes[child].name.as_str() {
                 "tr" => {
-                    let cells: Vec<usize> = nodes[child]
-                        .children
-                        .iter()
-                        .copied()
-                        .filter(|&c| matches!(nodes[c].name.as_str(), "td" | "th") && !nodes[c].is_hidden())
-                        .collect();
+                    if !loose_cells.is_empty() {
+                        rows.push(std::mem::take(&mut loose_cells));
+                    }
+                    let cells = cells_of(nodes, child);
                     if !cells.is_empty() {
                         rows.push(cells);
                     }
                 }
-                "thead" | "tbody" | "tfoot" => {
-                    for &grand in &nodes[child].children {
-                        if nodes[grand].name == "tr" {
-                            let cells: Vec<usize> = nodes[grand]
-                                .children
-                                .iter()
-                                .copied()
-                                .filter(|&c| matches!(nodes[c].name.as_str(), "td" | "th") && !nodes[c].is_hidden())
-                                .collect();
-                            if !cells.is_empty() {
-                                rows.push(cells);
-                            }
-                        }
-                    }
+                // Cells with no <tr> (malformed bank tables).
+                "td" | "th" if !nodes[child].is_hidden() => loose_cells.push(child),
+                "thead" | "tbody" | "tfoot" => collect(nodes, child, rows, depth + 1),
+                // <form>/<div> wrapped around rows is invalid HTML
+                // that browsers foster-parent; descend so the rows
+                // are not lost. Never into a nested table.
+                "table" | "caption" | "colgroup" => {}
+                _ if subtree_has(nodes, child, "tr") && !subtree_has(nodes, child, "table") => {
+                    collect(nodes, child, rows, depth + 1)
                 }
                 _ => {}
             }
         }
-    };
-    collect(nodes, id, &mut rows);
+        if !loose_cells.is_empty() {
+            rows.push(loose_cells);
+        }
+    }
+    let mut rows = Vec::new();
+    collect(nodes, id, &mut rows, 0);
     rows
+}
+
+/// Text/block children of a table (or its sections/rows) that are
+/// not cells: browsers foster-parent them out of the table, so
+/// they are visible mail content. table_rows alone dropped them.
+fn table_stray_content(nodes: &[HtmlNode], id: usize, depth: usize) -> Vec<String> {
+    fn walk(nodes: &[HtmlNode], parent: usize, depth: usize, out: &mut Vec<String>) {
+        for &child in &nodes[parent].children {
+            let node = &nodes[child];
+            if SKIP_TAGS.contains(&node.name.as_str()) || node.is_hidden() {
+                continue;
+            }
+            match node.name.as_str() {
+                "tr" | "thead" | "tbody" | "tfoot" => walk(nodes, child, depth, out),
+                "td" | "th" | "caption" | "colgroup" | "col" => {}
+                // Wrapper around rows: its rows render as the table.
+                _ if subtree_has(nodes, child, "tr") && !subtree_has(nodes, child, "table") => {
+                    walk(nodes, child, depth, out)
+                }
+                "#text" => {
+                    let text = collapse_ws(&node.text);
+                    if !text.is_empty() {
+                        out.push(escape_md_text(&text));
+                    }
+                }
+                _ => {
+                    let rendered = if INLINE_TAGS.contains(&node.name.as_str()) {
+                        render_inline(nodes, child, depth + 1)
+                    } else {
+                        render_block(nodes, child, depth + 1)
+                    };
+                    if !rendered.trim().is_empty() {
+                        out.push(rendered.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(nodes, id, depth, &mut out);
+    out
 }
 
 fn cell_inline(nodes: &[HtmlNode], cell: usize, depth: usize) -> String {
@@ -1026,6 +1465,10 @@ fn render_table(nodes: &[HtmlNode], id: usize, depth: usize) -> String {
     // A single-cell first/last row spanning the table is a title /
     // footnote around a data table, not part of the grid.
     let mut prefix = caption_prefix;
+    let stray = table_stray_content(nodes, id, depth);
+    if !stray.is_empty() {
+        prefix = format!("{prefix}{}\n\n", stray.join("\n\n"));
+    }
     let mut suffix = String::new();
     if rows.len() >= 3 && rows[0].len() == 1 && rows[1].len() >= 2 {
         let title = render_block_children(nodes, rows[0][0], depth + 1);
@@ -1372,30 +1815,13 @@ fn html_to_plain_text(html: &str) -> String {
             continue;
         }
         if bytes[i] == b'&' {
-            // Search raw bytes for ';': the 13-byte window can end inside
-            // a multi-byte character (e.g. "&..." followed by CJK text),
-            // and slicing &str there panics. '&' and ';' are ASCII, so
-            // the entity slice below always lands on char boundaries.
-            let window_end = (i + 13).min(html.len());
-            if let Some(semi) = bytes[i..window_end].iter().position(|&b| b == b';') {
-                let entity = &html[i + 1..i + semi];
-                let decoded = match entity {
-                    _ if named_entity(entity).is_some() => named_entity(entity),
-                    _ => entity
-                        .strip_prefix("#x")
-                        .or_else(|| entity.strip_prefix("#X"))
-                        .and_then(|h| u32::from_str_radix(h, 16).ok())
-                        .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                        .and_then(char::from_u32),
-                };
-                if let Some(ch) = decoded {
-                    if hidden_stack.is_empty() {
-                        out.push(ch);
-                        chars += 1;
-                    }
-                    i += semi + 1;
-                    continue;
+            if let Some((ch, consumed)) = decode_entity_at(html, i) {
+                if hidden_stack.is_empty() {
+                    out.push(ch);
+                    chars += 1;
                 }
+                i += consumed;
+                continue;
             }
         }
         let ch_len = html[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -2046,6 +2472,46 @@ mod tests {
         assert!(html_to_markdown("<p>前</p><![CDATA[CDATA內容]]><p>後</p>").contains("CDATA內容"));
         let md = html_to_markdown("<a href=\"tel:+886212345678\">撥打電話</a>");
         assert!(md.contains("tel:+886212345678"), "{md}");
+    }
+
+    #[test]
+    fn probe_slice_c_content_loss() {
+        // select multiple / optgroup selected / placeholder / button value
+        let md = html_to_markdown("<select multiple><option selected>甲選</option><option>乙</option><option selected>丙選</option></select>");
+        assert!(md.contains("甲選") && md.contains("丙選"), "multiple select: {md}");
+        let md = html_to_markdown("<select><optgroup label=\"一\"><option>第一組</option></optgroup><optgroup label=\"二\"><option selected>第二組選</option></optgroup></select>");
+        assert!(md.contains("第二組選"), "optgroup selected: {md}");
+        let md = html_to_markdown("<p>欄位</p><input placeholder=\"請輸入驗證碼\"><textarea placeholder=\"備註欄\"></textarea><button value=\"送出按鈕值\"></button>");
+        assert!(md.contains("請輸入驗證碼") && md.contains("備註欄") && md.contains("送出按鈕值"), "placeholder/button value: {md}");
+        // stray text inside table/tr (foster-parented by browsers)
+        let md = html_to_markdown("<table>表格游離標題<tr><td>甲</td><td>乙</td></tr><tr>列游離文字<td>丙</td><td>丁</td></tr></table>");
+        assert!(md.contains("表格游離標題") && md.contains("列游離文字"), "table stray: {md}");
+        // data-srcset, svg image, iframe srcdoc, form action, meta refresh
+        let md = html_to_markdown("<img data-srcset=\"https://e.example/ds.png 1x\" alt=\"圖\">");
+        assert!(md.contains("https://e.example/ds.png"), "data-srcset: {md}");
+        let md = html_to_markdown("<svg><image href=\"https://e.example/svg.png\"/></svg><p>正文</p>");
+        assert!(md.contains("https://e.example/svg.png"), "svg image: {md}");
+        let md = html_to_markdown("<iframe srcdoc=\"&lt;p&gt;SRCDOC內容&lt;/p&gt;\"></iframe>");
+        assert!(md.contains("SRCDOC內容"), "srcdoc: {md}");
+        let md = html_to_markdown("<form action=\"https://bank.example/pay\"><button>前往付款</button></form>");
+        assert!(md.contains("https://bank.example/pay"), "form action: {md}");
+        let md = html_to_markdown("<html><head><meta http-equiv=\"refresh\" content=\"0;url=https://bank.example/landing\"></head><body><p>正在轉址</p></body></html>");
+        assert!(md.contains("https://bank.example/landing"), "meta refresh: {md}");
+        // entities + hidden variants
+        let md = html_to_markdown("<p>a&zwnj;b &dollar;5 &percnt; &commat;x &#169</p>");
+        assert!(!md.contains("&zwnj;") && md.contains("$5") && md.contains("%") && md.contains("@x") && md.contains("©"), "entities: {md}");
+        let md = html_to_markdown("<div style=\"opacity:0.0\">透明隱藏</div><div class=\"preheader\">預覽隱藏</div><div style=\"max-height:0;overflow:hidden\">摺疊隱藏</div><p>正文</p>");
+        assert!(md.contains("正文") && !md.contains("透明隱藏") && !md.contains("預覽隱藏") && !md.contains("摺疊隱藏"), "hidden variants: {md}");
+        // base href resolves relative link/image
+        let md = html_to_markdown("<html><head><base href=\"https://bank.example/mail/\"></head><body><a href=\"pay.html\">付款頁</a><img src=\"banner.png\" alt=\"橫幅\"></body></html>");
+        assert!(md.contains("https://bank.example/mail/pay.html") && md.contains("https://bank.example/mail/banner.png"), "base: {md}");
+        // font-size:0 wrapper: caption text hidden, banner kept.
+        let md = html_to_markdown("<div style=\"font-size:0\">隱藏說明<img src=\"https://e.example/banner.png\" alt=\"橫幅\"></div><p>正文</p>");
+        assert!(md.contains("banner.png") && !md.contains("隱藏說明"), "font-size0 banner: {md}");
+        let md = html_to_markdown("<embed src=\"https://e.example/movie.swf\"><p>正文</p>");
+        assert!(md.contains("movie.swf"), "embed: {md}");
+        let md = html_to_markdown("<table><form><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr></form></table>");
+        assert!(md.contains("甲") && md.contains("丁"), "form-wrapped rows: {md}");
     }
 
     #[test]

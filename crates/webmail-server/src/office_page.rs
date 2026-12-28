@@ -51,6 +51,26 @@ pub fn editor_html(session: &EditorSession) -> String {
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
     let filename = escape_html(&session.filename);
+    // Failure degradation: if Document Server never loads, the
+    // attachment must still be reachable. The signed download URL
+    // in the config points at the backend origin Document Server
+    // uses (possibly an internal hostname); its path+query works
+    // same-origin from this page, which the browser can reach.
+    let download_path = session
+        .config
+        .get("document")
+        .and_then(|d| d.get("url"))
+        .and_then(|u| u.as_str())
+        .and_then(|u| u.find("/api/office/download").map(|i| u[i..].to_string()))
+        .unwrap_or_default();
+    let download_btn = if download_path.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<a class="btn" href="{}" download>下載附件</a> "#,
+            escape_html(&download_path)
+        )
+    };
     let api_url = format!("{}/web-apps/apps/api/documents/api.js", session.public_url);
     let api_url_js = serde_json::to_string(&api_url).unwrap_or_else(|_| "\"\"".to_string()).replace('<', "\\u003c");
     let type_label = document_type_label(&session.doc_type);
@@ -118,7 +138,7 @@ pub fn editor_html(session: &EditorSession) -> String {
       <h1>無法載入 OnlyOffice 編輯器</h1>
       <p id="failure-message">瀏覽器無法連線到 Document Server。請確認 OnlyOffice 服務已啟動，且 <code>WEBMAIL_ONLYOFFICE_PUBLIC_URL</code> 是瀏覽器可存取的網址。</p>
       <p class="hint" id="failure-detail"></p>
-      <a class="btn" href="javascript:window.close()">關閉分頁</a>
+      {download_btn}<a class="btn" href="javascript:window.close()">關閉分頁</a>
     </div>
   </main>
   <script>
@@ -148,6 +168,8 @@ pub fn editor_html(session: &EditorSession) -> String {
             throw new Error('api.js 已載入，但找不到 DocsAPI.DocEditor');
           }}
           overlay.classList.add('hidden');
+          failure.classList.remove('show');
+          failed = false;
           new window.DocsAPI.DocEditor('office-editor', config);
           statusEl.textContent = 'OnlyOffice · 已連線';
           window.__webmailOfficeReady = true;
@@ -171,6 +193,7 @@ pub fn editor_html(session: &EditorSession) -> String {
 
 /// Friendly page used when OnlyOffice is disabled or the attachment cannot be opened.
 pub fn error_page(title: &str, message: &str, hint: Option<&str>, status_note: &str) -> String {
+    let status_note = escape_html(status_note);
     let title = escape_html(title);
     let message = escape_html(message);
     let hint_html = hint
@@ -207,4 +230,48 @@ pub fn error_page(title: &str, message: &str, hint: Option<&str>, status_note: &
 </body>
 </html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session() -> EditorSession {
+        EditorSession {
+            config: json!({
+                "document": {
+                    "fileType": "xlsx",
+                    "key": "k1",
+                    "title": "報告.xlsx",
+                    "url": "http://webmaila-internal:8080/api/office/download?token=abc.def"
+                }
+            }),
+            doc_key: "k1".into(),
+            can_edit: true,
+            file_type: "xlsx".into(),
+            doc_type: "cell".into(),
+            filename: "報告.xlsx".into(),
+            public_url: "http://localhost:8082".into(),
+        }
+    }
+
+    #[test]
+    fn failure_overlay_offers_same_origin_download() {
+        // Document Server down must not strand the attachment: the
+        // failure page links the signed download by path (the
+        // config URL's internal hostname is unreachable here).
+        let html = editor_html(&session());
+        assert!(html.contains(r#"href="/api/office/download?token=abc.def""#), "{html}");
+        assert!(html.contains("下載附件"));
+        // A late load after the timeout dismisses the failure UI.
+        assert!(html.contains("failure.classList.remove('show')"));
+    }
+
+    #[test]
+    fn error_page_escapes_status_note() {
+        let html = error_page("t", "m", None, "<script>alert(1)</script>");
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
 }

@@ -31,6 +31,12 @@ describe('countRemoteImages', () => {
     expect(countRemoteImages('<svg><image href="https://a.example/s.png"/></svg>')).toBe(1)
     expect(countRemoteImages('<img src="cid:logo@bank">')).toBe(0)
   })
+
+  it('counts entity-encoded remote URLs (browser decodes them before fetching)', () => {
+    expect(countRemoteImages('<img src="https&#58;//e.example/x.png">')).toBe(1)
+    expect(countRemoteImages('<img src="https:&#47;&#47;e.example/x.png">')).toBe(1)
+    expect(countRemoteImages('<img src="&#104;ttps://e.example/x.png">')).toBe(1)
+  })
 })
 
 // DOMParser needs a DOM; skipped in plain node vitest like markdown.test.
@@ -130,6 +136,58 @@ describe.skipIf(typeof document === 'undefined')('buildHtmlSrcdoc (DOM)', () => 
     expect(bg).toContain('/api/emails/m-1/attachments/att-1')
     const hidden = buildHtmlSrcdoc('<style>body{display:none}</style><p>內容</p>', opts)
     expect(hidden).toContain('display:block !important')
+  })
+
+  it('slice C: dialog/popover, multiple select, placeholder, srcdoc, meta refresh, base, form action', () => {
+    const out = buildHtmlSrcdoc(
+      '<dialog>DIALOG內容</dialog><div popover>POPOVER內容</div>' +
+        '<select multiple><option selected>甲選</option><option>乙</option><option selected>丙選</option></select>' +
+        '<input placeholder="請輸入驗證碼"><button value="送出按鈕值"></button>' +
+        '<iframe srcdoc="<p>SRCDOC內容</p>"></iframe>',
+      opts
+    )
+    for (const want of ['DIALOG內容', 'POPOVER內容', '甲選', '丙選', '請輸入驗證碼', '送出按鈕值', 'SRCDOC內容']) {
+      expect(out).toContain(want)
+    }
+    expect(out).not.toContain('popover=')
+    expect(out).toMatch(/<dialog[^>]*open/)
+    const refresh = buildHtmlSrcdoc(
+      '<html><head><meta http-equiv="refresh" content="0;url=https://bank.example/landing"></head><body><p>正在轉址</p></body></html>',
+      opts
+    )
+    expect(refresh).toContain('href="https://bank.example/landing"')
+    expect(refresh).not.toContain('http-equiv="refresh"')
+    const based = buildHtmlSrcdoc(
+      '<html><head><base href="https://bank.example/mail/"></head><body><a href="pay.html">付款頁</a><img src="banner.png" alt="橫幅"></body></html>',
+      opts
+    )
+    expect(based).toContain('href="https://bank.example/mail/pay.html"')
+    expect(based).toContain('data-remote-src="https://bank.example/mail/banner.png"')
+    expect(based).not.toContain('<base')
+    const form = buildHtmlSrcdoc(
+      '<form action="https://bank.example/pay"><button>前往付款</button></form>',
+      opts
+    )
+    expect(form).toContain('href="https://bank.example/pay"')
+    expect(form).not.toContain('<form')
+  })
+  it('slice C security: svg xlink javascript and SMIL href animation are stripped', () => {
+    const out = buildHtmlSrcdoc(
+      '<svg><a xlink:href="javascript:alert(1)"><text>點我</text></a>' +
+        '<animate attributeName="href" values="javascript:alert(2)"/></svg>' +
+        '<p onclick="x()">hi</p><a href="JaVaScRiPt:alert(3)">bad</a>',
+      opts
+    )
+    expect(out.toLowerCase()).not.toContain('javascript:')
+    expect(out).not.toContain('<animate')
+    expect(out).toContain('點我')
+  })
+  it('picture source promotes over a data: placeholder img', () => {
+    const out = buildHtmlSrcdoc(
+      '<picture><source srcset="https://e.example/a.webp"><img src="data:image/gif;base64,R0lGOD" alt="圖"></picture>',
+      opts
+    )
+    expect(out).toContain('data-remote-src="https://e.example/a.webp"')
   })
   it('keeps remote images after opt-in', () => {
     const out = buildHtmlSrcdoc('<img src="https://cdn.example/banner.png">', {

@@ -615,6 +615,22 @@ impl AccountSettings {
             next.clear_microsoft_tokens();
             next.microsoft_needs_relogin = false;
         }
+        // Same binding for the password: a preset/account switch that
+        // changes the email or either mail host without supplying a new
+        // password must not present the old account's secret to the new
+        // server (test-settings merges through this same path). A blank
+        // password only means "keep" when the account identity is
+        // unchanged.
+        let host_changed = !next.imap_host.trim().eq_ignore_ascii_case(self.imap_host.trim())
+            || !next.smtp_host.trim().eq_ignore_ascii_case(self.smtp_host.trim());
+        let password_supplied = update
+            .password
+            .as_deref()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false);
+        if (email_changed || host_changed) && !password_supplied {
+            next.password.clear();
+        }
         Ok(next.normalized())
     }
 }
@@ -910,6 +926,28 @@ mod tests {
         assert!(is_safe_image_sender(&safe, "anyone@news.example"));
         assert!(!is_safe_image_sender(&safe, "other@example.com"));
         assert!(!is_safe_image_sender(&safe, "anyone@sub.news.example"));
+    }
+
+    #[test]
+    fn probe_account_or_host_change_without_password_clears_old_secret() {
+        let stored = AccountSettings {
+            email: "old@example.com".into(),
+            username: "old@example.com".into(),
+            password: "secret".into(),
+            imap_host: "imap.old.example".into(),
+            smtp_host: "smtp.old.example".into(),
+            ..AccountSettings::default()
+        };
+        // Preset switch: new account + hosts, password field left blank.
+        // The old password must not be presented to the new server.
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"email":"new@other.example","username":"new@other.example","password":"","imapHost":"imap.other.example","smtpHost":"smtp.other.example"}"#,
+        ).unwrap();
+        let next = stored.apply_update(&update).unwrap();
+        assert_eq!(next.password, "", "old password must not carry to new account/host");
+        // Same account, unrelated change: blank keeps the secret.
+        let update: SettingsUpdate = serde_json::from_str(r#"{"syncLimit":50}"#).unwrap();
+        assert_eq!(stored.apply_update(&update).unwrap().password, "secret");
     }
 
     #[test]

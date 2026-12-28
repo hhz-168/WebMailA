@@ -50,6 +50,7 @@ export function searchTokens(raw: string): Array<{ text: string; quoted: boolean
       if (ch === close) close = null
       else current += ch
     } else if (ch === '"') { close = '"'; quoted = true }
+    else if (ch === '\uff02') { close = '\uff02'; quoted = true }
     else if (ch === '“') { close = '”'; quoted = true }
     else if (ch === '「') { close = '」'; quoted = true }
     else if (/\s/.test(ch) || ch === '　') flush()

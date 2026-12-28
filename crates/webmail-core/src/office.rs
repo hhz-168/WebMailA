@@ -144,14 +144,45 @@ pub struct EditorSession {
 }
 
 pub fn file_extension(filename: &str) -> String {
-    filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
+    // RFC 2047 / Windows filenames arrive with trailing spaces or
+    // dots ("報告.xlsx "); the extension must still be recognised
+    // or a perfectly good attachment reports Unsupported.
+    let name = filename.trim().trim_end_matches([' ', '.']);
+    name.rsplit_once('.')
+        .map(|(_, e)| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_default()
+}
+
+/// Extension implied by a known office MIME type, for attachments
+/// whose filename carries no (or a generic) extension.
+pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    Some(match mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-word.document.macroenabled.12" => "docm",
+        "application/msword" => "doc",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/rtf" | "text/rtf" => "rtf",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-excel.sheet.macroenabled.12" => "xlsm",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "text/csv" => "csv",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12" => "pptm",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.oasis.opendocument.presentation" => "odp",
+        _ => return None,
+    })
 }
 
 pub fn doc_type_for(ext: &str) -> Option<&'static str> {
     match ext {
-        "docx" | "doc" | "odt" | "rtf" | "txt" => Some("word"),
-        "xlsx" | "xls" | "ods" | "csv" => Some("cell"),
-        "pptx" | "ppt" | "odp" => Some("slide"),
+        // Macro/template formats open view-only (see editable()):
+        // editing would silently strip macros on save.
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "odt" | "rtf" | "txt" => Some("word"),
+        "xlsx" | "xlsm" | "xlsb" | "xltx" | "xltm" | "xls" | "ods" | "csv" => Some("cell"),
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" | "odp" => Some("slide"),
         _ => None,
     }
 }
@@ -174,8 +205,14 @@ pub fn build_editor_session(
     user_name: &str,
     user_email: &str,
 ) -> Result<EditorSession, OfficeError> {
-    let ext = file_extension(&attachment.name);
+    let mut ext = file_extension(&attachment.name);
+    if doc_type_for(&ext).is_none() {
+        if let Some(from_mime) = extension_for_mime(&attachment.mime) {
+            ext = from_mime.to_string();
+        }
+    }
     let doc_type = doc_type_for(&ext).ok_or(OfficeError::Unsupported)?;
+    let display_name = attachment.name.trim().trim_end_matches([' ', '.']).to_string();
     let can_edit = editable(&ext) && requested_mode != Some("view");
     let mode = if can_edit { "edit" } else { "view" };
     let mut hasher = Sha256::new();
@@ -193,7 +230,7 @@ pub fn build_editor_session(
         "document": {
             "fileType": ext,
             "key": key,
-            "title": attachment.name,
+            "title": display_name,
             "url": format!("{}/api/office/download?token={}", cfg.backend_url, dl_token),
             "permissions": {
                 "edit": can_edit,
@@ -232,7 +269,7 @@ pub fn build_editor_session(
         can_edit,
         file_type: ext,
         doc_type: doc_type.to_string(),
-        filename: attachment.name.clone(),
+        filename: display_name,
         public_url: cfg.public_url.clone(),
     })
 }
@@ -322,4 +359,21 @@ mod tests {
         assert_eq!(claims["url"], "http://onlyoffice/cache/file.docx");
         assert!(c.verify_callback_token("not-a-token").is_err());
     }
+    #[test]
+    fn probe_slice_c_filename_and_mime() {
+        // Trailing space/dot in filename (RFC2047 / Windows) still opens.
+        let s = build_editor_session(&cfg(), "m-1", &attachment("報告.xlsx "), "v1", None, "A", "a@b.c").unwrap();
+        assert_eq!(s.file_type, "xlsx");
+        // No extension but a known office MIME type still opens.
+        let mut att = attachment("季度報告");
+        att.mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into();
+        let s = build_editor_session(&cfg(), "m-1", &att, "v1", None, "A", "a@b.c").unwrap();
+        assert_eq!(s.file_type, "xlsx");
+        assert_eq!(s.doc_type, "cell");
+        // Macro formats open view-only (never edit: saving would strip macros).
+        let s = build_editor_session(&cfg(), "m-1", &attachment("巨集.xlsm"), "v1", None, "A", "a@b.c").unwrap();
+        assert!(!s.can_edit);
+        assert_eq!(s.doc_type, "cell");
+    }
+
 }

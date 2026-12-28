@@ -462,9 +462,33 @@ fn is_fresh(expires_at: i64) -> bool {
     expires_at > chrono::Utc::now().timestamp() + EXPIRY_SKEW_SECS
 }
 
+/// Refresh tokens explicitly forgotten (disconnect / account switch /
+/// failed login probe). A settings snapshot taken before the forget
+/// still carries the token; without this tombstone a stale
+/// `ensure_access_token` would refresh it and re-cache the grant the
+/// user just removed. Bounded like `invalidated_tokens`.
+fn revoked_refresh_tokens() -> &'static Mutex<Vec<String>> {
+    static SET: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn is_revoked_refresh(token: &str) -> bool {
+    !token.is_empty()
+        && revoked_refresh_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|t| t == token)
+}
+
 /// Seed/refresh the cache after a successful interactive login so mail
 /// paths do not immediately re-refresh.
 pub fn remember_tokens(settings: &AccountSettings, tokens: &OAuthTokens) {
+    // A fresh interactive login legitimises its refresh token again.
+    revoked_refresh_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|t| t != &tokens.refresh_token);
     let mut cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(
         cache_key(settings),
@@ -479,6 +503,16 @@ pub fn remember_tokens(settings: &AccountSettings, tokens: &OAuthTokens) {
 
 /// Drop cached tokens (disconnect / account switch).
 pub fn forget_tokens(settings: &AccountSettings) {
+    if !settings.microsoft_refresh_token.is_empty() {
+        let mut set = revoked_refresh_tokens().lock().unwrap_or_else(|e| e.into_inner());
+        if !set.iter().any(|t| t == &settings.microsoft_refresh_token) {
+            set.push(settings.microsoft_refresh_token.clone());
+            if set.len() > 16 {
+                let excess = set.len() - 16;
+                set.drain(..excess);
+            }
+        }
+    }
     let mut cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.remove(&cache_key(settings));
 }
@@ -499,6 +533,14 @@ fn ensure_access_token_with_base(settings: &AccountSettings, base: &str) -> Resu
     }
     if settings.microsoft_needs_relogin {
         return Err(RELOGIN_MESSAGE.to_string());
+    }
+    // Stale snapshot of a disconnected/switched grant: never refresh
+    // or hand out a cached token for it.
+    if is_revoked_refresh(&settings.microsoft_refresh_token) {
+        return Err(
+            "尚未使用 Microsoft 帳號登入，請到「帳號與郵件伺服器」設定點「使用 Microsoft 帳號登入」"
+                .to_string(),
+        );
     }
     // The cache lock is held across the refresh HTTP call: concurrent
     // mail operations wait and then reuse the refreshed token instead of
@@ -1099,6 +1141,24 @@ mod tests {
         let calls = persister.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, "refresh-persist");
+    }
+
+    #[test]
+    fn probe_forgotten_refresh_token_cannot_resurrect_via_stale_snapshot() {
+        let _guard = persister_test_lock();
+        let (base, hits) = mock_token_server(|_body| {
+            (200, r#"{"access_token":"access-zombie","refresh_token":"refresh-zombie","expires_in":3600}"#.to_string())
+        });
+        let persister = Arc::new(RecordingPersister::new());
+        register_token_persister(persister);
+        let mut settings = oauth_settings("disconnect@hotmail.com");
+        settings.microsoft_refresh_token = "refresh-disconnected".to_string();
+        // Disconnect forgets the grant; a stale settings snapshot taken
+        // before disconnect must not refresh (and re-cache) it afterwards.
+        forget_tokens(&settings);
+        let err = ensure_access_token_with_base(&settings, &base).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "disconnected grant must not hit token endpoint");
     }
 
     #[test]

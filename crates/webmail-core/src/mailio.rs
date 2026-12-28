@@ -338,7 +338,7 @@ fn connect_imap_once(
             .login(&username, &settings.password)
             .map_err(|(e, _)| plain(format!("IMAP 登入失敗（{username}）：{e}。{IMAP_TIMEOUT_NOTE}")))?
     };
-    send_imap_id(&mut session);
+    send_imap_id(&mut session, settings);
     Ok(session)
 }
 
@@ -346,10 +346,27 @@ fn connect_imap_once(
 /// or flag clients that never identify themselves ("Unsafe Login");
 /// QQ and others accept it too. Best-effort: servers without ID
 /// support answer BAD, which must not fail an otherwise good login.
-fn send_imap_id(session: &mut imap::Session<imap::Connection>) {
-    let _ = session.run_command_and_check_ok(
-        "ID (\"name\" \"WebMailA\" \"version\" \"0.1.0\" \"vendor\" \"WebMailA\")",
-    );
+fn imap_id_command(email: &str) -> String {
+    // RFC 2971 field list; NetEase's Unsafe-Login check expects the
+    // support-email field too. The address is quoted-string escaped
+    // and dropped entirely if it contains controls/quotes.
+    let email = email.trim();
+    let support = if !email.is_empty()
+        && email.contains('@')
+        && !email.chars().any(|c| c.is_control() || c == '"' || c == '\\' || c.is_whitespace())
+    {
+        format!(" \"support-email\" \"{email}\"")
+    } else {
+        String::new()
+    };
+    format!(
+        "ID (\"name\" \"WebMailA\" \"version\" \"{}\" \"vendor\" \"WebMailA\"{support})",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn send_imap_id(session: &mut imap::Session<imap::Connection>, settings: &AccountSettings) {
+    let _ = session.run_command_and_check_ok(imap_id_command(&settings.email));
 }
 
 /// Connect and log into the configured IMAP server, reporting mailbox size.
@@ -521,7 +538,11 @@ fn advance_last_uid(
     if unknown_uid_failure {
         return base;
     }
-    let cap = blocking_failed_uids.iter().min().copied();
+    // Backfill failures sit at/below `base`: their retry is governed by
+    // oldest_uid, so they must not freeze the new-mail cursor (a
+    // permanently body-less old message would re-download every new
+    // message on every sync).
+    let cap = blocking_failed_uids.iter().copied().filter(|uid| *uid > base).min();
     success_uids
         .iter()
         .chain(parse_failed_uids.iter())
@@ -1386,7 +1407,7 @@ fn sync_one_folder(
     } else {
         saved
             .and_then(|s| s.oldest_uid)
-            .or_else(|| store.oldest_local_uid(folder))
+            .or_else(|| store.oldest_local_uid(folder, uid_validity, &state.account))
     };
     let backfill_uids: Vec<u32> = match (fetch_from, saved_oldest_uid) {
         (Some(_), Some(oldest)) => plan_backfill(&present_sorted, limit, oldest),
@@ -3211,14 +3232,22 @@ fn contacts_from_list(list: AddressList<'_>) -> Vec<Contact> {
         let Some(email) = mailbox.address().map(|s| s.trim().to_string()) else {
             continue;
         };
-        if email.is_empty() || !email.contains('@') || email.chars().count() > 320 {
+        if email.is_empty()
+            || !email.contains('@')
+            || email.chars().count() > 320
+            || email.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             continue;
         }
         if !seen.insert(email.to_ascii_lowercase()) {
             continue;
         }
+        // Strip controls/bidi format chars from untrusted display
+        // names (From/Reply-To spoofing surface).
         let name = truncate_chars(
-            mailbox.name().map(|s| s.trim().to_string()).unwrap_or_default(),
+            crate::store::strip_header_controls(
+                mailbox.name().map(|s| s.trim()).unwrap_or_default(),
+            ),
             200,
         );
         out.push(Contact::new(name, email));
@@ -4739,6 +4768,21 @@ JVBERi0xLjQ=\r\n\
         // Sparse UIDs: boundary is by count, not UID arithmetic.
         let sparse = vec![10, 20, 30, 40, 50];
         assert_eq!(plan_backfill(&sparse, 4, 40), vec![20, 30]);
+    }
+
+    #[test]
+    fn probe_backfill_blocking_failure_must_not_freeze_new_mail_cursor() {
+        // Backfill UID 202 (below base 500) returns no body; new UID 600
+        // succeeded. The new-mail cursor must still advance to 600; the
+        // backfill retry is governed by oldest_uid, not last_uid.
+        assert_eq!(advance_last_uid(500, &[600, 204], &[], &[202], false), 600);
+        // A blocking failure above base still caps advancement.
+        assert_eq!(advance_last_uid(500, &[600, 602], &[], &[601], false), 600);
+        // NetEase ID command shape.
+        let cmd = imap_id_command("user@163.com");
+        assert!(cmd.starts_with("ID (\"name\" \"WebMailA\""), "{cmd}");
+        assert!(cmd.contains("\"support-email\" \"user@163.com\""), "{cmd}");
+        assert!(!imap_id_command("bad\"\r\nID x").contains("support-email"));
     }
 
     #[test]

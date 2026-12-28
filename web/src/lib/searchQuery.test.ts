@@ -28,6 +28,9 @@ describe('searchQueryWarnings', () => {
     expect(searchQueryWarnings('foo:bar')).toHaveLength(1)
     expect(searchQueryWarnings('"is:banana 不是條件"')).toEqual([])
     expect(searchQueryWarnings('「quarterly report」')).toEqual([])
+    // Full-width quotes delimit a phrase (backend parity, slice B).
+    expect(searchQueryWarnings('\uff02is:banana 不是條件\uff02')).toEqual([])
+    expect(searchQueryWarnings('"from:maya"')).toEqual([])
   })
 
   it('stays quiet for valid operators and plain terms', () => {
