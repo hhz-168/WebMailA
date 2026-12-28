@@ -29,7 +29,7 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: 'Gmail 優先使用 OAuth；本版以應用程式密碼登入：先開啟兩步驟驗證，在 Google 帳號產生「應用程式密碼」填入密碼欄（一般帳號密碼無法登入）。'
+    hint: 'Gmail 優先使用 OAuth；本版以應用程式密碼登入：先開啟兩步驟驗證，在 Google 帳號產生「應用程式密碼」填入密碼欄（一般帳號密碼無法登入）。Google Workspace 帳號可能被管理員停用應用程式密碼或 IMAP，如無法使用請洽管理員。'
   },
   {
     id: 'outlook-personal',
@@ -53,7 +53,7 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 587,
     smtpSecurity: 'starttls',
     authMode: 'password',
-    hint: '商務 Microsoft 365 強制 OAuth2，但本版 Microsoft OAuth2 僅支援個人帳號（consumers），商務帳號尚不支援；只有組織仍允許基本驗證時才可填密碼，否則請洽管理員或改用 Outlook 網頁版。'
+    hint: '商務 Microsoft 365 IMAP 強制 OAuth2，基本驗證已在所有租戶停用且無法重新開啟，應用程式密碼也無效；本版 Microsoft OAuth2 僅支援個人帳號，商務帳號目前無法使用。'
   },
   {
     id: 'yahoo',
@@ -65,7 +65,7 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: 'Yahoo 需在帳號安全設定產生「應用程式密碼」填入密碼欄，一般帳號密碼無法登入。'
+    hint: 'Yahoo 需在帳號安全設定產生「應用程式密碼」填入密碼欄，一般帳號密碼無法登入。若無法產生應用程式密碼，請用平常登入的瀏覽器再試。'
   },
   {
     id: 'icloud',
@@ -77,7 +77,7 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 587,
     smtpSecurity: 'starttls',
     authMode: 'password',
-    hint: 'iCloud 需在 Apple ID 管理頁產生「App 專用密碼」。IMAP 登入帳號通常是 Email 的 @ 前名稱（已自動帶入登入帳號，可修改）。'
+    hint: 'iCloud 需先開啟 Apple 帳號雙重認證，才能在 Apple ID 管理頁產生「App 專用密碼」。IMAP 登入帳號通常是 Email 的 @ 前名稱（已自動帶入登入帳號，可修改）。'
   },
   {
     id: 'qq',
@@ -125,7 +125,7 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '263 中國站：使用信箱密碼或管理員開啟的授權碼登入；若管理員要求授權碼，請勿填一般密碼。'
+    hint: '263 中國站：客戶端授權碼預設關閉，需先到網頁版「設定 → 帳號安全」開通客戶端授權碼功能並新增授權碼，密碼欄填授權碼（不是信箱登入密碼）。'
   },
   {
     id: '263-global',
@@ -137,7 +137,7 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '263 海外站（imapw/smtpw）：使用信箱密碼或管理員開啟的授權碼登入。'
+    hint: '263 海外站（imapw/smtpw）：客戶端授權碼預設關閉，需先到網頁版「設定 → 帳號安全」開通客戶端授權碼功能並新增授權碼，密碼欄填授權碼（不是信箱登入密碼）。'
   },
   {
     id: 'custom',

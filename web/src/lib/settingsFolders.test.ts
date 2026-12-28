@@ -177,7 +177,26 @@ describe('MAIL_PRESETS', () => {
       expect(byId[id].hint).toMatch(/應用程式密碼|App 專用密碼|授權碼/)
     }
     expect(byId['outlook-personal'].hint).toContain('OAuth2')
-    expect(byId['microsoft365'].hint).toContain('尚不支援')
+    // M365 basic auth is disabled in every tenant and cannot be
+    // re-enabled; app passwords do not work either, and this build's
+    // Microsoft OAuth2 is personal-accounts only.
+    expect(byId['microsoft365'].hint).toContain('基本驗證已在所有租戶停用且無法重新開啟')
+    expect(byId['microsoft365'].hint).toContain('應用程式密碼也無效')
+    expect(byId['microsoft365'].hint).toContain('商務帳號目前無法使用')
+    expect(byId['microsoft365'].hint).not.toContain('仍允許基本驗證')
+    expect(byId['microsoft365'].hint).not.toContain('可填密碼')
+    // 263 client authorization codes are off by default and must be
+    // enabled + created in webmail account security first.
+    for (const id of ['263-cn', '263-global']) {
+      expect(byId[id].hint).toContain('客戶端授權碼預設關閉')
+      expect(byId[id].hint).toContain('設定 → 帳號安全')
+      expect(byId[id].hint).toContain('開通客戶端授權碼功能並新增授權碼')
+      expect(byId[id].hint).toContain('密碼欄填授權碼（不是信箱登入密碼）')
+    }
+    expect(byId['gmail'].hint).toContain('Google Workspace')
+    expect(byId['gmail'].hint).toContain('管理員停用應用程式密碼或 IMAP')
+    expect(byId['icloud'].hint).toContain('先開啟 Apple 帳號雙重認證')
+    expect(byId['yahoo'].hint).toContain('用平常登入的瀏覽器再試')
   })
 
   it('matches a filled form back to its preset', () => {
