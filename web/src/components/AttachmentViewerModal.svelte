@@ -942,7 +942,7 @@
     color: #f8f2e7;
     background:
       radial-gradient(320px 120px at 8% 0%, rgba(72, 152, 126, 0.45), transparent 70%),
-      linear-gradient(120deg, #1a3b2e 0%, #10231b 100%);
+      linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
   .viewer-file {

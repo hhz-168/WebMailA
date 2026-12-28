@@ -262,7 +262,7 @@
     color: #f8f2e7;
     background:
       radial-gradient(320px 120px at 8% 0%, rgba(72, 152, 126, 0.45), transparent 70%),
-      linear-gradient(120deg, #1a3b2e 0%, #10231b 100%);
+      linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
   .office-file {
@@ -589,7 +589,7 @@
     margin-top: 18px;
     padding: 8px 8px 8px 16px;
     border-radius: 13px;
-    background: linear-gradient(160deg, #162a22, #0d1c16);
+    background: linear-gradient(160deg, var(--code-1), var(--code-2));
     box-shadow: 0 18px 34px -22px rgba(9, 25, 18, 0.75);
   }
 

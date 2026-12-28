@@ -163,7 +163,7 @@
     background: rgba(255, 255, 255, 0.12);
   }
 
-  :global([data-theme='dark']) .toast {
+  :global([data-scheme='dark']) .toast {
     border-color: rgba(255, 255, 255, 0.2);
   }
 

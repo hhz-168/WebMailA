@@ -2015,7 +2015,7 @@
   .raw-card {
     border-radius: 18px;
     overflow: hidden;
-    background: linear-gradient(165deg, #162a22 0%, #0d1c16 100%);
+    background: linear-gradient(165deg, var(--code-1) 0%, var(--code-2) 100%);
     border: 1px solid rgba(255, 255, 255, 0.07);
     box-shadow: 0 28px 60px -34px rgba(9, 25, 18, 0.8);
   }

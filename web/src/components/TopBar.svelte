@@ -2,7 +2,7 @@
   import { Check, CheckCircle2, CircleAlert, Command, Menu, Monitor, Moon, RefreshCw, Search, Settings, Sun, X } from '@lucide/svelte'
   import BrandMark from './BrandMark.svelte'
   import NotificationCenter from './NotificationCenter.svelte'
-  import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
+  import { setThemeMode, themeState, THEME_CATALOG, type ThemeMode } from '@/lib/theme.svelte'
   import type { AppNotification } from '@/lib/notifications.svelte'
   import { popover, swallowNextClick } from '@/lib/popover'
   import Avatar from './Avatar.svelte'
@@ -39,18 +39,21 @@
     onOpenNotification
   }: Props = $props()
 
-  // Theme quick switch: dark / light / follow system (same preference
-  // as Settings → 外觀， persisted by lib/theme.svelte.ts).
-  const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; icon: typeof Sun }> = [
-    { mode: 'dark', label: '深色', icon: Moon },
-    { mode: 'light', label: '淺色', icon: Sun },
-    { mode: 'system', label: '跟隨系統', icon: Monitor }
+  // Theme quick switch: every catalog theme plus 跟隨系統 (same
+  // preference as Settings → 外觀， persisted by lib/theme.svelte.ts).
+  const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; accent: string }> = [
+    ...THEME_CATALOG.map((theme) => ({
+      mode: theme.id as ThemeMode,
+      label: theme.label,
+      accent: theme.swatch.accent
+    })),
+    { mode: 'system' as ThemeMode, label: '跟隨系統', accent: '#8a9a8f' }
   ]
   let themeMenuOpen = $state(false)
   let themeBtnEl: HTMLButtonElement | undefined = $state()
   let themeMenuEl: HTMLDivElement | undefined = $state()
   const themeIcon = $derived(
-    themeState.mode === 'system' ? Monitor : themeState.resolved === 'dark' ? Moon : Sun
+    themeState.mode === 'system' ? Monitor : themeState.scheme === 'dark' ? Moon : Sun
   )
   const themeLabel = $derived(
     THEME_OPTIONS.find((o) => o.mode === themeState.mode)?.label ?? '跟隨系統'
@@ -268,7 +271,6 @@
           use:popover={{ anchor: themeBtnEl, align: 'end', zIndex: 90 }}
         >
           {#each THEME_OPTIONS as option (option.mode)}
-            {@const Icon = option.icon}
             <button
               type="button"
               class="theme-option"
@@ -280,7 +282,7 @@
                 closeThemeMenu()
               }}
             >
-              <Icon size={15} strokeWidth={2.1} />
+              <span class="theme-dot" style={`background:${option.accent}`} aria-hidden="true"></span>
               <span>{option.label}</span>
               {#if themeState.mode === option.mode}
                 <Check size={14} strokeWidth={2.6} class="theme-check" />
@@ -613,7 +615,9 @@
   }
 
   .theme-menu {
-    width: 168px;
+    width: 188px;
+    max-height: min(70vh, 420px);
+    overflow-y: auto;
     padding: 6px;
     border-radius: 14px;
     background: var(--menu-bg);
@@ -650,6 +654,14 @@
 
   .theme-option span {
     flex: 1;
+  }
+
+  .theme-option .theme-dot {
+    flex: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 1px solid rgba(var(--ink-rgb), 0.25);
   }
 
   .account {

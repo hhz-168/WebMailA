@@ -10,8 +10,6 @@
     KeyRound,
     LayoutTemplate,
     Mail,
-    Monitor,
-    Moon,
     Palette,
     Rows2,
     Rows3,
@@ -33,7 +31,7 @@
   import { folderPathsEqual } from '@/lib/folderOps'
   import { saveWarning } from '@/lib/settingsGuard'
   import { confirmDialog } from '@/lib/confirm.svelte'
-  import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
+  import { setThemeMode, themeState, THEME_CATALOG, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { densityState, setDensityMode, type DensityMode } from '@/lib/density.svelte'
   import { normalizeSafeImageSender } from '@/lib/remoteImages'
@@ -113,11 +111,44 @@
     }
   }
 
-  const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; hint: string; icon: typeof Sun }> = [
-    { mode: 'dark', label: '深色', hint: '深綠夜間介面', icon: Moon },
-    { mode: 'light', label: '淺色', hint: '暖紙編輯風', icon: Sun },
-    { mode: 'system', label: '跟隨系統', hint: '依作業系統設定', icon: Monitor }
+  // Theme picker: every catalog theme plus 跟隨系統 (resolves to the
+  // default 暖紙淺色 / 深綠夜 pair). Cards show a mini preview built
+  // from the theme's swatch colours.
+  const THEME_OPTIONS: Array<{
+    mode: ThemeMode
+    label: string
+    hint: string
+    swatch: { sidebar: string; paper: string; card: string; accent: string; ink: string }
+  }> = [
+    ...THEME_CATALOG.map((t) => ({ mode: t.id as ThemeMode, label: t.label, hint: t.hint, swatch: t.swatch })),
+    {
+      mode: 'system' as ThemeMode,
+      label: '跟隨系統',
+      hint: '淺色用暖紙、深色用深綠夜',
+      swatch: { sidebar: '#11241c', paper: '#f6f2ea', card: '#fffefb', accent: '#1e5b48', ink: '#14211a' }
+    }
   ]
+
+  // Radiogroup arrow-key navigation: arrows move focus and select,
+  // Home/End jump to the ends (buttons stay Tab-reachable too).
+  function themeGridKeydown(event: KeyboardEvent) {
+    const keys = ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End']
+    if (!keys.includes(event.key)) return
+    const grid = (event.currentTarget as HTMLElement).closest('[role="radiogroup"]')
+    const buttons = Array.from(grid?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? [])
+    const index = buttons.indexOf(event.currentTarget as HTMLButtonElement)
+    if (index < 0 || buttons.length === 0) return
+    event.preventDefault()
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? buttons.length - 1
+          : (index + (event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1) + buttons.length) %
+            buttons.length
+    buttons[next].focus()
+    buttons[next].click()
+  }
 
   const DENSITY_OPTIONS: Array<{ mode: DensityMode; label: string; hint: string; icon: typeof Sun }> = [
     { mode: 'normal', label: '一般', hint: '目前的寬鬆間距', icon: Rows2 },
@@ -1408,30 +1439,44 @@
               <p>主題立即套用並記在本機；頂欄的圖示也能快速切換。</p>
             </div>
           </div>
-          <div class="theme-row" role="radiogroup" aria-label="外觀主題">
+          <div class="theme-grid" role="radiogroup" aria-label="外觀主題">
             {#each THEME_OPTIONS as option (option.mode)}
-              {@const Icon = option.icon}
               <button
                 type="button"
-                class="theme-choice"
+                class="theme-card"
                 class:selected={themeState.mode === option.mode}
                 role="radio"
                 aria-checked={themeState.mode === option.mode}
+                aria-label={`${option.label}：${option.hint}`}
                 onclick={() => setThemeMode(option.mode)}
+                onkeydown={themeGridKeydown}
               >
-                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
-                <span class="theme-choice-text">
+                <span
+                  class="theme-preview"
+                  class:system={option.mode === 'system'}
+                  aria-hidden="true"
+                  style={`--sw-sidebar:${option.swatch.sidebar};--sw-paper:${option.swatch.paper};--sw-card:${option.swatch.card};--sw-accent:${option.swatch.accent};--sw-ink:${option.swatch.ink}`}
+                >
+                  <span class="theme-preview-sidebar"></span>
+                  <span class="theme-preview-main">
+                    <span class="theme-preview-bar"></span>
+                    <span class="theme-preview-line strong"></span>
+                    <span class="theme-preview-line"></span>
+                    <span class="theme-preview-line short"></span>
+                  </span>
+                </span>
+                <span class="theme-card-text">
                   <strong>{option.label}</strong>
                   <span>{option.hint}</span>
                 </span>
                 {#if themeState.mode === option.mode}
-                  <CheckCircle2 size={16} class="theme-choice-check" />
+                  <CheckCircle2 size={16} class="theme-choice-check theme-card-check" />
                 {/if}
               </button>
             {/each}
           </div>
           {#if themeState.mode === 'system'}
-            <p class="card-note">目前系統為{themeState.resolved === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示。</p>
+            <p class="card-note">目前系統為{themeState.scheme === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示{themeState.scheme === 'dark' ? '深綠夜' : '暖紙淺色'}。</p>
           {/if}
           <p class="card-note">介面密度（立即套用並記在本機，其他分頁同步）：</p>
           <div class="theme-row" role="radiogroup" aria-label="介面密度">
@@ -1778,9 +1823,9 @@
     padding: 16px 16px 16px 20px;
     color: #f8f2e7;
     background:
-      radial-gradient(300px 120px at 8% 0%, rgba(72, 152, 126, 0.52), transparent 72%),
+      radial-gradient(300px 120px at 8% 0%, rgba(var(--band-glow-rgb), 0.52), transparent 72%),
       radial-gradient(260px 130px at 96% 110%, rgba(var(--ember-rgb), 0.28), transparent 70%),
-      linear-gradient(120deg, #1b3d30 0%, #11251c 100%);
+      linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
   .head-left {
@@ -2637,6 +2682,125 @@
     color: var(--forest, #2e6b4f);
   }
 
+  .theme-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+
+  .theme-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 10px;
+    border-radius: 13px;
+    border: 1px solid var(--line-strong);
+    background: var(--card);
+    text-align: left;
+    transition:
+      border-color 0.15s var(--ease),
+      background-color 0.15s var(--ease),
+      box-shadow 0.15s var(--ease);
+  }
+
+  .theme-card:hover {
+    border-color: rgba(var(--forest-rgb), 0.45);
+  }
+
+  .theme-card.selected {
+    border-color: var(--forest);
+    background: var(--forest-soft);
+    box-shadow: 0 0 0 3px rgba(var(--forest-rgb), 0.12);
+  }
+
+  .theme-card:focus-visible {
+    outline: 2px solid var(--forest);
+    outline-offset: 2px;
+  }
+
+  /* Mini window preview painted from the theme's own swatch colours:
+     dark sidebar strip + paper area + card bar + text lines. */
+  .theme-preview {
+    display: flex;
+    height: 54px;
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid var(--line-strong);
+    background: var(--sw-paper);
+  }
+
+  .theme-preview-sidebar {
+    flex: none;
+    width: 26%;
+    background: var(--sw-sidebar);
+  }
+
+  .theme-preview-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 9px;
+    min-width: 0;
+  }
+
+  .theme-preview-bar {
+    height: 9px;
+    border-radius: 4px;
+    background: var(--sw-card);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+  }
+
+  .theme-preview-line {
+    height: 5px;
+    border-radius: 3px;
+    background: var(--sw-ink);
+    opacity: 0.35;
+  }
+
+  .theme-preview-line.strong {
+    width: 62%;
+    background: var(--sw-accent);
+    opacity: 1;
+  }
+
+  .theme-preview-line.short {
+    width: 45%;
+  }
+
+  /* 跟隨系統：half light paper, half dark night. */
+  .theme-preview.system .theme-preview-main {
+    background: linear-gradient(90deg, transparent 50%, #101c15 50%);
+  }
+
+  .theme-preview.system .theme-preview-bar {
+    background: linear-gradient(90deg, #fffefb 50%, #1a2b21 50%);
+  }
+
+  .theme-card-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.3;
+    min-width: 0;
+  }
+
+  .theme-card-text strong {
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+
+  .theme-card-text span {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  :global(.theme-card-check) {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+  }
+
   .theme-row {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -2710,6 +2874,10 @@
   @media (max-width: 640px) {
     .theme-row {
       grid-template-columns: 1fr;
+    }
+
+    .theme-grid {
+      grid-template-columns: repeat(2, 1fr);
     }
   }
   .oauth-panel {

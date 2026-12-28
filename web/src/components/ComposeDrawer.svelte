@@ -1576,7 +1576,7 @@
     color: #f8f2e7;
     background:
       radial-gradient(260px 100px at 6% 0%, rgba(72, 152, 126, 0.5), transparent 70%),
-      linear-gradient(120deg, #1b3d30 0%, #12271e 100%);
+      linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
   .compose-head-left {

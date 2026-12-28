@@ -937,7 +937,7 @@
     padding: 0 12px 0 10px;
     border-radius: 16px;
     color: #fffaf3;
-    background: linear-gradient(180deg, #f67b4d 0%, #f26b3a 52%, #e45a2b 100%);
+    background: linear-gradient(180deg, var(--btn-ember-top) 0%, var(--ember) 52%, var(--btn-ember-bottom) 100%);
     box-shadow:
       0 16px 30px -14px rgba(226, 92, 42, 0.8),
       0 2px 0 rgba(255, 255, 255, 0.24) inset,
