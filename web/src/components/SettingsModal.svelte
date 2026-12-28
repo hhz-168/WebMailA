@@ -34,7 +34,69 @@
   import { setThemeMode, themeState, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { normalizeSafeImageSender } from '@/lib/remoteImages'
+  import { MAIL_PRESETS, matchPreset, type MailPreset } from '@/lib/presets'
+  import {
+    accountIdentityKey,
+    folderPickerMessage,
+    folderPickerState
+  } from '@/lib/settingsFolders'
   import { applyRemoteImageSettings } from '@/lib/remoteImages.svelte'
+
+  type SettingsCategory = 'account' | 'sync' | 'appearance' | 'security' | 'data'
+  const CATEGORIES: Array<{ id: SettingsCategory; label: string; hint: string }> = [
+    { id: 'account', label: '帳號', hint: 'preset、登入、IMAP/SMTP' },
+    { id: 'sync', label: '同步', hint: '資料夾、封數、自動同步' },
+    { id: 'appearance', label: '外觀與閱讀', hint: '主題、預設檢視' },
+    { id: 'security', label: '遠端圖片與安全', hint: '圖片模式、安全清單' },
+    { id: 'data', label: '資料', hint: '郵件庫、匯入、備份' }
+  ]
+  let activeCategory = $state<SettingsCategory>('account')
+  let categoryNavEl: HTMLElement | null = null
+
+  function selectCategory(id: SettingsCategory, focus = false) {
+    activeCategory = id
+    if (focus) {
+      categoryNavEl
+        ?.querySelector<HTMLElement>(`[data-category="${id}"]`)
+        ?.focus()
+    }
+  }
+
+  function handleCategoryKeydown(event: KeyboardEvent) {
+    if (isImeComposing(event)) return
+    const idx = CATEGORIES.findIndex((c) => c.id === activeCategory)
+    let next: number | null = null
+    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (idx + 1) % CATEGORIES.length
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft')
+      next = (idx - 1 + CATEGORIES.length) % CATEGORIES.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = CATEGORIES.length - 1
+    if (next !== null) {
+      event.preventDefault()
+      selectCategory(CATEGORIES[next].id, true)
+    }
+  }
+
+  /** Fields per category, for the dirty dot on the nav. */
+  const CATEGORY_FIELDS: Record<SettingsCategory, string[]> = {
+    account: ['name', 'email', 'username', 'password', 'authMode', 'microsoftClientId', 'imapHost', 'imapPort', 'imapSecurity', 'smtpHost', 'smtpPort', 'smtpSecurity'],
+    sync: ['imapFolder', 'imapFolders', 'syncLimit', 'autoSync'],
+    appearance: [],
+    security: ['remoteImagesMode', 'safeImageSenders'],
+    data: []
+  }
+  function categoryDirty(id: SettingsCategory): boolean {
+    if (!baselineJson) return false
+    try {
+      const base = JSON.parse(baselineJson) as Record<string, unknown>
+      const now = JSON.parse(formJson()) as Record<string, unknown>
+      return CATEGORY_FIELDS[id].some(
+        (field) => JSON.stringify(base[field]) !== JSON.stringify(now[field])
+      )
+    } catch {
+      return false
+    }
+  }
 
   const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; hint: string; icon: typeof Sun }> = [
     { mode: 'dark', label: '深色', hint: '深綠夜間介面', icon: Moon },
@@ -78,100 +140,6 @@
     }
   }
 
-  interface Preset {
-    id: string
-    label: string
-    imapHost: string
-    imapPort: number
-    imapSecurity: string
-    smtpHost: string
-    smtpPort: number
-    smtpSecurity: string
-    hint?: string
-    authMode?: string
-  }
-
-  const PRESETS: Preset[] = [
-    {
-      id: 'gmail',
-      label: 'Gmail',
-      imapHost: 'imap.gmail.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp.gmail.com',
-      smtpPort: 465,
-      smtpSecurity: 'tls',
-      hint: 'Gmail 需先開啟兩步驟驗證，並在 Google 帳號產生「應用程式密碼」填入下方密碼欄。'
-    },
-    {
-      id: 'outlook-personal',
-      label: 'Outlook.com / Hotmail（個人）',
-      imapHost: 'outlook.office365.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp-mail.outlook.com',
-      smtpPort: 587,
-      smtpSecurity: 'starttls',
-      authMode: 'microsoftOAuth2',
-      hint: '個人 Hotmail / Outlook.com 已停用密碼與應用程式密碼登入，必須使用 Microsoft OAuth2：填入 Entra 應用程式（client）ID 後點「使用 Microsoft 帳號登入」（註冊步驟見 docs/microsoft-oauth.md），並先在 Outlook.com 設定開啟 IMAP 存取。'
-    },
-    {
-      id: 'microsoft365',
-      label: 'Microsoft 365（商務）',
-      imapHost: 'outlook.office365.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp.office365.com',
-      smtpPort: 587,
-      smtpSecurity: 'starttls',
-      hint: '商務 Microsoft 365：多數組織已停用基本驗證（密碼登入）。本版本的 Microsoft OAuth2 僅支援個人帳號（consumers）；商務帳號若組織仍允許基本驗證才可填密碼，否則請洽管理員。'
-    },
-    {
-      id: 'icloud',
-      label: 'iCloud',
-      imapHost: 'imap.mail.me.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp.mail.me.com',
-      smtpPort: 587,
-      smtpSecurity: 'starttls',
-      hint: 'iCloud 信箱需在 Apple ID 管理頁產生「App 專用密碼」。'
-    },
-    {
-      id: 'yahoo',
-      label: 'Yahoo',
-      imapHost: 'imap.mail.yahoo.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp.mail.yahoo.com',
-      smtpPort: 465,
-      smtpSecurity: 'tls',
-      hint: 'Yahoo 信箱需使用帳號設定中產生的應用程式密碼。'
-    },
-    {
-      id: 'qq',
-      label: 'QQ 信箱',
-      imapHost: 'imap.qq.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp.qq.com',
-      smtpPort: 465,
-      smtpSecurity: 'tls',
-      hint: '請先到 QQ 信箱「設定 → 帳戶」開啟 IMAP/SMTP 服務，並使用取得的授權碼作為密碼。'
-    },
-    {
-      id: '163',
-      label: '163 信箱',
-      imapHost: 'imap.163.com',
-      imapPort: 993,
-      imapSecurity: 'tls',
-      smtpHost: 'smtp.163.com',
-      smtpPort: 465,
-      smtpSecurity: 'tls',
-      hint: '請先開啟 IMAP/SMTP 服務，並使用「授權碼」作為密碼。'
-    }
-  ]
-
   const SECURITY_OPTIONS = [
     { value: 'tls', label: 'SSL/TLS（隱式加密）' },
     { value: 'starttls', label: 'STARTTLS（連線後升級）' },
@@ -204,6 +172,11 @@
   let serverFolders = $state<ImapFolderInfo[]>([])
   let foldersLoading = $state(false)
   let foldersError = $state('')
+  // Account identity the loaded folder list belongs to (state machine).
+  let foldersLoadedKey = $state('')
+  let vaultPath = $state('')
+  let storageBytes = $state(0)
+  let selectedPresetId = $state('')
   // Snapshot of the last loaded/saved form, for unsaved-changes checks.
   // `editVersion` bumps on every edit so a slow test/save response can
   // tell whether the form changed underneath it.
@@ -229,9 +202,11 @@
     if (foldersLoading || !form.imapHost.trim()) return
     foldersLoading = true
     foldersError = ''
+    const keyAtLoad = accountIdentityKey(form)
     try {
       const folders = await api.imapFolders(buildPayload())
       serverFolders = folders
+      foldersLoadedKey = keyAtLoad
       // First discovery with no stored selection: adopt the server-side
       // defaults (INBOX + special-use folders) into the form.
       if (form.imapFolders.length === 0) {
@@ -306,14 +281,24 @@
   const imapReady = $derived(form.imapHost.trim().length > 0)
   const smtpReady = $derived(form.smtpHost.trim().length > 0)
   const activePreset = $derived(
-    PRESETS.find(
-      (p) =>
-        p.imapHost === form.imapHost.trim() &&
-        p.smtpHost === form.smtpHost.trim() &&
-        p.imapPort === Number(form.imapPort) &&
-        p.smtpPort === Number(form.smtpPort)
-    ) ?? null
+    MAIL_PRESETS.find((p) => p.id === selectedPresetId) ?? matchPreset(form)
   )
+  const credentialReadyNow = $derived(
+    form.authMode === 'microsoftOAuth2'
+      ? microsoftConnected && !microsoftNeedsRelogin
+      : hasPassword || form.password.length > 0
+  )
+  const folderState = $derived(
+    folderPickerState({
+      configured: Boolean(form.imapHost.trim()) && credentialReadyNow,
+      loading: foldersLoading,
+      error: foldersError,
+      loadedKey: foldersLoadedKey,
+      currentKey: accountIdentityKey(form),
+      hasFolders: serverFolders.length > 0
+    })
+  )
+  const folderStateMessage = $derived(folderPickerMessage(folderState))
 
   const testRows = $derived(
     testResult
@@ -384,6 +369,8 @@
   })
 
   function hydrate(s: SettingsPublic) {
+    if (s.vaultPath) vaultPath = s.vaultPath
+    if (s.storageBytes) storageBytes = s.storageBytes
     hasPassword = s.hasPassword
     microsoftConnected = s.microsoftConnected ?? false
     microsoftAccountEmail = s.microsoftAccountEmail ?? ''
@@ -451,18 +438,40 @@
     }
   }
 
-  function applyPreset(preset: Preset) {
+  function applyPreset(preset: MailPreset) {
     editVersion += 1
-    form.imapHost = preset.imapHost
-    form.imapPort = preset.imapPort
-    form.imapSecurity = preset.imapSecurity
-    form.smtpHost = preset.smtpHost
-    form.smtpPort = preset.smtpPort
-    form.smtpSecurity = preset.smtpSecurity
-    if (preset.authMode) form.authMode = preset.authMode
+    selectedPresetId = preset.id
+    if (preset.id !== 'custom') {
+      form.imapHost = preset.imapHost
+      form.imapPort = preset.imapPort
+      form.imapSecurity = preset.imapSecurity
+      form.smtpHost = preset.smtpHost
+      form.smtpPort = preset.smtpPort
+      form.smtpSecurity = preset.smtpSecurity
+      if (preset.authMode) form.authMode = preset.authMode
+      if (preset.id === 'icloud') {
+        // iCloud IMAP username is usually the part before @.
+        const local = form.email.trim().split('@')[0]
+        if (local && (!form.username.trim() || form.username.trim() === form.email.trim())) {
+          form.username = local
+        }
+      }
+    }
     markTestStale()
     errorMessage = ''
     justSaved = false
+  }
+
+  function formatBytes(bytes: number): string {
+    if (!bytes) return '—'
+    const units = ['B', 'KB', 'MB', 'GB']
+    let value = bytes
+    let unit = 0
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024
+      unit += 1
+    }
+    return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
   }
 
   /** Fields changed after a test: keep the result visible but stale. */
@@ -629,6 +638,7 @@
         return
       }
       testResult = result
+      if (result.imap.ok) void loadServerFolders()
     } catch (err) {
       testError = (err as Error).message || '連線測試失敗'
       errorMessage = testError
@@ -677,7 +687,9 @@
       const report = await api.sync()
       syncResult = report
       await onSynced(report)
-      const addedText = report.added > 0 ? `新增 ${report.added} 封郵件` : '沒有新郵件'
+      const addedText =
+        (report.added > 0 ? `新增 ${report.added} 封郵件` : '沒有新郵件') +
+        (report.backfilled ? `，補抓舊信 ${report.backfilled} 封` : '')
       pushToast(`同步完成：${addedText}`, 'success', `${report.folders?.length ?? 1} 個資料夾共 ${report.totalInMailbox} 封，檢查 ${report.fetched} 封，略過 ${report.skipped} 封已存在郵件`)
     } catch (err) {
       errorMessage = (err as Error).message || '同步郵件失敗'
@@ -762,6 +774,34 @@
          <fieldset> even with overflow-y:auto (scrollTop stays 0),
          which clipped everything below the fold. The fieldset
          inside only carries the busy-disabled semantics. -->
+    <div class="settings-layout">
+      <nav
+        class="settings-nav"
+        role="tablist"
+        aria-orientation="vertical"
+        aria-label="設定分類"
+        bind:this={categoryNavEl}
+        onkeydown={handleCategoryKeydown}
+      >
+        {#each CATEGORIES as cat (cat.id)}
+          <button
+            type="button"
+            role="tab"
+            data-category={cat.id}
+            aria-selected={activeCategory === cat.id}
+            tabindex={activeCategory === cat.id ? 0 : -1}
+            class="settings-nav-item"
+            class:active={activeCategory === cat.id}
+            onclick={() => selectCategory(cat.id)}
+          >
+            <span class="nav-label">{cat.label}{#if categoryDirty(cat.id)}<span class="dirty-dot" title="有未儲存變更"></span>{/if}</span>
+            <span class="nav-hint">{cat.hint}</span>
+          </button>
+        {/each}
+        {#if isDirty}
+          <p class="nav-dirty-note">有未儲存變更，儲存會一次套用所有分類。</p>
+        {/if}
+      </nav>
     <div class="settings-scroll scroll-area" bind:this={scrollEl}>
     <fieldset class="settings-body" disabled={busy}>
       {#if loading}
@@ -782,6 +822,7 @@
           </div>
         </div>
       {:else}
+        {#if activeCategory === 'account'}
         <div class="status-strip">
           <div class="status-chip" class:ready={imapReady}>
             <span class="status-icon"><Inbox size={15} /></span>
@@ -829,147 +870,35 @@
             </div>
           {/if}
         </div>
-
         <section class="card">
           <div class="card-head">
-            <span class="card-icon forest"><Palette size={16} /></span>
+            <span class="card-icon ember"><Server size={16} /></span>
             <div>
-              <h3>外觀</h3>
-              <p>主題立即套用並記在本機；頂欄的圖示也能快速切換。</p>
+              <h3>快速填入常用信箱</h3>
+              <p>選擇服務商會自動帶入 IMAP / SMTP 伺服器與連接埠，仍可手動修改。</p>
             </div>
           </div>
-          <div class="theme-row" role="radiogroup" aria-label="外觀主題">
-            {#each THEME_OPTIONS as option (option.mode)}
-              {@const Icon = option.icon}
+          <div class="preset-row">
+            {#each MAIL_PRESETS as preset (preset.id)}
               <button
                 type="button"
-                class="theme-choice"
-                class:selected={themeState.mode === option.mode}
-                role="radio"
-                aria-checked={themeState.mode === option.mode}
-                onclick={() => setThemeMode(option.mode)}
+                class="preset-chip"
+                class:active={activePreset?.id === preset.id}
+                onclick={() => applyPreset(preset)}
               >
-                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
-                <span class="theme-choice-text">
-                  <strong>{option.label}</strong>
-                  <span>{option.hint}</span>
-                </span>
-                {#if themeState.mode === option.mode}
-                  <CheckCircle2 size={16} class="theme-choice-check" />
-                {/if}
+                {preset.label}
               </button>
             {/each}
           </div>
-          {#if themeState.mode === 'system'}
-            <p class="card-note">目前系統為{themeState.resolved === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示。</p>
-          {/if}
-          <p class="card-note">郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：</p>
-          <div class="theme-row" role="radiogroup" aria-label="郵件內文預設檢視">
-            {#each READER_VIEW_OPTIONS as option (option.view)}
-              {@const Icon = option.icon}
-              <button
-                type="button"
-                class="theme-choice"
-                class:selected={readerViewState.view === option.view}
-                role="radio"
-                aria-checked={readerViewState.view === option.view}
-                onclick={() => setReaderViewPref(option.view)}
-              >
-                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
-                <span class="theme-choice-text">
-                  <strong>{option.label}</strong>
-                  <span>{option.hint}</span>
-                </span>
-                {#if readerViewState.view === option.view}
-                  <CheckCircle2 size={16} class="theme-choice-check" />
-                {/if}
-              </button>
-            {/each}
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <span class="card-icon forest"><Eye size={16} /></span>
-            <div>
-              <h3>遠端圖片</h3>
-              <p>比照 Outlook：預設阻擋遠端圖片並在信件上方提示；安全寄件人的圖片自動載入。垃圾郵件中的圖片永遠不會自動載入。此清單只影響圖片，不影響垃圾郵件判定。</p>
-            </div>
-          </div>
-          <div class="theme-row" role="radiogroup" aria-label="遠端圖片預設">
-            <button
-              type="button"
-              class="theme-choice"
-              class:selected={form.remoteImagesMode === 'block'}
-              role="radio"
-              aria-checked={form.remoteImagesMode === 'block'}
-              onclick={() => { form.remoteImagesMode = 'block'; markDirty() }}
-            >
-              <span class="theme-choice-text">
-                <strong>阻擋（建議）</strong>
-                <span>顯示提示列，可顯示一次或信任寄件人</span>
-              </span>
-              {#if form.remoteImagesMode === 'block'}
-                <CheckCircle2 size={16} class="theme-choice-check" />
-              {/if}
-            </button>
-            <button
-              type="button"
-              class="theme-choice"
-              class:selected={form.remoteImagesMode === 'always'}
-              role="radio"
-              aria-checked={form.remoteImagesMode === 'always'}
-              onclick={() => { form.remoteImagesMode = 'always'; markDirty() }}
-            >
-              <span class="theme-choice-text">
-                <strong>一律顯示</strong>
-                <span>所有寄件人的遠端圖片自動載入（垃圾郵件除外）</span>
-              </span>
-              {#if form.remoteImagesMode === 'always'}
-                <CheckCircle2 size={16} class="theme-choice-check" />
-              {/if}
-            </button>
-          </div>
-          <p class="card-note">安全寄件人清單（地址或 @網域；儲存後生效）：</p>
-          {#if form.safeImageSenders.length === 0}
-            <p class="card-note">目前沒有安全寄件人。在信件提示列點「一律顯示此寄件人的圖片」即可加入。</p>
-          {:else}
-            <ul class="safe-sender-list">
-              {#each form.safeImageSenders as entry (entry)}
-                <li>
-                  <span>{entry}</span>
-                  <button type="button" aria-label={`移除 ${entry}`} onclick={() => removeSafeSender(entry)}>
-                    <X size={13} /> 移除
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-          <div class="safe-sender-add">
-            <input
-              type="text"
-              bind:value={newSafeSender}
-              placeholder="bank@example.com 或 example.com"
-              aria-label="新增安全寄件人"
-              onkeydown={(e) => {
-                if (e.key === 'Enter' && !isImeComposing(e)) {
-                  e.preventDefault()
-                  addSafeSender()
-                }
-              }}
-            />
-            <button type="button" onclick={addSafeSender}>加入清單</button>
-          </div>
-          {#if safeSenderError}
-            <p class="card-note safe-sender-error" role="alert">{safeSenderError}</p>
+          {#if activePreset?.hint}
+            <p class="preset-hint"><CircleAlert size={13} />{activePreset.hint}</p>
           {/if}
         </section>
-
         <section class="card">
           <div class="card-head">
             <span class="card-icon forest"><Mail size={16} /></span>
             <div>
-              <h3>帳號資訊</h3>
+              <h3>帳號與登入</h3>
               <p>顯示名稱與寄件地址會用在新寄出的郵件與介面右上角。</p>
             </div>
           </div>
@@ -1080,16 +1009,6 @@
                       ? '重新使用 Microsoft 帳號登入'
                       : '使用 Microsoft 帳號登入'}
                 </button>
-                {#if microsoftConnected || microsoftNeedsRelogin}
-                  <button
-                    type="button"
-                    class="btn btn-outline"
-                    onclick={() => void handleMicrosoftDisconnect()}
-                    disabled={busy || microsoftWaiting}
-                  >
-                    解除授權
-                  </button>
-                {/if}
               </div>
               <p class="card-note">
                 <AtSign size={13} />
@@ -1101,41 +1020,15 @@
           {:else}
             <p class="card-note">
               <AtSign size={13} />
-              密碼只寫入本機的 <code>data/settings.json</code>（Unix 權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。個人 Hotmail / Outlook.com 不支援密碼登入，請改用上方 Microsoft OAuth2。
+              密碼只寫入本機的 <code>data/settings.json</code>（Windows 以 DPAPI 加密、其他平台權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。個人 Hotmail / Outlook.com 不支援密碼登入，請改用上方 Microsoft OAuth2。
             </p>
           {/if}
         </section>
-
-        <section class="card">
-          <div class="card-head">
-            <span class="card-icon ember"><Server size={16} /></span>
-            <div>
-              <h3>快速填入常用信箱</h3>
-              <p>選擇服務商會自動帶入 IMAP / SMTP 伺服器與連接埠，仍可手動修改。</p>
-            </div>
-          </div>
-          <div class="preset-row">
-            {#each PRESETS as preset (preset.id)}
-              <button
-                type="button"
-                class="preset-chip"
-                class:active={activePreset?.id === preset.id}
-                onclick={() => applyPreset(preset)}
-              >
-                {preset.label}
-              </button>
-            {/each}
-          </div>
-          {#if activePreset?.hint}
-            <p class="preset-hint"><CircleAlert size={13} />{activePreset.hint}</p>
-          {/if}
-        </section>
-
         <section class="card">
           <div class="card-head">
             <span class="card-icon forest"><Inbox size={16} /></span>
             <div>
-              <h3>IMAP 收信</h3>
+              <h3>IMAP 收信伺服器</h3>
               <p>從伺服器下載最新郵件，解析後存成 YAML front matter + Markdown 的 <code>.md</code> 檔。</p>
             </div>
           </div>
@@ -1163,114 +1056,8 @@
                 {/each}
               </select>
             </label>
-            <label class="field">
-              <span class="label">收件匣資料夾</span>
-              <input
-                type="text"
-                bind:value={form.imapFolder}
-                oninput={markDirty}
-                placeholder="INBOX"
-                autocomplete="off"
-                spellcheck="false"
-              />
-            </label>
-            <label class="field">
-              <span class="label">每資料夾首次同步最新封數</span>
-              <input type="number" min="1" max="1000" bind:value={form.syncLimit} oninput={markDirty} placeholder="100" />
-            </label>
-            <label class="field toggle-field">
-              <span class="label">即時推播同步（IMAP IDLE）</span>
-              <span class="toggle-row">
-                <button
-                  type="button"
-                  class="toggle"
-                  class:on={form.autoSync}
-                  role="switch"
-                  aria-checked={form.autoSync}
-                  aria-label="即時推播同步"
-                  onclick={() => {
-                    form.autoSync = !form.autoSync
-                    markDirty()
-                  }}
-                >
-                  <span class="toggle-knob"></span>
-                </button>
-                <span class="toggle-text">{form.autoSync ? '開啟：新信到達自動同步' : '關閉：只在手動同步時收信'}</span>
-              </span>
-            </label>
           </div>
-          <div class="folder-picker">
-            <div class="folder-picker-head">
-              <span class="label">同步資料夾（可複選）</span>
-              <button
-                type="button"
-                class="folder-refresh"
-                onclick={() => void loadServerFolders()}
-                disabled={foldersLoading || !imapReady}
-                title={imapReady ? '重新向伺服器查詢資料夾清單' : '請先填寫 IMAP 伺服器並完成登入'}
-              >
-                <RotateCw size={13} class={foldersLoading ? 'spinning' : ''} />
-                {foldersLoading ? '查詢中…' : '重新整理清單'}
-              </button>
-            </div>
-            {#if foldersError}
-              <p class="folder-error"><CircleAlert size={13} />{foldersError}</p>
-            {:else if serverFolders.length === 0}
-              <p class="folder-empty">
-                {imapReady
-                  ? '尚未取得伺服器資料夾清單；未勾選時只同步上方「收件匣資料夾」。'
-                  : '填寫 IMAP 伺服器並完成登入（密碼或 Microsoft 授權）後，可在此勾選要同步的資料夾。'}
-              </p>
-            {:else}
-              <ul class="folder-list">
-                {#each serverFolders as folder (folder.name)}
-                  <li>
-                    <label
-                      class="folder-row"
-                      class:disabled={!folder.selectable}
-                      style:padding-left="{10 + folderDepth(folder) * 16}px"
-                      title={folder.selectable ? folder.displayName : `${folder.displayName}（不可選取）`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={folderChecked(folder)}
-                        disabled={!folder.selectable}
-                        onchange={() => toggleSyncFolder(folder)}
-                      />
-                      <span class="folder-name">{folderLeafName(folder)}</span>
-                      {#if folder.specialUse}
-                        <span class="folder-special">{SPECIAL_LABELS[folder.specialUse] ?? folder.specialUse}</span>
-                      {/if}
-                      <span class="folder-count">
-                        {#if folder.messages !== null}
-                          {folder.messages} 封{#if folder.unseen} · {folder.unseen} 未讀{/if}
-                        {/if}
-                      </span>
-                    </label>
-                  </li>
-                {/each}
-              </ul>
-              <p class="folder-note">
-                已勾選 {form.imapFolders.length} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。
-                勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。
-                封存/刪除/垃圾郵件會同步移動伺服器上的郵件。
-                {#if labelSyncText}<br />{labelSyncText}{/if}
-              </p>
-            {/if}
-          </div>
-          <p class="card-note idle-status" class:ready={idleStatus?.state === 'idle'}>
-            <Inbox size={13} />
-            <span>
-              {idleStatusText}{#if idleLastSyncText} · {idleLastSyncText}{/if}
-              {#if idleStatus?.lastError}<br />最近錯誤：{idleStatus.lastError}{/if}
-            </span>
-          </p>
-          <p class="card-note">
-            <Inbox size={13} />
-            使用 <code>BODY.PEEK[]</code> 下載，不會改動伺服器上的已讀狀態；已同步過的郵件以 Message-ID 去重，不會重複建立 Markdown 檔。
-          </p>
         </section>
-
         <section class="card">
           <div class="card-head">
             <span class="card-icon ember"><Send size={16} /></span>
@@ -1309,7 +1096,305 @@
             一般建議：<code>SSL/TLS</code> 用 465 埠、<code>STARTTLS</code> 用 587 埠。若未設定 SMTP，傳送仍會把郵件存到「已寄出」資料夾（純本機模式）。
           </p>
         </section>
-
+        {#if isMicrosoftOAuth && (microsoftConnected || microsoftNeedsRelogin)}
+          <section class="card danger-zone">
+            <div class="card-head">
+              <div>
+                <h3>解除授權</h3>
+                <p>清除本機 Microsoft 授權 token；本機郵件不會被刪除，之後需重新登入才能收發信。</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-outline danger-btn"
+              onclick={() => void handleMicrosoftDisconnect()}
+              disabled={busy || microsoftWaiting}
+            >
+              解除 Microsoft 授權
+            </button>
+          </section>
+        {/if}
+        {:else if activeCategory === 'sync'}
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Inbox size={16} /></span>
+            <div>
+              <h3>同步資料夾與封數</h3>
+              <p>調高封數後下次同步會分批補抓舊信；調低不會刪除本機已同步郵件。搜尋只涵蓋本機已同步郵件。</p>
+            </div>
+          </div>
+          <div class="grid">
+            <label class="field">
+              <span class="label">收件匣資料夾</span>
+              <input
+                type="text"
+                bind:value={form.imapFolder}
+                oninput={markDirty}
+                placeholder="INBOX"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <label class="field">
+              <span class="label">每資料夾同步最新封數</span>
+              <input type="number" min="1" max="1000" bind:value={form.syncLimit} oninput={markDirty} placeholder="100" />
+            </label>
+            <label class="field toggle-field">
+              <span class="label">即時推播同步（IMAP IDLE）</span>
+              <span class="toggle-row">
+                <button
+                  type="button"
+                  class="toggle"
+                  class:on={form.autoSync}
+                  role="switch"
+                  aria-checked={form.autoSync}
+                  aria-label="即時推播同步"
+                  onclick={() => {
+                    form.autoSync = !form.autoSync
+                    markDirty()
+                  }}
+                >
+                  <span class="toggle-knob"></span>
+                </button>
+                <span class="toggle-text">{form.autoSync ? '開啟：新信到達自動同步' : '關閉：只在手動同步時收信'}</span>
+              </span>
+            </label>
+          </div>
+          <div class="folder-picker">
+            <div class="folder-picker-head">
+              <span class="label">同步資料夾（可複選）</span>
+              <button
+                type="button"
+                class="folder-refresh"
+                onclick={() => void loadServerFolders()}
+                disabled={foldersLoading || folderState === 'unconfigured'}
+                title={folderState === 'unconfigured'
+                  ? '先完成帳號設定並測試連線成功'
+                  : '重新向伺服器查詢資料夾清單'}
+              >
+                <RotateCw size={13} class={foldersLoading ? 'spinning' : ''} />
+                {foldersLoading ? '查詢中…' : '重新整理清單'}
+              </button>
+            </div>
+            {#if folderState !== 'ready'}
+              <p class="folder-empty" class:folder-error={folderState === 'error'} role={folderState === 'error' ? 'alert' : 'status'}>
+                <CircleAlert size={13} />
+                {folderStateMessage}
+                {#if folderState === 'error' && foldersError}<br />{foldersError}{/if}
+                {#if form.imapFolders.length > 0}<br />已保留勾選 {form.imapFolders.length} 個資料夾。{/if}
+              </p>
+              {#if folderState === 'error' || folderState === 'stale' || folderState === 'untested'}
+                <button
+                  type="button"
+                  class="btn btn-soft folder-retry"
+                  onclick={() => void loadServerFolders()}
+                  disabled={foldersLoading}
+                >
+                  <RefreshCw size={13} /> {folderState === 'error' ? '重試載入資料夾' : '測試並載入資料夾'}
+                </button>
+              {/if}
+            {/if}
+            {#if serverFolders.length > 0}
+              <ul class="folder-list">
+                {#each serverFolders as folder (folder.name)}
+                  <li>
+                    <label
+                      class="folder-row"
+                      class:disabled={!folder.selectable || folderState !== 'ready'}
+                      style:padding-left="{10 + folderDepth(folder) * 16}px"
+                      title={folder.selectable ? folder.displayName : `${folder.displayName}（不可選取）`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={folderChecked(folder)}
+                        disabled={!folder.selectable || folderState !== 'ready'}
+                        onchange={() => toggleSyncFolder(folder)}
+                      />
+                      <span class="folder-name">{folderLeafName(folder)}</span>
+                      {#if folder.specialUse}
+                        <span class="folder-special">{SPECIAL_LABELS[folder.specialUse] ?? folder.specialUse}</span>
+                      {/if}
+                      <span class="folder-count">
+                        {#if folder.messages !== null}
+                          {folder.messages} 封{#if folder.unseen} · {folder.unseen} 未讀{/if}
+                        {/if}
+                      </span>
+                    </label>
+                  </li>
+                {/each}
+              </ul>
+              <p class="folder-note">
+                已勾選 {form.imapFolders.length} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。
+                勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。
+                封存/刪除/垃圾郵件會同步移動伺服器上的郵件。
+                {#if labelSyncText}<br />{labelSyncText}{/if}
+              </p>
+            {/if}
+          </div>
+          <p class="card-note idle-status" class:ready={idleStatus?.state === 'idle'}>
+            <Inbox size={13} />
+            <span>
+              {idleStatusText}{#if idleLastSyncText} · {idleLastSyncText}{/if}
+              {#if idleStatus?.lastError}<br />最近錯誤：{idleStatus.lastError}{/if}
+            </span>
+          </p>
+          <p class="card-note">
+            <Inbox size={13} />
+            使用 <code>BODY.PEEK[]</code> 下載，不會改動伺服器上的已讀狀態；已同步過的郵件以 Message-ID 去重，不會重複建立 Markdown 檔。
+          </p>
+        </section>
+        {:else if activeCategory === 'appearance'}
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Palette size={16} /></span>
+            <div>
+              <h3>外觀與閱讀</h3>
+              <p>主題立即套用並記在本機；頂欄的圖示也能快速切換。</p>
+            </div>
+          </div>
+          <div class="theme-row" role="radiogroup" aria-label="外觀主題">
+            {#each THEME_OPTIONS as option (option.mode)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={themeState.mode === option.mode}
+                role="radio"
+                aria-checked={themeState.mode === option.mode}
+                onclick={() => setThemeMode(option.mode)}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if themeState.mode === option.mode}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
+          {#if themeState.mode === 'system'}
+            <p class="card-note">目前系統為{themeState.resolved === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示。</p>
+          {/if}
+          <p class="card-note">郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：</p>
+          <div class="theme-row" role="radiogroup" aria-label="郵件內文預設檢視">
+            {#each READER_VIEW_OPTIONS as option (option.view)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={readerViewState.view === option.view}
+                role="radio"
+                aria-checked={readerViewState.view === option.view}
+                onclick={() => setReaderViewPref(option.view)}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if readerViewState.view === option.view}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
+        </section>
+        {:else if activeCategory === 'security'}
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><Eye size={16} /></span>
+            <div>
+              <h3>遠端圖片與安全</h3>
+              <p>比照 Outlook：預設阻擋遠端圖片並在信件上方提示；安全寄件人的圖片自動載入。垃圾郵件中的圖片永遠不會自動載入。此清單只影響圖片，不影響垃圾郵件判定。</p>
+            </div>
+          </div>
+          <div class="theme-row" role="radiogroup" aria-label="遠端圖片預設">
+            <button
+              type="button"
+              class="theme-choice"
+              class:selected={form.remoteImagesMode === 'block'}
+              role="radio"
+              aria-checked={form.remoteImagesMode === 'block'}
+              onclick={() => { form.remoteImagesMode = 'block'; markDirty() }}
+            >
+              <span class="theme-choice-text">
+                <strong>阻擋（建議）</strong>
+                <span>顯示提示列，可顯示一次或信任寄件人</span>
+              </span>
+              {#if form.remoteImagesMode === 'block'}
+                <CheckCircle2 size={16} class="theme-choice-check" />
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="theme-choice"
+              class:selected={form.remoteImagesMode === 'always'}
+              role="radio"
+              aria-checked={form.remoteImagesMode === 'always'}
+              onclick={() => { form.remoteImagesMode = 'always'; markDirty() }}
+            >
+              <span class="theme-choice-text">
+                <strong>一律顯示</strong>
+                <span>所有寄件人的遠端圖片自動載入（垃圾郵件除外）</span>
+              </span>
+              {#if form.remoteImagesMode === 'always'}
+                <CheckCircle2 size={16} class="theme-choice-check" />
+              {/if}
+            </button>
+          </div>
+          <p class="card-note">安全寄件人清單（地址或 @網域；儲存後生效）：</p>
+          {#if form.safeImageSenders.length === 0}
+            <p class="card-note">目前沒有安全寄件人。在信件提示列點「一律顯示此寄件人的圖片」即可加入。</p>
+          {:else}
+            <ul class="safe-sender-list">
+              {#each form.safeImageSenders as entry (entry)}
+                <li>
+                  <span>{entry}</span>
+                  <button type="button" aria-label={`移除 ${entry}`} onclick={() => removeSafeSender(entry)}>
+                    <X size={13} /> 移除
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="safe-sender-add">
+            <input
+              type="text"
+              bind:value={newSafeSender}
+              placeholder="bank@example.com 或 example.com"
+              aria-label="新增安全寄件人"
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !isImeComposing(e)) {
+                  e.preventDefault()
+                  addSafeSender()
+                }
+              }}
+            />
+            <button type="button" onclick={addSafeSender}>加入清單</button>
+          </div>
+          {#if safeSenderError}
+            <p class="card-note safe-sender-error" role="alert">{safeSenderError}</p>
+          {/if}
+        </section>
+        {:else}
+        <section class="card">
+          <div class="card-head">
+            <span class="card-icon forest"><FileText size={16} /></span>
+            <div>
+              <h3>郵件庫資料</h3>
+              <p>每封郵件存成 Markdown（.md）＋原始 HTML 副本，附件放在同一資料夾。</p>
+            </div>
+          </div>
+          <dl class="data-list">
+            <div><dt>郵件庫路徑</dt><dd><code>{vaultPath || 'data/vault'}</code></dd></div>
+            <div><dt>儲存大小</dt><dd>{formatBytes(storageBytes)}（含郵件庫、索引與設定）</dd></div>
+          </dl>
+          <p class="card-note">
+            備份說明：複製整個 <code>data/</code> 目錄即可備份郵件庫與設定；<code>settings.json</code> 含密碼／授權（Windows DPAPI 加密，換電腦或使用者無法解密），請視為機密檔案保管。還原時把備份的 <code>data/</code> 放回原位置再啟動。
+          </p>
+        </section>
         <section class="card">
           <div class="card-head">
             <span class="card-icon forest"><Inbox size={16} /></span>
@@ -1329,9 +1414,11 @@
             />
           </label>
         </section>
+        {/if}
 
       {/if}
     </fieldset>
+    </div>
     </div>
 
     {#if errorMessage || justSaved || testRows.length > 0 || syncResult}
@@ -1477,7 +1564,8 @@
   }
 
   .settings-panel {
-    width: min(800px, calc(100vw - 28px));
+    width: min(980px, calc(100vw - 28px));
+    height: min(860px, calc(100dvh - 40px));
     max-height: calc(100dvh - 40px);
     display: flex;
     flex-direction: column;
@@ -1915,7 +2003,7 @@
     list-style: none;
     margin: 9px 0 0;
     padding: 0;
-    max-height: 220px;
+    max-height: min(38vh, 340px);
     overflow-y: auto;
     border: 1px solid rgba(var(--ink-rgb), 0.09);
     border-radius: 10px;
@@ -2505,5 +2593,65 @@
   }
   .safe-sender-error {
     color: var(--danger, #b42318);
+  }
+
+  .settings-layout {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 188px minmax(0, 1fr);
+  }
+  .settings-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 14px 10px;
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
+  }
+  .settings-nav-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 9px 11px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+  }
+  .settings-nav-item:hover { background: rgba(var(--ink-rgb), 0.05); }
+  .settings-nav-item.active {
+    background: rgba(var(--forest-rgb, 46, 125, 50), 0.12);
+    border-color: rgba(var(--ink-rgb), 0.12);
+  }
+  .settings-nav-item:focus-visible { outline: 2px solid var(--forest); outline-offset: 1px; }
+  .nav-label { font-size: 13.5px; font-weight: 750; display: inline-flex; align-items: center; gap: 6px; }
+  .nav-hint { font-size: 11px; color: var(--muted); }
+  .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ember, #d97706); display: inline-block; }
+  .nav-dirty-note { font-size: 11px; color: var(--muted); line-height: 1.5; margin: 8px 4px 0; }
+  .settings-scroll { min-height: 0; }
+  .danger-zone { border-color: rgba(var(--rose-rgb), 0.35); margin-top: 18px; }
+  .danger-btn { color: var(--danger); align-self: flex-start; }
+  .data-list { display: grid; gap: 8px; margin: 0; }
+  .data-list div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; font-size: 13px; }
+  .data-list dt { color: var(--muted); font-weight: 700; }
+  .data-list dd { margin: 0; overflow-wrap: anywhere; }
+  .folder-retry { margin-top: 8px; }
+  @media (max-width: 720px) {
+    .settings-layout { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+    .settings-nav {
+      flex-direction: row;
+      overflow-x: auto;
+      overflow-y: hidden;
+      border-right: none;
+      border-bottom: 1px solid var(--line);
+      padding: 8px;
+    }
+    .settings-nav-item { flex: none; }
+    .nav-hint, .nav-dirty-note { display: none; }
+    .settings-panel { height: calc(100dvh - 24px); }
   }
 </style>
