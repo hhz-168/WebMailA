@@ -104,6 +104,10 @@
   }: Props = $props()
 
   let expandedIds = $state<Set<string>>(new Set())
+  // Older thread messages collapse into a single summary row
+  // (Gmail-style stack) instead of one card per message; the row
+  // expands to the per-message list and folds back the same way.
+  let showOlder = $state(false)
   let detailIds = $state<Set<string>>(new Set())
   let tab = $state<'message' | 'markdown'>('message')
   let scrollEl: HTMLDivElement | undefined = $state()
@@ -125,6 +129,17 @@
   const qa = $derived(threadQuickActions(latestFolder))
   const busyTitle = '上一項操作處理中，請稍候'
   const participants = $derived(summary?.participants ?? [])
+  const olderMessages = $derived(messages.slice(0, -1))
+  // One older message keeps its own collapsed card (a group row
+  // would just add a click); two or more fold into one row.
+  const groupOlder = $derived(olderMessages.length >= 2)
+  const olderUnread = $derived(olderMessages.filter((m) => !m.read).length)
+  const olderAttachments = $derived(olderMessages.reduce((n, m) => n + m.attachments.length, 0))
+  const olderRange = $derived(
+    olderMessages.length > 0
+      ? `${formatShortDate(olderMessages[0].date)} – ${formatShortDate(olderMessages[olderMessages.length - 1].date)}`
+      : ''
+  )
 
   $effect(() => {
     const id = thread?.id ?? null
@@ -134,6 +149,7 @@
       lastThreadId = id
       lastLatestId = latestId
       expandedIds = new Set(latestId ? [latestId] : [])
+      showOlder = false
       detailIds = new Set()
       tab = 'message'
       markdownText = ''
@@ -825,10 +841,32 @@
         </header>
 
         <div class="messages">
+          {#if groupOlder}
+            <button
+              type="button"
+              class="older-row"
+              class:open={showOlder}
+              onclick={() => (showOlder = !showOlder)}
+              aria-expanded={showOlder}
+              aria-label={showOlder ? `收合較早的 ${olderMessages.length} 封郵件` : `展開較早的 ${olderMessages.length} 封郵件`}
+            >
+              <span class="older-stack" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span class="older-label">較早 {olderMessages.length} 封</span>
+              <span class="older-range truncate">{olderRange}</span>
+              {#if olderUnread > 0}<span class="older-unread">{olderUnread} 未讀</span>{/if}
+              {#if olderAttachments > 0}
+                <span class="collapsed-att"><Paperclip size={11} /> {olderAttachments}</span>
+              {/if}
+              <span class="collapsed-expand">
+                {#if showOlder}<ChevronUp size={16} />{:else}<ChevronDown size={16} />{/if}
+              </span>
+            </button>
+          {/if}
           {#each messages as msg, idx (msg.id)}
             {@const isLatest = idx === messages.length - 1}
             {@const expanded = expandedIds.has(msg.id)}
             {@const detailsOpen = detailIds.has(msg.id)}
+            {#if isLatest || !groupOlder || showOlder}
             {#if expanded}
               <article class="message-card expanded" class:latest={isLatest}>
                 <div class="msg-head">
@@ -1108,6 +1146,7 @@
                   <span class="collapsed-expand"><ChevronDown size={16} /></span>
                 </button>
               </article>
+            {/if}
             {/if}
           {/each}
         </div>
@@ -1855,6 +1894,112 @@
     border-radius: 8px;
     color: var(--muted);
     background: rgba(var(--ink-rgb), 0.045);
+  }
+
+  /* One-row summary for the older messages in a thread. */
+  .older-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-width: 0;
+    padding: 8px 12px;
+    border-radius: 14px;
+    background: rgba(var(--card-rgb), 0.7);
+    border: 1px solid var(--line);
+    text-align: left;
+    font-size: 12.5px;
+    color: var(--muted);
+    transition:
+      background-color 0.16s var(--ease),
+      border-color 0.16s var(--ease),
+      box-shadow 0.16s var(--ease);
+  }
+
+  .older-row:hover {
+    background: var(--card-strong);
+    border-color: rgba(var(--forest-rgb), 0.24);
+    box-shadow: 0 10px 22px -20px rgba(20, 45, 34, 0.4);
+  }
+
+  .older-row:focus-visible {
+    outline: 2px solid var(--forest);
+    outline-offset: 2px;
+  }
+
+  /* Stacked-cards glyph: three offset lines. */
+  .older-stack {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 2.5px;
+    flex: none;
+    padding: 2px 0;
+  }
+
+  .older-stack span {
+    display: block;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--faint);
+  }
+
+  .older-stack span:nth-child(1) {
+    width: 11px;
+    margin-left: 5px;
+    opacity: 0.55;
+  }
+
+  .older-stack span:nth-child(2) {
+    width: 14px;
+    margin-left: 2px;
+    opacity: 0.8;
+  }
+
+  .older-stack span:nth-child(3) {
+    width: 16px;
+  }
+
+  .older-label {
+    flex: none;
+    font-weight: 750;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .older-range {
+    flex: 1;
+    min-width: 0;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .older-unread {
+    flex: none;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 750;
+    line-height: 1.5;
+    color: #fff;
+    background: var(--ember);
+    white-space: nowrap;
+  }
+
+  .older-row .collapsed-att {
+    flex: none;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--faint);
+  }
+
+  /* The latest message follows the row (folded) or the last
+     older card (expanded); give it the usual separation. */
+  .older-row + .message-card {
+    margin-top: 22px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
   }
 
   /* ---------- Quick reply ---------- */
