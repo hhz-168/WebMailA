@@ -35,7 +35,7 @@
     initials
   } from '@/lib/format'
   import { mediaUrl } from '@/lib/api'
-  import { threadQuickActions } from '@/lib/actions'
+  import { summaryFolders, threadQuickActions } from '@/lib/actions'
   import { safeLabelColor } from '@/lib/labels'
   import { perfStats } from '@/lib/stats.svelte'
   import { DRAG_THREADS } from '@/lib/drag'
@@ -471,7 +471,7 @@
 
 
 {#snippet quickActions(thread: ThreadSummary)}
-  {@const qa = threadQuickActions(thread.latestFolder)}
+  {@const qa = threadQuickActions(summaryFolders(thread))}
   {#if qa.archiveAction}
     <button
       type="button"
@@ -600,6 +600,12 @@
             <Search size={11} />
             <span class="search-chip-text">{query}</span>
           </span>
+          <span
+            class="search-chip"
+            title="搜尋只涵蓋已同步到本機的郵件；伺服器上較舊、未同步的郵件不會出現。可到設定「同步」調高每資料夾同步封數後重新同步補抓（調低不會刪除本機郵件）"
+          >
+            <span class="search-chip-text">僅搜尋本機已同步</span>
+          </span>
         {/if}
         {#if hasActiveFilter}
           <button type="button" class="clear-filters" onclick={onClearFilters} title="清除搜尋與篩選">
@@ -660,7 +666,7 @@
         <h2>{labelInfo && !query.trim() && viewFilter === 'all' && categoryFilter === 'all' ? `標籤「${labelInfo.name}」還沒有郵件` : query.trim() || hasActiveFilter ? '沒有符合條件的對話' : folder === 'drafts' ? '還沒有草稿' : '這裡很安靜'}</h2>
         <p>
           {#if query.trim()}
-            找不到符合「{query.trim()}」的郵件。試試簡短一點的關鍵字，或使用 from:、is:unread、has:attachment 等搜尋運算子。
+            找不到符合「{query.trim()}」的郵件。搜尋只涵蓋已同步到本機的郵件，伺服器上較舊未同步的郵件不會出現；可到設定「同步」調高每資料夾同步封數後重新同步補抓。也可以試試簡短一點的關鍵字，或 from:、is:unread、has:attachment 等運算子。
           {:else if labelInfo && viewFilter === 'all' && categoryFilter === 'all'}
             還沒有郵件加上「{labelInfo.name}」標籤。在郵件列表選取對話後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。
           {:else if hasActiveFilter}

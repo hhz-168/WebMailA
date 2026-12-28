@@ -361,13 +361,17 @@ pub fn refresh_tokens(base: &str, client_id: &str, refresh_token: &str) -> Resul
 /// (`email` + `client_id`), so a stale refresh can never overwrite a
 /// different account's tokens.
 pub trait TokenPersister: Send + Sync {
+    /// Persist rotated tokens. `Err` must surface to the caller (the
+    /// rotated refresh token may already have invalidated the stored
+    /// one); the token manager keeps the rotation pending and retries
+    /// the write on the next token request instead of swallowing it.
     fn persist_oauth_tokens(
         &self,
         email: &str,
         client_id: &str,
         tokens: &OAuthTokens,
         needs_relogin: bool,
-    );
+    ) -> Result<(), String>;
 }
 
 fn persister_slot() -> &'static RwLock<Option<Weak<dyn TokenPersister>>> {
@@ -396,6 +400,50 @@ struct CachedTokens {
     access_token: String,
     refresh_token: String,
     expires_at: i64,
+    /// Rotation not yet written to settings.json (persist failed);
+    /// retried before the cached access token is handed out again.
+    persist_pending: bool,
+}
+
+/// Access tokens a mail server rejected (auth failure). A settings
+/// snapshot may still carry the same token as "fresh"; without this
+/// set, invalidate + retry would re-adopt the rejected token instead
+/// of forcing a refresh. Bounded: oldest entries are dropped.
+fn invalidated_tokens() -> &'static Mutex<Vec<String>> {
+    static SET: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn is_invalidated(token: &str) -> bool {
+    !token.is_empty()
+        && invalidated_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|t| t == token)
+}
+
+/// Mark an access token as rejected by IMAP/SMTP auth so the next
+/// `ensure_access_token` forces a refresh instead of reusing it.
+pub fn invalidate_access_token(access_token: &str) {
+    if access_token.is_empty() {
+        return;
+    }
+    let mut set = invalidated_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    if !set.iter().any(|t| t == access_token) {
+        set.push(access_token.to_string());
+        if set.len() > 16 {
+            let excess = set.len() - 16;
+            set.drain(..excess);
+        }
+    }
+    // Expire matching cache entries (keeping their refresh tokens).
+    let mut cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    for cached in cache.values_mut() {
+        if cached.access_token == access_token {
+            cached.expires_at = 0;
+        }
+    }
 }
 
 fn token_cache() -> &'static Mutex<HashMap<(String, String), CachedTokens>> {
@@ -424,6 +472,7 @@ pub fn remember_tokens(settings: &AccountSettings, tokens: &OAuthTokens) {
             access_token: tokens.access_token.clone(),
             refresh_token: tokens.refresh_token.clone(),
             expires_at: tokens.expires_at,
+            persist_pending: false,
         },
     );
 }
@@ -461,6 +510,7 @@ fn ensure_access_token_with_base(settings: &AccountSettings, base: &str) -> Resu
     // newer access token than the cache; adopt it.
     if is_fresh(settings.microsoft_access_token_expires_at)
         && !settings.microsoft_access_token.is_empty()
+        && !is_invalidated(&settings.microsoft_access_token)
         && cached
             .as_ref()
             .map(|c| settings.microsoft_access_token_expires_at > c.expires_at)
@@ -472,12 +522,45 @@ fn ensure_access_token_with_base(settings: &AccountSettings, base: &str) -> Resu
                 access_token: settings.microsoft_access_token.clone(),
                 refresh_token: settings.microsoft_refresh_token.clone(),
                 expires_at: settings.microsoft_access_token_expires_at,
+                persist_pending: false,
             },
         );
         return Ok(settings.microsoft_access_token.clone());
     }
     if let Some(cached) = &cached {
-        if is_fresh(cached.expires_at) && !cached.access_token.is_empty() {
+        if is_fresh(cached.expires_at)
+            && !cached.access_token.is_empty()
+            && !is_invalidated(&cached.access_token)
+        {
+            if cached.persist_pending {
+                // Retry the failed rotation write before handing the
+                // token out again; still failing is a loud error, not
+                // a silent risk of losing the rotated refresh token.
+                let tokens = OAuthTokens {
+                    access_token: cached.access_token.clone(),
+                    refresh_token: cached.refresh_token.clone(),
+                    expires_at: cached.expires_at,
+                    account_email: None,
+                };
+                match current_persister() {
+                    Some(persister) => {
+                        persister.persist_oauth_tokens(
+                            &settings.email,
+                            settings.microsoft_client_id.trim(),
+                            &tokens,
+                            false,
+                        )?;
+                        if let Some(entry) = cache.get_mut(&key) {
+                            entry.persist_pending = false;
+                        }
+                    }
+                    None => {
+                        if let Some(entry) = cache.get_mut(&key) {
+                            entry.persist_pending = false;
+                        }
+                    }
+                }
+            }
             return Ok(cached.access_token.clone());
         }
     }
@@ -496,24 +579,38 @@ fn ensure_access_token_with_base(settings: &AccountSettings, base: &str) -> Resu
     }
     match refresh_tokens(base, settings.microsoft_client_id.trim(), &refresh_token) {
         Ok(tokens) => {
+            // Persist rotation before handing the token out; if the
+            // process dies first, the stored (previous) refresh token
+            // may already be invalidated by Microsoft. A failed write
+            // is NOT swallowed: the rotation stays pending in cache
+            // (retried on the next request) and this call errors so
+            // the user sees the storage problem immediately.
+            let mut persist_pending = false;
+            let mut persist_error: Option<String> = None;
+            if let Some(persister) = current_persister() {
+                if let Err(err) = persister.persist_oauth_tokens(
+                    &settings.email,
+                    settings.microsoft_client_id.trim(),
+                    &tokens,
+                    false,
+                ) {
+                    persist_pending = true;
+                    persist_error = Some(err);
+                }
+            }
             cache.insert(
                 key,
                 CachedTokens {
                     access_token: tokens.access_token.clone(),
                     refresh_token: tokens.refresh_token.clone(),
                     expires_at: tokens.expires_at,
+                    persist_pending,
                 },
             );
-            // Persist rotation before handing the token out; if the
-            // process dies first, the stored (previous) refresh token
-            // may already be invalidated by Microsoft.
-            if let Some(persister) = current_persister() {
-                persister.persist_oauth_tokens(
-                    &settings.email,
-                    settings.microsoft_client_id.trim(),
-                    &tokens,
-                    false,
-                );
+            if let Some(err) = persist_error {
+                return Err(format!(
+                    "Microsoft 授權已更新，但寫入本機設定失敗（{err}）；已保留在記憶體並會在下次收發信時重試寫入，請確認 data 目錄可寫入後再試"
+                ));
             }
             Ok(tokens.access_token)
         }
@@ -527,12 +624,16 @@ fn ensure_access_token_with_base(settings: &AccountSettings, base: &str) -> Resu
                         expires_at: 0,
                         account_email: None,
                     };
-                    persister.persist_oauth_tokens(
+                    if let Err(err) = persister.persist_oauth_tokens(
                         &settings.email,
                         settings.microsoft_client_id.trim(),
                         &cleared,
                         true,
-                    );
+                    ) {
+                        eprintln!(
+                            "[webmaila] 警告：Microsoft 授權失效狀態寫入 settings.json 失敗：{err}"
+                        );
+                    }
                 }
             }
             Err(err.message)
@@ -890,6 +991,12 @@ mod tests {
 
     struct RecordingPersister {
         calls: Mutex<Vec<(String, String, bool)>>,
+        fail_next: Mutex<bool>,
+    }
+    impl RecordingPersister {
+        fn new() -> Self {
+            Self { calls: Mutex::new(Vec::new()), fail_next: Mutex::new(false) }
+        }
     }
     impl TokenPersister for RecordingPersister {
         fn persist_oauth_tokens(
@@ -898,12 +1005,19 @@ mod tests {
             _client_id: &str,
             tokens: &OAuthTokens,
             needs_relogin: bool,
-        ) {
+        ) -> Result<(), String> {
+            let mut fail = self.fail_next.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err("disk full (probe)".to_string());
+            }
+            drop(fail);
             self.calls.lock().unwrap().push((
                 email.to_string(),
                 tokens.refresh_token.clone(),
                 needs_relogin,
             ));
+            Ok(())
         }
     }
 
@@ -918,7 +1032,7 @@ mod tests {
                     .to_string(),
             )
         });
-        let persister = Arc::new(RecordingPersister { calls: Mutex::new(Vec::new()) });
+        let persister = Arc::new(RecordingPersister::new());
         register_token_persister(persister.clone());
         let settings = Arc::new(oauth_settings("concurrent@hotmail.com"));
         let threads: Vec<_> = (0..8)
@@ -948,7 +1062,7 @@ mod tests {
                     .to_string(),
             )
         });
-        let persister = Arc::new(RecordingPersister { calls: Mutex::new(Vec::new()) });
+        let persister = Arc::new(RecordingPersister::new());
         register_token_persister(persister.clone());
         let settings = oauth_settings("revoked@hotmail.com");
         let err = ensure_access_token_with_base(&settings, &base).unwrap_err();
@@ -957,5 +1071,56 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert!(calls[0].2, "needs_relogin persisted");
         assert_eq!(calls[0].1, "", "tokens cleared");
+    }
+
+    #[test]
+    fn persist_failure_surfaces_and_retries_on_next_request() {
+        let _guard = persister_test_lock();
+        let (base, hits) = mock_token_server(|_body| {
+            (
+                200,
+                r#"{"access_token":"access-persist","refresh_token":"refresh-persist","expires_in":3600}"#
+                    .to_string(),
+            )
+        });
+        let persister = Arc::new(RecordingPersister::new());
+        *persister.fail_next.lock().unwrap() = true;
+        register_token_persister(persister.clone());
+        let settings = oauth_settings("persist-fail@hotmail.com");
+        // First request: rotation happened but the write failed; the
+        // error must surface instead of handing out the token quietly.
+        let err = ensure_access_token_with_base(&settings, &base).unwrap_err();
+        assert!(err.contains("寫入本機設定失敗"), "{err}");
+        // Second request retries the pending write (no new refresh)
+        // and then returns the cached token.
+        let token = ensure_access_token_with_base(&settings, &base).unwrap();
+        assert_eq!(token, "access-persist");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "retry must not re-refresh");
+        let calls = persister.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "refresh-persist");
+    }
+
+    #[test]
+    fn invalidated_access_token_forces_refresh() {
+        let _guard = persister_test_lock();
+        let (base, hits) = mock_token_server(|_body| {
+            (
+                200,
+                r#"{"access_token":"access-after-reject","refresh_token":"refresh-after","expires_in":3600}"#
+                    .to_string(),
+            )
+        });
+        let persister = Arc::new(RecordingPersister::new());
+        register_token_persister(persister);
+        let mut settings = oauth_settings("rejected@hotmail.com");
+        // Snapshot carries a "fresh" token the server just rejected.
+        settings.microsoft_access_token = "access-rejected".to_string();
+        settings.microsoft_access_token_expires_at =
+            chrono::Utc::now().timestamp() + 3600;
+        invalidate_access_token("access-rejected");
+        let token = ensure_access_token_with_base(&settings, &base).unwrap();
+        assert_eq!(token, "access-after-reject");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must refresh, not reuse rejected token");
     }
 }

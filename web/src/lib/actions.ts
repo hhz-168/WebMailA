@@ -88,7 +88,19 @@ function folderReason(folders: string[], verb: string, targets: ThreadSummary[] 
 }
 
 export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities {
-  const folders = [...new Set(targets.map((t) => t.latestFolder || 'inbox'))]
+  // Capability is decided by every targeted message's real folder
+  // (emailFolders, parallel to emailIds), not just each thread's
+  // latest message: a thread spanning inbox+sent must not offer
+  // archive for its sent copy.
+  const folders = [
+    ...new Set(
+      targets.flatMap((t) =>
+        t.emailFolders && t.emailFolders.length === t.emailIds.length && t.emailFolders.length > 0
+          ? t.emailFolders
+          : [t.latestFolder || 'inbox']
+      )
+    )
+  ]
   const every = (set: Set<string>) => targets.length > 0 && folders.every((f) => set.has(f))
   const none = (set: Set<string>) => targets.length > 0 && folders.every((f) => !set.has(f))
   const canRestoreToInbox = every(RESTORABLE)
@@ -145,11 +157,19 @@ export interface ThreadQuickActions {
   canStar: boolean
 }
 
-export function threadQuickActions(latestFolder: string): ThreadQuickActions {
-  const folder = latestFolder || 'inbox'
-  const restorable = RESTORABLE.has(folder)
+export function threadQuickActions(
+  folders: string | string[]
+): ThreadQuickActions {
+  // Actual folder set of every targeted message (emailFolders), so
+  // Reader / list quick actions / context menu agree with the bulk
+  // toolbar's targetCapabilities. A single string keeps old callers.
+  const set = [...new Set((Array.isArray(folders) ? folders : [folders]).map((f) => f || 'inbox'))]
+  const folder = set.length === 1 ? set[0] : ''
+  const every = (s: Set<string>) => set.length > 0 && set.every((f) => s.has(f))
+  const none = (s: Set<string>) => set.length > 0 && set.every((f) => !s.has(f))
+  const restorable = every(RESTORABLE)
   return {
-    archiveAction: restorable ? 'inbox' : NO_ARCHIVE.has(folder) ? null : 'archive',
+    archiveAction: restorable ? 'inbox' : none(NO_ARCHIVE) ? 'archive' : null,
     archiveLabel: restorable
       ? folder === 'junk'
         ? '不是垃圾郵件，移至收件匣'
@@ -157,13 +177,20 @@ export function threadQuickActions(latestFolder: string): ThreadQuickActions {
           ? '還原至收件匣'
           : '移回收件匣'
       : '封存',
-    deleteAction: PERMANENT_DELETE.has(folder) ? 'delete' : 'trash',
+    deleteAction: every(PERMANENT_DELETE) ? 'delete' : 'trash',
     deleteLabel:
-      folder === 'drafts' ? '刪除草稿' : PERMANENT_DELETE.has(folder) ? '永久刪除' : '刪除',
-    canJunk: !NO_JUNK.has(folder),
+      folder === 'drafts' ? '刪除草稿' : every(PERMANENT_DELETE) ? '永久刪除' : '刪除',
+    canJunk: none(NO_JUNK),
     canMarkReadToggle: folder !== 'drafts',
     canStar: folder !== 'drafts'
   }
+}
+
+/** Folders of a summary's targeted messages (emailFolders if present). */
+export function summaryFolders(t: ThreadSummary): string[] {
+  return t.emailFolders && t.emailFolders.length === t.emailIds.length && t.emailFolders.length > 0
+    ? t.emailFolders
+    : [t.latestFolder || 'inbox']
 }
 
 const MOVE_DESTINATIONS: Partial<Record<BulkAction, string>> = {
@@ -499,10 +526,17 @@ export function undoGroups(
   for (const id of threadIds) {
     const summary = byId.get(id)
     if (!summary) continue
-    const folder = summary.latestFolder || 'inbox'
-    const list = groups.get(folder) ?? []
-    list.push(...summary.emailIds)
-    groups.set(folder, list)
+    // Per-message origin folder (emailFolders parallel to emailIds);
+    // threads spanning folders restore each message to its own.
+    summary.emailIds.forEach((emailId, idx) => {
+      const folder =
+        summary.emailFolders && summary.emailFolders.length === summary.emailIds.length
+          ? summary.emailFolders[idx] || summary.latestFolder || 'inbox'
+          : summary.latestFolder || 'inbox'
+      const list = groups.get(folder) ?? []
+      list.push(emailId)
+      groups.set(folder, list)
+    })
   }
   return [...groups.entries()].map(([folder, emailIds]) => ({ folder, emailIds }))
 }

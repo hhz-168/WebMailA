@@ -75,6 +75,10 @@ export interface Email {
   threadId: string
   folder: string
   from: Contact
+  /** All From mailboxes (multi-From mail). */
+  fromAll?: Contact[]
+  /** Reply-To mailboxes; replies go here instead of From. */
+  replyTo?: Contact[]
   to: Contact[]
   cc: Contact[]
   bcc: Contact[]
@@ -146,6 +150,8 @@ export interface ThreadSummary {
   cover: string | null
   category: string
   emailIds: string[]
+  /** Folder per emailIds entry (parallel), for capability/undo. */
+  emailFolders?: string[]
   draft: boolean
   unread: boolean
 }
@@ -259,6 +265,8 @@ export interface SettingsPublic {
   microsoftAccessTokenExpiresAt: number
   microsoftNeedsRelogin: boolean
   credentialReady: boolean
+  vaultPath?: string
+  storageBytes?: number
 }
 
 export interface SettingsUpdate {
@@ -337,6 +345,7 @@ export interface FolderSyncReport {
   errors: string[]
   incremental: boolean
   lastUid: number
+  backfilled?: number
 }
 
 export interface SyncReport {
@@ -352,6 +361,8 @@ export interface SyncReport {
   flagsChanged?: number
   labelSyncSupported?: boolean | null
   folders: FolderSyncReport[]
+  /** Older mail backfilled after syncLimit was raised. */
+  backfilled?: number
 }
 
 /** Startup data-aging scan: orphan/missing vault files, backup load. */
@@ -385,6 +396,8 @@ export interface BulkResult {
   deleted: string[]
   serverMoved?: number
   errors?: string[]
+  /** Server-sync (IMAP) failures, separate from local errors. */
+  syncErrors?: string[]
   /** Move-to-folder: target was unsynced and has been added + synced. */
   addedToSync?: boolean
   targetPath?: string | null

@@ -232,6 +232,8 @@ impl SeedCtx {
             thread_id: spec.thread.to_string(),
             folder: spec.folder.to_string(),
             from: spec.from,
+            from_all: vec![],
+            reply_to: vec![],
             to: spec.to,
             cc: spec.cc,
             bcc: vec![],

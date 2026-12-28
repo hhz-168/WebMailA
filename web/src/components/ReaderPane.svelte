@@ -64,6 +64,7 @@
     saveSafeImageSenders
   } from '@/lib/remoteImages.svelte'
   import { modalTrap } from '@/lib/modal'
+  import { confirmDialog } from '@/lib/confirm.svelte'
 
   interface Props {
     thread: ThreadDetail | null
@@ -136,7 +137,9 @@
   const messages = $derived(thread?.messages ?? [])
   const latest = $derived(messages.length > 0 ? messages[messages.length - 1] : null)
   const latestFolder = $derived(latest?.folder ?? summary?.latestFolder ?? 'inbox')
-  const qa = $derived(threadQuickActions(latestFolder))
+  const qa = $derived(
+    threadQuickActions(messages.length > 0 ? messages.map((m) => m.folder) : latestFolder)
+  )
   const busyTitle = '上一項操作處理中，請稍候'
   const participants = $derived(summary?.participants ?? [])
   const olderMessages = $derived(messages.slice(0, -1))
@@ -286,6 +289,37 @@
   // Plain-text mail has no HTML part and always shows Markdown.
   const readerView = $derived(readerViewState.view)
   let htmlById = $state<Record<string, string>>({})
+  // Cap cached HTML bodies (each can be ~2MB): keep the 8 most
+  // recent; older messages refetch on reopen.
+  const HTML_CACHE_MAX = 8
+  let htmlCacheOrder: string[] = []
+  function cacheHtml(id: string, html: string) {
+    htmlCacheOrder = [...htmlCacheOrder.filter((x) => x !== id), id]
+    const next = { ...htmlById, [id]: html }
+    while (htmlCacheOrder.length > HTML_CACHE_MAX) {
+      const evict = htmlCacheOrder.shift()
+      if (evict && evict !== id) delete next[evict]
+    }
+    htmlById = next
+  }
+  // Memoized srcdoc: rebuilding the sanitized document on every
+  // re-render (scroll, selection) is wasted DOM parsing.
+  const srcdocCache = new Map<string, string>()
+  function htmlSrcdoc(msg: Email): string {
+    const html = htmlById[msg.id] ?? ''
+    const load = remoteDecision(msg).load
+    const key = `${msg.id}|${load}|${html.length}|${msg.attachments.map((a) => a.id).join(',')}`
+    const hit = srcdocCache.get(key)
+    if (hit) return hit
+    const built = buildHtmlSrcdoc(html, {
+      emailId: msg.id,
+      attachments: msg.attachments,
+      loadRemoteImages: load
+    })
+    if (srcdocCache.size > 16) srcdocCache.clear()
+    srcdocCache.set(key, built)
+    return built
+  }
   let bodyOverrideById = $state<Record<string, string>>({})
   let htmlLoadingId = $state<string | null>(null)
   let htmlErrorById = $state<Record<string, string>>({})
@@ -301,7 +335,8 @@
       safeSenders: remoteImageState.safeSenders,
       fromEmail: msg.from.email,
       folder: msg.folder,
-      shownOnce: shownOnceIds.has(msg.id)
+      shownOnce: shownOnceIds.has(msg.id),
+      authFailed: authHasFail(msg.auth)
     })
   }
 
@@ -319,6 +354,16 @@
   async function trustSenderImages(msg: Email) {
     const entry = normalizeSafeImageSender(msg.from.email)
     if (!entry || trustingSenderId) return
+    if (authHasFail(msg.auth)) {
+      const ok = await confirmDialog({
+        title: '寄件人驗證失敗',
+        message:
+          '這封信的 DKIM/SPF/DMARC 驗證有失敗紀錄，寄件人地址可能被冒用。仍要把此地址加入安全寄件人、之後自動載入其遠端圖片嗎？',
+        confirmLabel: '仍要信任',
+        danger: true
+      })
+      if (!ok) return
+    }
     trustingSenderId = msg.id
     try {
       await ensureRemoteImageSettings()
@@ -360,7 +405,7 @@
     htmlErrorById = { ...htmlErrorById, [email.id]: '' }
     try {
       const result = await api.emailHtml(email.id)
-      htmlById = { ...htmlById, [email.id]: result.html }
+      cacheHtml(email.id, result.html)
       // Backfill re-converts the Markdown body too; show it at once.
       if (result.bodyMd && result.bodyMd !== email.bodyMd) {
         bodyOverrideById = { ...bodyOverrideById, [email.id]: result.bodyMd }
@@ -1095,6 +1140,7 @@
                       <span>
                         已封鎖 {remoteCountFor(msg)} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。
                         {#if remoteDecision(msg).reason === 'junk'}垃圾郵件中的圖片不會自動載入。{/if}
+                        {#if remoteDecision(msg).reason === 'auth-fail'}此信寄件人驗證（DKIM/SPF/DMARC）有失敗紀錄，安全寄件人自動載入已停用，請確認寄件人真偽。{/if}
                       </span>
                       <button type="button" onclick={() => showRemoteOnce(msg)}>顯示圖片</button>
                       {#if msg.folder !== 'junk'}
@@ -1121,11 +1167,7 @@
                         class="html-view-frame"
                         title="原始 HTML 郵件內容"
                         sandbox="allow-popups allow-popups-to-escape-sandbox"
-                        srcdoc={buildHtmlSrcdoc(htmlById[msg.id], {
-                          emailId: msg.id,
-                          attachments: msg.attachments,
-                          loadRemoteImages: remoteDecision(msg).load
-                        })}
+                        srcdoc={htmlSrcdoc(msg)}
                       ></iframe>
                     {/if}
                   {:else}

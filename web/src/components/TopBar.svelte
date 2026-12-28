@@ -20,6 +20,7 @@
     syncUi?: SyncUi
     onOpenPalette: () => void
     onOpenSidebar: () => void
+    sidebarExpanded?: boolean
     onOpenSettings: () => void
     onSearchFocus?: () => void
     onOpenNotification: (notification: AppNotification) => void
@@ -33,6 +34,7 @@
     syncUi = { kind: 'local', label: 'Markdown 已同步', detail: '' },
     onOpenPalette,
     onOpenSidebar,
+    sidebarExpanded = false,
     onOpenSettings,
     onOpenNotification
   }: Props = $props()
@@ -117,7 +119,13 @@
 
 <header class="topbar">
   <div class="topbar-left">
-    <button class="icon-btn topbar-menu" onclick={onOpenSidebar} aria-label="折疊或展開左欄" title="折疊／展開左欄">
+    <button
+      class="icon-btn topbar-menu"
+      onclick={onOpenSidebar}
+      aria-label="折疊或展開左欄"
+      aria-expanded={sidebarExpanded}
+      title="折疊／展開左欄"
+    >
       <Menu size={20} />
     </button>
     <div class="brand" title="WebMailA — Markdown 郵件客戶端">

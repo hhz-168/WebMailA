@@ -891,14 +891,27 @@ impl crate::oauth::TokenPersister for Store {
         client_id: &str,
         tokens: &crate::oauth::OAuthTokens,
         needs_relogin: bool,
-    ) {
+    ) -> Result<(), String> {
         let _settings_guard = self.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.settings();
         if !next.is_microsoft_oauth()
             || !next.email.trim().eq_ignore_ascii_case(email.trim())
             || next.microsoft_client_id.trim() != client_id.trim()
         {
-            return;
+            // Account switched underneath the refresh: dropping is
+            // correct and not an error.
+            return Ok(());
+        }
+        // Disconnect guard: after 解除授權 the stored refresh token is
+        // empty. An in-flight refresh that started before disconnect
+        // must not resurrect the grant the user just removed. (The
+        // interactive-login path writes via save_microsoft_login, not
+        // here, so a legitimately empty store never needs this write.)
+        if !needs_relogin
+            && next.microsoft_refresh_token.is_empty()
+            && !tokens.refresh_token.is_empty()
+        {
+            return Ok(());
         }
         let presence_changed = next.microsoft_refresh_token.is_empty()
             != tokens.refresh_token.is_empty()
@@ -915,10 +928,28 @@ impl crate::oauth::TokenPersister for Store {
         next.microsoft_needs_relogin = needs_relogin;
         // Pure rotation does not bump versions (no watcher respawn);
         // losing/gaining the grant does, so IDLE stops/starts.
-        if let Err(err) = self.persist_settings_inner(&next, presence_changed) {
-            eprintln!("[webmaila] 警告：Microsoft token 輪替寫入 settings.json 失敗：{err}");
+        self.persist_settings_inner(&next, presence_changed)
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Total size of a directory tree (settings 資料 page). Best-effort:
+/// unreadable entries are skipped, never an error.
+fn dir_size_bytes(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
         }
     }
+    total
 }
 
 /// Load `settings.json`. A missing file means first run (defaults). A file
@@ -988,6 +1019,22 @@ fn load_settings_file(path: &Path) -> Result<AccountSettings, StoreError> {
             if undecryptable {
                 settings.clear_microsoft_tokens();
                 settings.microsoft_needs_relogin = true;
+            }
+            // Password is DPAPI-protected at rest on Windows (plain
+            // legacy values pass through unprotect unchanged). An
+            // undecryptable blob (copied from another user/machine)
+            // clears the password instead of bricking startup; the
+            // user re-enters it in settings.
+            if !settings.password.is_empty() {
+                match crate::oauth::unprotect_secret(&settings.password) {
+                    Ok(plain) => settings.password = plain,
+                    Err(err) => {
+                        eprintln!(
+                            "[webmaila] 警告：信箱密碼無法解密（{err}），已清除，請到設定重新輸入密碼"
+                        );
+                        settings.password.clear();
+                    }
+                }
             }
             settings
         })
@@ -1221,6 +1268,8 @@ fn parse_vault_markdown(path: &Path, text: &str) -> Option<Email> {
         from: json_string("from")
             .map(|s| parse_formatted_contact(&s))
             .unwrap_or_else(|| Contact::new("未知寄件人", "unknown@localhost")),
+        from_all: json_contacts("from_all"),
+        reply_to: json_contacts("reply_to"),
         to: json_contacts("to"),
         cc: json_contacts("cc"),
         bcc: json_contacts("bcc"),
@@ -2135,6 +2184,19 @@ impl Store {
         })
     }
 
+    /// Oldest IMAP UID held locally for a server folder (legacy
+    /// sync-state without oldest_uid derives its window edge here).
+    pub fn oldest_local_uid(&self, folder: &str) -> Option<u32> {
+        let state = self.state.read().unwrap();
+        state
+            .emails
+            .iter()
+            .flat_map(|e| e.imap_locations.iter())
+            .filter(|loc| crate::model::folder_names_equal(&loc.folder, folder))
+            .filter_map(|loc| loc.uid)
+            .min()
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -2164,7 +2226,17 @@ impl Store {
     }
 
     pub fn public_settings(&self) -> PublicSettings {
-        PublicSettings::from(&*self.settings.read().unwrap())
+        let mut public = PublicSettings::from(&*self.settings.read().unwrap());
+        public.vault_path = self.vault_dir.display().to_string();
+        public.storage_bytes = dir_size_bytes(&self.data_dir);
+        public
+    }
+
+    fn public_from(&self, settings: &AccountSettings) -> PublicSettings {
+        let mut public = PublicSettings::from(settings);
+        public.vault_path = self.vault_dir.display().to_string();
+        public.storage_bytes = dir_size_bytes(&self.data_dir);
+        public
     }
 
     pub fn account_contact(&self) -> Contact {
@@ -2208,7 +2280,7 @@ impl Store {
             }
         }
         self.persist_settings(&next)?;
-        Ok(PublicSettings::from(&next))
+        Ok(self.public_from(&next))
     }
 
     fn persist_settings(&self, next: &AccountSettings) -> Result<(), StoreError> {
@@ -2230,6 +2302,10 @@ impl Store {
         // platforms tokens are plain text like the password, so treat
         // settings.json copies as secrets.
         let mut at_rest = next.clone();
+        // Mail password gets the same at-rest protection as OAuth
+        // tokens (DPAPI on Windows; plain on other platforms where
+        // settings.json is chmod 600 — the UI says so explicitly).
+        at_rest.password = crate::oauth::protect_secret(&at_rest.password);
         at_rest.microsoft_refresh_token =
             crate::oauth::protect_secret(&at_rest.microsoft_refresh_token);
         at_rest.microsoft_access_token =
@@ -2270,7 +2346,7 @@ impl Store {
         next = next.normalized();
         next.validate().map_err(StoreError::Invalid)?;
         self.persist_settings(&next)?;
-        Ok(PublicSettings::from(&next))
+        Ok(self.public_from(&next))
     }
 
     /// Clear stored Microsoft tokens (disconnect). Local only: Microsoft
@@ -2283,7 +2359,7 @@ impl Store {
         next.clear_microsoft_tokens();
         next.microsoft_needs_relogin = false;
         self.persist_settings(&next)?;
-        Ok(PublicSettings::from(&next))
+        Ok(self.public_from(&next))
     }
 
     /// Add a server folder (wire name) to the sync checklist. Returns true
@@ -3039,7 +3115,7 @@ impl Store {
         }
         for candidate in candidates {
             if let Some(body) = &candidate.body {
-                if candidate.remaining.iter().all(|t| contains_ci(body, t)) {
+                if candidate.remaining.iter().all(|t| body_contains(body, t)) {
                     hits.insert(candidate.pos);
                 }
             }
@@ -3178,6 +3254,12 @@ impl Store {
         let mut email_ids: Vec<String> = matching.iter().map(|e| e.id.clone()).collect();
         email_ids.sort();
         email_ids.dedup();
+        let folder_by_id: std::collections::HashMap<&str, &str> =
+            matching.iter().map(|e| (e.id.as_str(), e.folder.as_str())).collect();
+        let email_folders: Vec<String> = email_ids
+            .iter()
+            .map(|id| folder_by_id.get(id.as_str()).copied().unwrap_or("inbox").to_string())
+            .collect();
         ThreadSummary {
             id: group.thread_id.to_string(),
             subject,
@@ -3199,6 +3281,7 @@ impl Store {
             cover: group.cover.clone(),
             category: display.category.clone(),
             email_ids,
+            email_folders,
             draft: display.folder == "drafts",
             unread: group.unread,
         }
@@ -3652,6 +3735,8 @@ impl Store {
             thread_id: source.thread_id.clone(),
             folder: "sent".to_string(),
             from: self.account_contact(),
+            from_all: vec![],
+            reply_to: vec![],
             to: vec![Contact::new(strip_header_controls(&organizer.name), organizer.email.trim().to_string())],
             cc: vec![],
             bcc: vec![],
@@ -3709,6 +3794,16 @@ impl Store {
             return Err(StoreError::Invalid(format!(
                 "批次操作一次最多 {MAX_BULK_IDS} 封"
             )));
+        }
+        // Drafts claimed by an in-flight send are frozen: bulk
+        // delete/move/flag on them would race finalize_send.
+        {
+            let claimed = self.claimed_drafts.lock().unwrap_or_else(|e| e.into_inner());
+            if req.ids.iter().any(|id| claimed.contains(id)) {
+                return Err(StoreError::Conflict(
+                    "選取的郵件包含正在寄送的草稿，請等寄送完成後再操作".to_string(),
+                ));
+            }
         }
         let ids: HashSet<&str> = req.ids.iter().map(|s| s.as_str()).collect();
         let mut state = self.state.write().unwrap();
@@ -3978,6 +4073,42 @@ impl Store {
         Ok(info)
     }
 
+    /// Stage a copy of an existing mail attachment as a compose
+    /// upload (general forward carries attachments as removable
+    /// staged copies; the original mail is never mutated). Zero-byte
+    /// attachments stage too (store_upload rejects empty uploads).
+    pub fn stage_attachment(
+        &self,
+        email_id: &str,
+        attachment_id: &str,
+    ) -> Result<UploadInfo, StoreError> {
+        let (_email, attachment, path) = self.attachment(email_id, attachment_id)?;
+        let bytes = fs::read(&path)?;
+        const MAX_UPLOAD: usize = 40 * 1024 * 1024;
+        if bytes.len() > MAX_UPLOAD {
+            return Err(StoreError::Invalid(format!(
+                "附件「{}」超過 40MB 上限，無法轉寄",
+                attachment.name
+            )));
+        }
+        let id = format!("up-{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let dir = self.uploads_dir();
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(self.upload_meta_dir())?;
+        let target = dir.join(format!("{}.{}", id, attachment_file_ext(&attachment.name)));
+        write_atomic(&target, &bytes)?;
+        let info = UploadInfo {
+            id,
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
+            size: bytes.len() as u64,
+            kind: attachment.kind.clone(),
+            office: attachment.office,
+        };
+        write_atomic(&self.upload_record_path(&info.id), &serde_json::to_vec_pretty(&info)?)?;
+        Ok(info)
+    }
+
     /// Resolve a staged upload's metadata and file path.
     pub fn upload(&self, id: &str) -> Result<(UploadInfo, PathBuf), StoreError> {
         if !Self::valid_upload_id(id) {
@@ -4196,7 +4327,38 @@ impl Store {
         Ok(out)
     }
 
+    fn draft_claimed(&self, id: &str) -> bool {
+        self.claimed_drafts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
     pub fn save_draft(&self, req: DraftRequest) -> Result<Email, StoreError> {
+        // A draft claimed by an in-flight send must not be edited
+        // underneath it (the send would finalize the old content and
+        // then delete the edited draft). Unknown ids must not silently
+        // create a new draft either: the caller's draft was already
+        // sent/deleted, and resurrecting it duplicates mail.
+        if let Some(id) = req.id.as_deref().filter(|id| !id.is_empty()) {
+            if self.draft_claimed(id) {
+                return Err(StoreError::Conflict(
+                    "草稿正在寄送中，無法同時儲存編輯；請等寄送完成後再試".to_string(),
+                ));
+            }
+            let exists = self
+                .state
+                .read()
+                .unwrap()
+                .emails
+                .iter()
+                .any(|e| e.id == id && e.folder == "drafts");
+            if !exists {
+                return Err(StoreError::Conflict(
+                    "草稿已不存在（可能已寄出或被刪除），未建立新草稿".to_string(),
+                ));
+            }
+        }
         let mut state = self.state.write().unwrap();
         let snapshot = state.clone();
         let result = (|| -> Result<_, StoreError> {
@@ -4234,6 +4396,8 @@ impl Store {
             thread_id,
             folder: "drafts".to_string(),
             from: self.account_contact(),
+            from_all: vec![],
+            reply_to: vec![],
             to,
             cc,
             bcc,
@@ -4472,6 +4636,8 @@ impl Store {
             thread_id,
             folder: "sent".to_string(),
             from: account,
+            from_all: vec![],
+            reply_to: vec![],
             to,
             cc,
             bcc,
@@ -4557,6 +4723,8 @@ impl Store {
             thread_id: new_id("t"),
             folder: "sent".to_string(),
             from: self.account_contact(),
+            from_all: vec![],
+            reply_to: vec![],
             to,
             cc,
             bcc: vec![],
@@ -5638,12 +5806,58 @@ impl Store {
                     existing.account_key = msg.account_key.clone();
                     touched = true;
                 }
+                if existing.reply_to.is_empty() && !msg.reply_to.is_empty() {
+                    existing.reply_to = msg.reply_to.clone();
+                    touched = true;
+                }
+                if existing.from_all.len() < msg.from_all.len() {
+                    existing.from_all = msg.from_all.clone();
+                    touched = true;
+                }
                 if existing.calendar.is_none() && msg.calendar.is_some() {
                     existing.calendar = msg.calendar.clone();
                     touched = true;
                 }
                 if existing.auth.is_none() && msg.auth.is_some() {
                     existing.auth = msg.auth.clone();
+                    touched = true;
+                }
+                // Sent-copy merge: the locally finalized Sent mail may
+                // lack attachments the server copy has (e.g. sent from
+                // another client, or finalize raced the upload). Backfill
+                // any incoming attachment not already present (name+size)
+                // instead of keeping a permanently incomplete copy.
+                for (idx, incoming_att) in msg.attachments.iter().enumerate() {
+                    let present = existing.attachments.iter().any(|a| {
+                        a.name == incoming_att.name
+                            && a.size == incoming_att.bytes.len() as u64
+                    });
+                    if present {
+                        continue;
+                    }
+                    let att_id = format!(
+                        "att-{}",
+                        short_hash(&format!("{}:{}:{}", existing.id, idx, incoming_att.name))
+                    );
+                    if existing.attachments.iter().any(|a| a.id == att_id) {
+                        continue;
+                    }
+                    let (kind, office) = attachment_kind(&incoming_att.mime, &incoming_att.name);
+                    let attachment = Attachment {
+                        id: att_id,
+                        name: incoming_att.name.clone(),
+                        mime: incoming_att.mime.clone(),
+                        size: incoming_att.bytes.len() as u64,
+                        kind,
+                        office,
+                        content_id: incoming_att.content_id.clone(),
+                    };
+                    let path = self.attachment_path(existing, &attachment);
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    write_atomic(&path, &incoming_att.bytes)?;
+                    existing.attachments.push(attachment);
                     touched = true;
                 }
                 // Re-import of a known message (another folder, or
@@ -5731,6 +5945,8 @@ impl Store {
                 thread_id,
                 folder: msg.local_folder.clone(),
                 from,
+                from_all: msg.from_all.clone(),
+                reply_to: msg.reply_to.clone(),
                 to: msg.to.clone(),
                 cc: msg.cc.clone(),
                 bcc: vec![],
@@ -6639,39 +6855,120 @@ struct ParsedSearch {
     unknown_operator: bool,
 }
 
-/// Case-insensitive substring check without allocating. `needle` is already
-/// lowercased by the search parser; non-ASCII needles compare directly
-/// (lowercasing them is a no-op for the scripts mail search usually sees,
-/// and ASCII letters inside the haystack still match via the byte scan
-/// when the needle itself is ASCII).
+/// Search normalization: full-width ASCII (Ａ-Ｚ ａ-ｚ ０-９ ： etc.)
+/// folds to half-width, ideographic space to space, and case folds
+/// with full Unicode lowercasing (É→é, İ handled by char::to_lowercase)
+/// instead of ASCII-only. Applied to both query tokens and haystacks.
+fn normalize_search_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let ch = match ch {
+            '\u{3000}' => ' ',
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+            other => other,
+        };
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
+/// Strip Markdown markup so body search matches the words the reader
+/// sees: `[text](url)` → text, `![alt](url)` → alt, emphasis/code
+/// markers, heading/quote/table punctuation removed.
+fn strip_md_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Image/link: keep the label, drop ](url).
+        if ch == '[' || (ch == '!' && chars.get(i + 1) == Some(&'[')) {
+            let label_start = if ch == '!' { i + 2 } else { i + 1 };
+            if let Some(close) = chars[label_start..].iter().position(|c| *c == ']') {
+                let label_end = label_start + close;
+                if chars.get(label_end + 1) == Some(&'(') {
+                    if let Some(paren) = chars[label_end + 2..].iter().position(|c| *c == ')') {
+                        out.extend(&chars[label_start..label_end]);
+                        i = label_end + 2 + paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match ch {
+            '*' | '_' | '`' | '~' | '#' | '>' | '|' => out.push(' '),
+            '<' => {
+                // HTML tag in the .md: drop through '>'.
+                if let Some(close) = chars[i..].iter().position(|c| *c == '>') {
+                    if close <= 200 {
+                        out.push(' ');
+                        i += close + 1;
+                        continue;
+                    }
+                }
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Normalized substring check. `needle` is already normalized by the
+/// search parser; the haystack is normalized here (metadata fields
+/// are short; body search pre-strips markup via `body_contains`).
 fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    if !needle_lower.is_ascii() {
-        return haystack.contains(needle_lower);
-    }
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    if needle.len() > hay.len() {
-        return false;
-    }
-    // Exact-case fast path uses std's optimized substring search.
     if haystack.contains(needle_lower) {
         return true;
     }
-    let first = needle[0];
-    let last_start = hay.len() - needle.len();
-    let mut i = 0;
-    while i <= last_start {
-        if hay[i].eq_ignore_ascii_case(&first)
-            && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
-        {
-            return true;
-        }
-        i += 1;
+    normalize_search_text(haystack).contains(needle_lower)
+}
+
+/// Body term check against markup-stripped, normalized text, so
+/// searching `重要` finds `**重要**` and `點我` finds `[點我](url)`.
+fn body_contains(body: &str, needle_normalized: &str) -> bool {
+    if needle_normalized.is_empty() {
+        return true;
     }
-    false
+    normalize_search_text(&strip_md_markup(body)).contains(needle_normalized)
+}
+
+/// Split a query into tokens honoring quoted phrases: `"foo bar"`,
+/// `“foo bar”` and `「foo bar」` stay one term (quotes stripped).
+fn search_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(close) => {
+                if ch == close {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' => quote = Some('"'),
+                '“' => quote = Some('”'),
+                '「' => quote = Some('」'),
+                c if c.is_whitespace() || c == '\u{3000}' => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            },
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 impl ParsedSearch {
@@ -6690,8 +6987,8 @@ impl ParsedSearch {
             attachment: false,
             unknown_operator: false,
         };
-        for token in raw.split_whitespace() {
-            let lower = token.to_lowercase();
+        for token in search_tokens(raw) {
+            let lower = normalize_search_text(&token);
             if lower == "is:unread" || lower == "is:未讀" {
                 parsed.unread = true;
             } else if lower == "is:read" || lower == "is:已讀" {
@@ -6812,7 +7109,7 @@ impl ParsedSearch {
                     || defs
                         .iter()
                         .find(|d| &d.id == l)
-                        .map(|d| d.name.to_lowercase() == *label)
+                        .map(|d| normalize_search_text(&d.name) == *label)
                         .unwrap_or(false)
             });
             if !hit {
@@ -7706,6 +8003,8 @@ mod tests {
             folder: folder.to_string(),
             local_folder: local.to_string(),
             from: Contact::new("Alice", "alice@example.com"),
+            from_all: vec![],
+            reply_to: vec![],
             to: vec![Contact::new("Ming", "ming@example.com")],
             cc: vec![],
             subject: "多資料夾測試".to_string(),
@@ -8554,6 +8853,25 @@ mod tests {
             assert!(Store::open(dir.path(), None, true).is_err(), "{file}");
             assert!(!dir.path().join("index.json").exists(), "{file} seeded demo");
         }
+    }
+
+    #[test]
+    fn search_normalization_fullwidth_case_phrase_and_md_markup() {
+        // Full-width query + full-width colon operator.
+        let parsed = ParsedSearch::parse("ｆｒｏｍ：ＭＡＹＡ Ｈｅｌｌｏ");
+        assert_eq!(parsed.from, vec!["maya".to_string()]);
+        assert_eq!(parsed.terms, vec!["hello".to_string()]);
+        assert!(!parsed.unknown_operator);
+        // Non-ASCII case folding.
+        assert!(contains_ci("Café Über", &normalize_search_text("CAFÉ ÜBER")));
+        assert!(contains_ci("Ｈｅｌｌｏ　Ｗｏｒｌｄ", "hello world"));
+        // Quoted phrases stay one term (ASCII + full-width quotes).
+        let parsed = ParsedSearch::parse("\"quarterly report\" 「年度 預算」");
+        assert_eq!(parsed.terms, vec!["quarterly report".to_string(), "年度 預算".to_string()]);
+        // Markdown markup does not block body hits.
+        assert!(body_contains("這是 **重要** 通知 [點我](https://x.example) `code`", "重要"));
+        assert!(body_contains("這是 **重要** 通知 [點我](https://x.example)", "點我"));
+        assert!(!body_contains("[點我](https://x.example)", "x.example"));
     }
 
     #[test]

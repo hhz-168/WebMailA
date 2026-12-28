@@ -53,6 +53,8 @@ pub struct IncomingMessage {
     /// Local view id that server folder maps to (inbox/sent/.../imap:<name>).
     pub local_folder: String,
     pub from: Contact,
+    pub from_all: Vec<Contact>,
+    pub reply_to: Vec<Contact>,
     pub to: Vec<Contact>,
     pub cc: Vec<Contact>,
     pub subject: String,
@@ -133,6 +135,10 @@ pub struct FolderSyncReport {
     pub incremental: bool,
     /// Highest IMAP UID now covered by the saved sync state (0 when unknown).
     pub last_uid: u32,
+    /// Older messages backfilled this run because syncLimit was raised
+    /// beyond the previously covered window.
+    #[serde(default)]
+    pub backfilled: usize,
 }
 
 /// Aggregate report for a multi-folder sync. The flat fields are totals
@@ -157,6 +163,9 @@ pub struct SyncReport {
     pub label_sync_supported: Option<bool>,
     #[serde(default)]
     pub folders: Vec<FolderSyncReport>,
+    /// Total older messages backfilled after a syncLimit raise.
+    #[serde(default)]
+    pub backfilled: usize,
 }
 
 impl SyncReport {
@@ -177,6 +186,7 @@ impl SyncReport {
             last_uid: folders.iter().map(|f| f.last_uid).max().unwrap_or(0),
             flags_changed: folders.iter().map(|f| f.flags_changed).sum(),
             label_sync_supported: None,
+            backfilled: folders.iter().map(|f| f.backfilled).sum(),
             folders,
         };
         if report.folder.is_empty() {
@@ -243,13 +253,43 @@ fn connect_imap_with_timeout(
     settings: &AccountSettings,
     read_timeout: Duration,
 ) -> Result<imap::Session<imap::Connection>, String> {
+    // OAuth auth rejection (token revoked/rotated server-side while our
+    // cache still calls it fresh): invalidate the rejected token,
+    // force one refresh, and retry the login exactly once. Password
+    // mode never retries (a wrong password stays wrong and repeated
+    // attempts can lock the account).
+    match connect_imap_once(settings, read_timeout) {
+        Ok(session) => Ok(session),
+        Err(err) if settings.is_microsoft_oauth() && err.auth_rejected => {
+            if let Some(token) = &err.rejected_token {
+                crate::oauth::invalidate_access_token(token);
+            }
+            connect_imap_once(settings, read_timeout).map_err(|e| e.message)
+        }
+        Err(err) => Err(err.message),
+    }
+}
+
+struct ImapConnectError {
+    message: String,
+    /// The server refused the credentials (tagged NO/BAD on LOGIN or
+    /// AUTHENTICATE), as opposed to a transport failure.
+    auth_rejected: bool,
+    rejected_token: Option<String>,
+}
+
+fn connect_imap_once(
+    settings: &AccountSettings,
+    read_timeout: Duration,
+) -> Result<imap::Session<imap::Connection>, ImapConnectError> {
+    let plain = |message: String| ImapConnectError { message, auth_rejected: false, rejected_token: None };
     let host = settings.imap_host.trim();
     if host.is_empty() {
-        return Err("尚未填寫 IMAP 伺服器".to_string());
+        return Err(plain("尚未填寫 IMAP 伺服器".to_string()));
     }
     let username = settings.login_username();
     if username.is_empty() {
-        return Err("尚未填寫帳號電子郵件".to_string());
+        return Err(plain("尚未填寫帳號電子郵件".to_string()));
     }
     let mode = match settings.imap_security.as_str() {
         "starttls" => ConnectionMode::StartTls,
@@ -266,10 +306,10 @@ fn connect_imap_with_timeout(
         .mode(mode)
         .tls_kind(TlsKind::Rust)
         .connect()
-        .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
+        .map_err(|e| plain(format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port)))?;
     let stream = client
         .into_inner()
-        .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
+        .map_err(|e| plain(format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port)))?;
     let mut stream = TimeoutStream {
         inner: stream,
         default_timeout: read_timeout,
@@ -277,25 +317,39 @@ fn connect_imap_with_timeout(
     use imap::extensions::idle::SetReadTimeout as _;
     stream
         .set_read_timeout(Some(read_timeout))
-        .map_err(|e| format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port))?;
+        .map_err(|e| plain(format!("無法連線到 IMAP {host}:{}（{e}）。{IMAP_TIMEOUT_NOTE}", settings.imap_port)))?;
     let client = imap::Client::new(Box::new(stream) as imap::Connection);
-    if settings.is_microsoft_oauth() {
+    let mut session = if settings.is_microsoft_oauth() {
         // Personal Hotmail/Outlook.com: XOAUTH2 only. The access token
         // is resolved centrally (cache + single-flight refresh +
         // rotation persistence); refresh failure already carries the
         // "sign in with Microsoft again" message.
-        let access_token = crate::oauth::ensure_access_token(settings)?;
+        let access_token = crate::oauth::ensure_access_token(settings).map_err(plain)?;
         let authenticator = crate::oauth::Xoauth2Authenticator::new(&username, &access_token);
-        client.authenticate("XOAUTH2", &authenticator).map_err(|(e, _)| {
-            format!(
+        client.authenticate("XOAUTH2", &authenticator).map_err(|(e, _)| ImapConnectError {
+            message: format!(
                 "IMAP Microsoft OAuth2 登入失敗（{username}）：{e}。請確認 Outlook.com 已開啟 IMAP 存取，且授權未被撤銷；若持續失敗，請重新使用 Microsoft 帳號登入"
-            )
-        })
+            ),
+            auth_rejected: matches!(e, imap::Error::No(_) | imap::Error::Bad(_)),
+            rejected_token: Some(access_token.clone()),
+        })?
     } else {
         client
             .login(&username, &settings.password)
-            .map_err(|(e, _)| format!("IMAP 登入失敗（{username}）：{e}。{IMAP_TIMEOUT_NOTE}"))
-    }
+            .map_err(|(e, _)| plain(format!("IMAP 登入失敗（{username}）：{e}。{IMAP_TIMEOUT_NOTE}")))?
+    };
+    send_imap_id(&mut session);
+    Ok(session)
+}
+
+/// RFC 2971 ID command after login. NetEase (163/126) servers reject
+/// or flag clients that never identify themselves ("Unsafe Login");
+/// QQ and others accept it too. Best-effort: servers without ID
+/// support answer BAD, which must not fail an otherwise good login.
+fn send_imap_id(session: &mut imap::Session<imap::Connection>) {
+    let _ = session.run_command_and_check_ok(
+        "ID (\"name\" \"WebMailA\" \"version\" \"0.1.0\" \"vendor\" \"WebMailA\")",
+    );
 }
 
 /// Connect and log into the configured IMAP server, reporting mailbox size.
@@ -543,12 +597,12 @@ pub fn guess_special_use(name: &str, delimiter: Option<&str>) -> Option<&'static
     };
     let leaf = decode_modified_utf7(leaf).trim().to_ascii_lowercase();
     match leaf.as_str() {
-        "sent" | "sent items" | "sent mail" | "sent messages" | "已寄出" | "寄件備份" => Some("sent"),
-        "drafts" | "draft" | "草稿" => Some("drafts"),
-        "trash" | "deleted" | "deleted items" | "deleted messages" | "垃圾桶" | "已刪除" => {
+        "sent" | "sent items" | "sent mail" | "sent messages" | "已寄出" | "寄件備份" | "已傳送郵件" | "已傳送的郵件" => Some("sent"),
+        "drafts" | "draft" | "草稿" | "草稿匣" => Some("drafts"),
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "deleted mail" | "垃圾桶" | "已刪除" | "已刪除的郵件" | "已刪除郵件" => {
             Some("trash")
         }
-        "junk" | "junk mail" | "spam" | "垃圾郵件" => Some("junk"),
+        "junk" | "junk mail" | "junk email" | "junk e-mail" | "spam" | "垃圾郵件" | "垃圾郵件匣" => Some("junk"),
         "archive" | "archives" | "封存" => Some("archive"),
         "all mail" | "all" => Some("all"),
         "flagged" | "starred" | "important" => Some("flagged"),
@@ -742,6 +796,56 @@ struct FolderSyncState {
     /// a fetch covers the whole folder. See `reconcile_allowed`.
     #[serde(default)]
     reconcile_deferred: bool,
+    /// Oldest UID covered by the local window (the syncLimit window's
+    /// lower edge). Raising syncLimit backfills below this, in batches.
+    /// `None` = legacy state; derived from local locations on first use.
+    #[serde(default)]
+    oldest_uid: Option<u32>,
+}
+
+/// Max older messages fetched per folder per sync when backfilling
+/// after a syncLimit raise; the rest continue on later syncs.
+const BACKFILL_BATCH: usize = 200;
+
+/// Plan one backfill batch: UIDs below `oldest_uid` down to the
+/// latest-`limit` window edge, newest first batch only. Empty when
+/// the window already covers `limit` messages (or the whole folder),
+/// and when the limit was lowered (local mail is never deleted).
+fn plan_backfill(present_sorted: &[u32], limit: u32, oldest_uid: u32) -> Vec<u32> {
+    if present_sorted.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let boundary = present_sorted[present_sorted.len().saturating_sub(limit as usize)];
+    if oldest_uid <= boundary {
+        return Vec::new();
+    }
+    let mut batch: Vec<u32> = present_sorted
+        .iter()
+        .copied()
+        .filter(|uid| *uid >= boundary && *uid < oldest_uid)
+        .collect();
+    if batch.len() > BACKFILL_BATCH {
+        batch = batch.split_off(batch.len() - BACKFILL_BATCH);
+    }
+    batch
+}
+
+/// New oldest covered UID after a backfill batch: only advance past
+/// the contiguous run of covered UIDs starting at the batch's newest
+/// end, so a transient failure inside the batch is retried next sync
+/// instead of being skipped forever.
+fn advance_oldest_uid(oldest_uid: u32, batch: &[u32], covered: &std::collections::HashSet<u32>) -> u32 {
+    let mut sorted: Vec<u32> = batch.to_vec();
+    sorted.sort_unstable();
+    let mut next = oldest_uid;
+    for uid in sorted.iter().rev() {
+        if covered.contains(uid) {
+            next = *uid;
+        } else {
+            break;
+        }
+    }
+    next
 }
 
 /// Incremental sync state persisted next to settings.json: per-folder
@@ -781,6 +885,7 @@ fn parse_sync_state(raw: &[u8]) -> Option<SyncState> {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32,
             reconcile_deferred: false,
+            oldest_uid: None,
         },
     );
     Some(SyncState {
@@ -1179,6 +1284,7 @@ fn sync_one_folder(
         errors: Vec::new(),
         incremental: false,
         last_uid: 0,
+        backfilled: 0,
     };
     let mailbox = match session.select(folder) {
         Ok(mailbox) => mailbox,
@@ -1262,6 +1368,32 @@ fn sync_one_folder(
         }
     };
 
+    // syncLimit raise backfill: when the covered window (oldest_uid..)
+    // holds fewer than `limit` present messages, fetch the next older
+    // batch below oldest_uid. Legacy state derives oldest_uid from
+    // local locations; without either, the window edge is assumed to
+    // be the latest-`limit` boundary (no backfill this run).
+    let present_sorted: Vec<u32> = present_uids
+        .as_ref()
+        .map(|present| {
+            let mut uids: Vec<u32> = present.iter().copied().collect();
+            uids.sort_unstable();
+            uids
+        })
+        .unwrap_or_default();
+    let saved_oldest_uid: Option<u32> = if validity_changed {
+        None
+    } else {
+        saved
+            .and_then(|s| s.oldest_uid)
+            .or_else(|| store.oldest_local_uid(folder))
+    };
+    let backfill_uids: Vec<u32> = match (fetch_from, saved_oldest_uid) {
+        (Some(_), Some(oldest)) => plan_backfill(&present_sorted, limit, oldest),
+        _ => Vec::new(),
+    };
+    let backfill_set: std::collections::HashSet<u32> = backfill_uids.iter().copied().collect();
+
     let base_uid = fetch_from.unwrap_or(0);
     let mut success_uids: Vec<u32> = Vec::new();
     // Parse failures: skipped permanently (cursor advances past them).
@@ -1275,6 +1407,16 @@ fn sync_one_folder(
         let query = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
         // `None` only when last_uid == u32::MAX (no newer UID can exist).
         let fetches = match fetch_from {
+            Some(last_uid) if !backfill_uids.is_empty() => {
+                // One explicit UID set: backfill batch + everything
+                // newer than the incremental cursor.
+                let mut set: Vec<u32> = backfill_uids.clone();
+                set.extend(present_sorted.iter().copied().filter(|uid| *uid > last_uid));
+                set.sort_unstable();
+                set.dedup();
+                let set = set.iter().map(|uid| uid.to_string()).collect::<Vec<_>>().join(",");
+                Some(session.uid_fetch(set, query))
+            }
             Some(last_uid) => incremental_fetch_range(last_uid)
                 .map(|range| session.uid_fetch(range, query)),
             None => {
@@ -1315,7 +1457,7 @@ fn sync_one_folder(
                     for fetch in fetches.iter() {
                         let uid = fetch.uid;
                         if let (Some(last_uid), Some(uid)) = (fetch_from, uid) {
-                            if uid <= last_uid {
+                            if uid <= last_uid && !backfill_set.contains(&uid) {
                                 continue;
                             }
                         }
@@ -1473,6 +1615,39 @@ fn sync_one_folder(
         unknown_uid_failure,
     );
     report.last_uid = last_uid;
+    // Covered window lower edge for the next run.
+    let covered: std::collections::HashSet<u32> = success_uids
+        .iter()
+        .chain(parse_failed_uids.iter())
+        .copied()
+        .collect();
+    report.backfilled = backfill_uids.iter().filter(|uid| covered.contains(uid)).count();
+    let oldest_uid = if fetch_from.is_none() {
+        // Latest-`limit` fetch: window edge is the oldest UID it saw
+        // (or the boundary when the folder was empty/unchanged).
+        success_uids
+            .iter()
+            .chain(parse_failed_uids.iter())
+            .min()
+            .copied()
+            .or(saved_oldest_uid)
+            .or_else(|| {
+                present_sorted
+                    .get(present_sorted.len().saturating_sub(limit as usize))
+                    .copied()
+            })
+    } else {
+        match saved_oldest_uid {
+            Some(oldest) if !backfill_uids.is_empty() => {
+                Some(advance_oldest_uid(oldest, &backfill_uids, &covered))
+            }
+            other => other.or_else(|| {
+                present_sorted
+                    .get(present_sorted.len().saturating_sub(limit as usize))
+                    .copied()
+            }),
+        }
+    };
     state
         .folders
         .retain(|name, _| name == folder || !folder_names_equal(name, folder));
@@ -1482,6 +1657,7 @@ fn sync_one_folder(
             uid_validity,
             last_uid,
             reconcile_deferred,
+            oldest_uid,
         },
     );
     FolderSyncOutcome {
@@ -2275,6 +2451,7 @@ fn advance_sync_state_past_move(
         return false;
     }
     let reconcile_deferred = matching.iter().any(|(_, saved)| saved.reconcile_deferred);
+    let oldest_uid = matching.iter().filter_map(|(_, saved)| saved.oldest_uid).min();
     for (name, _) in &matching {
         state.folders.insert(
             name.clone(),
@@ -2282,6 +2459,7 @@ fn advance_sync_state_past_move(
                 uid_validity: Some(validity),
                 last_uid: uid,
                 reconcile_deferred,
+                oldest_uid,
             },
         );
     }
@@ -2291,6 +2469,7 @@ fn advance_sync_state_past_move(
             uid_validity: Some(validity),
             last_uid: uid,
             reconcile_deferred,
+            oldest_uid,
         },
     );
     true
@@ -2772,6 +2951,7 @@ pub fn parse_fetched_message(
         .cloned()
         .or_else(|| parsed.sender().map(contacts_from_list).and_then(|l| l.into_iter().next()))
         .unwrap_or_else(|| Contact::new("未知寄件人", "unknown@localhost"));
+    let reply_to = parsed.reply_to().map(contacts_from_list).unwrap_or_default();
     let to = parsed.to().map(contacts_from_list).unwrap_or_default();
     let cc = parsed.cc().map(contacts_from_list).unwrap_or_default();
 
@@ -2968,6 +3148,8 @@ pub fn parse_fetched_message(
         folder: folder.to_string(),
         local_folder: local_folder.to_string(),
         from,
+        from_all: from_list,
+        reply_to,
         to,
         cc,
         subject,
@@ -3739,6 +3921,14 @@ fn fetch_raw_eml_inner(
 // SMTP
 // ---------------------------------------------------------------------------
 fn build_smtp_transport(settings: &AccountSettings) -> Result<SmtpTransport, String> {
+    Ok(build_smtp_transport_with_token(settings)?.0)
+}
+
+/// Also returns the OAuth access token used (None in password mode)
+/// so an auth-stage rejection can invalidate exactly that token.
+fn build_smtp_transport_with_token(
+    settings: &AccountSettings,
+) -> Result<(SmtpTransport, Option<String>), String> {
     let host = settings.smtp_host.trim();
     if host.is_empty() {
         return Err("尚未填寫 SMTP 伺服器".to_string());
@@ -3750,24 +3940,48 @@ fn build_smtp_transport(settings: &AccountSettings) -> Result<SmtpTransport, Str
     };
     builder = builder.port(settings.smtp_port).timeout(Some(Duration::from_secs(30)));
     let username = settings.login_username();
+    let mut used_token: Option<String> = None;
     if settings.is_microsoft_oauth() {
         // SMTP AUTH XOAUTH2 with the centrally resolved access token.
         // No silent unauthenticated fallback in OAuth mode: Outlook.com
         // would reject it anyway, and the user needs the relogin hint.
         let access_token = crate::oauth::ensure_access_token(settings)?;
+        used_token = Some(access_token.clone());
         builder = builder
             .credentials(Credentials::new(username, access_token))
             .authentication(vec![Mechanism::Xoauth2]);
     } else if !username.is_empty() && !settings.password.is_empty() {
         builder = builder.credentials(Credentials::new(username, settings.password.clone()));
     }
-    Ok(builder.build())
+    Ok((builder.build(), used_token))
+}
+
+/// True when an SMTP failure happened at the AUTH stage (535 /
+/// authentication rejected): the message was definitely not sent, so
+/// one retry after a forced token refresh is safe. Any later-stage
+/// failure (RCPT/DATA/network) must never auto-retry.
+fn smtp_auth_rejected(err: &lettre::transport::smtp::Error) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("535")
+        || text.contains("authentication")
+        || text.contains("auth failed")
+        || text.contains("credentials")
 }
 
 /// Connect to the SMTP server and verify that authentication works.
 pub fn test_smtp(settings: &AccountSettings) -> Result<String, String> {
-    let transport = build_smtp_transport(settings)?;
-    match transport.test_connection() {
+    let (transport, used_token) = build_smtp_transport_with_token(settings)?;
+    let first = transport.test_connection();
+    let first = match first {
+        Err(e) if settings.is_microsoft_oauth() && smtp_auth_rejected(&e) => {
+            if let Some(token) = &used_token {
+                crate::oauth::invalidate_access_token(token);
+            }
+            build_smtp_transport(settings)?.test_connection()
+        }
+        other => other,
+    };
+    match first {
         Ok(true) => Ok(if !settings.credential_ready() && !settings.is_microsoft_oauth() {
             format!(
                 "SMTP 連線成功（未提供密碼，未認證）（{}:{}）",
@@ -3932,11 +4146,25 @@ pub fn send_via_smtp_calendar(
         }
     };
 
-    let transport = build_smtp_transport(settings)?;
-    transport
-        .send(&message)
-        .map(|_| ())
-        .map_err(|e| smtp_send_error_message(&e))
+    let (transport, used_token) = build_smtp_transport_with_token(settings)?;
+    match transport.send(&message) {
+        Ok(_) => Ok(()),
+        // Auth-stage rejection only: nothing was sent, so invalidate
+        // the rejected token, force one refresh and retry exactly
+        // once. Later-stage failures keep the ambiguous-delivery
+        // handling in smtp_send_error_message and never auto-retry.
+        Err(e) if settings.is_microsoft_oauth() && smtp_auth_rejected(&e) => {
+            if let Some(token) = &used_token {
+                crate::oauth::invalidate_access_token(token);
+            }
+            let retry = build_smtp_transport(settings)?;
+            retry
+                .send(&message)
+                .map(|_| ())
+                .map_err(|e| smtp_send_error_message(&e))
+        }
+        Err(e) => Err(smtp_send_error_message(&e)),
+    }
 }
 
 /// Classify an SMTP send failure for the user.
@@ -4403,7 +4631,7 @@ JVBERi0xLjQ=\r\n\
         };
         let email_with = |locations: Vec<ImapLocation>| Email {
             id: "m-x".into(), thread_id: "t-x".into(), folder: "inbox".into(),
-            from: Contact::new("A", "a@example.com"), to: vec![], cc: vec![], bcc: vec![],
+            from: Contact::new("A", "a@example.com"), from_all: vec![], reply_to: vec![], to: vec![], cc: vec![], bcc: vec![],
             subject: "x".into(), snippet: String::new(), date: Utc::now(),
             date_suspect: false, read: true, starred: false, important: false,
             labels: vec![], attachments: vec![], category: "primary".into(),
@@ -4471,6 +4699,8 @@ JVBERi0xLjQ=\r\n\
         assert_eq!(guess_special_use("[Gmail]/Sent Mail", Some("/")), Some("sent"));
         assert_eq!(guess_special_use("Deleted Items", Some("/")), Some("trash"));
         assert_eq!(guess_special_use("Junk Mail", Some("/")), Some("junk"));
+        assert_eq!(guess_special_use("Junk Email", Some("/")), Some("junk"));
+        assert_eq!(guess_special_use("已刪除的郵件", Some("/")), Some("trash"));
         assert_eq!(guess_special_use("專案/曜星", Some("/")), None);
         assert_eq!(guess_special_use("INBOX.Archive", Some(".")), Some("archive"));
     }
@@ -4490,17 +4720,50 @@ JVBERi0xLjQ=\r\n\
     }
 
     #[test]
+    fn backfill_plan_after_sync_limit_raise() {
+        let present: Vec<u32> = (1..=500).collect();
+        // Covered window was latest 100 (oldest 401); limit raised to 300.
+        let batch = plan_backfill(&present, 300, 401);
+        assert_eq!(batch.len(), 200);
+        assert_eq!(batch.first(), Some(&201));
+        assert_eq!(batch.last(), Some(&400));
+        // Raise beyond batch cap: newest 200 of the gap first.
+        let batch = plan_backfill(&present, 500, 401);
+        assert_eq!(batch.len(), BACKFILL_BATCH);
+        assert_eq!(batch.first(), Some(&201));
+        // Limit lowered or unchanged: no backfill, nothing deleted.
+        assert!(plan_backfill(&present, 50, 401).is_empty());
+        assert!(plan_backfill(&present, 100, 401).is_empty());
+        // Whole folder already covered.
+        assert!(plan_backfill(&present, 1000, 1).is_empty());
+        // Sparse UIDs: boundary is by count, not UID arithmetic.
+        let sparse = vec![10, 20, 30, 40, 50];
+        assert_eq!(plan_backfill(&sparse, 4, 40), vec![20, 30]);
+    }
+
+    #[test]
+    fn backfill_oldest_advances_only_over_contiguous_coverage() {
+        let batch = vec![201, 202, 203, 204];
+        let covered: std::collections::HashSet<u32> = [204, 203, 201].into_iter().collect();
+        // 202 failed transiently: oldest stops at 203 so 202 retries.
+        assert_eq!(advance_oldest_uid(401, &batch, &covered), 203);
+        let all: std::collections::HashSet<u32> = batch.iter().copied().collect();
+        assert_eq!(advance_oldest_uid(401, &batch, &all), 201);
+        assert_eq!(advance_oldest_uid(401, &batch, &Default::default()), 401);
+    }
+
+    #[test]
     fn advance_past_move_requires_gap_free_uid_and_updates_duplicate_keys() {
         let mut state = SyncState {
             account: "ming@example.com".into(),
             folders: [
                 (
                     "專案/曜星".to_string(),
-                    FolderSyncState { uid_validity: Some(7), last_uid: 2, reconcile_deferred: false },
+                    FolderSyncState { uid_validity: Some(7), last_uid: 2, reconcile_deferred: false, oldest_uid: None },
                 ),
                 (
                     "&XAhoSA-/&ZtxmHw-".to_string(),
-                    FolderSyncState { uid_validity: Some(7), last_uid: 3, reconcile_deferred: false },
+                    FolderSyncState { uid_validity: Some(7), last_uid: 3, reconcile_deferred: false, oldest_uid: None },
                 ),
             ]
             .into_iter()
@@ -4530,6 +4793,8 @@ JVBERi0xLjQ=\r\n\
         let email = Email {
             id: "m-x".into(), thread_id: "t-x".into(), folder: "sent".into(),
             from: Contact::new("Ming", "ming@example.com"),
+            from_all: vec![],
+            reply_to: vec![],
             to: vec![
                 Contact::new("", "ok@example.com"),
                 Contact::new("", "a..b@example.com"),

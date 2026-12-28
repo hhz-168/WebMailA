@@ -88,6 +88,19 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       )
     }
   }
+  // /api/ URLs inside mail HTML are only trusted when they point at
+  // THIS message's own attachments (our cid rewrite). Anything else
+  // (/api/settings, another mail's attachment, uploads) is treated
+  // as untrusted and never fetched from the app origin.
+  const ownAttachmentUrls = new Set(
+    options.attachments.map((att) =>
+      apiUrl(`/api/emails/${options.emailId}/attachments/${att.id}`)
+    )
+  )
+  const isOwnApiUrl = (url: string): boolean => {
+    const clean = url.trim().split(/[?#]/)[0]
+    return ownAttachmentUrls.has(clean) || ownAttachmentUrls.has(url.trim())
+  }
   const cidUrl = (raw: string): string | null => {
     if (!/^cid:/i.test(raw.trim())) return null
     return cidMap.get(decodeCid(raw.trim().slice(4))) ?? null
@@ -219,7 +232,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
         const url = rawUrl.trim()
         const local = cidUrl(url)
         if (local) return `url("${local}")`
-        if (/^data:/i.test(url) || url.startsWith('/api/')) return whole
+        if (/^data:/i.test(url) || isOwnApiUrl(url)) return whole
         if (isRemoteImageUrl(url)) {
           return options.loadRemoteImages ? whole : 'none'
         }
@@ -317,7 +330,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       else img.setAttribute('src', src)
       return
     }
-    if (/^data:/i.test(src) || src.startsWith('/api/')) {
+    if (/^data:/i.test(src) || isOwnApiUrl(src)) {
       img.setAttribute('src', src)
       return
     }

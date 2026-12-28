@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildForwardBody,
+  collectReplyRecipients,
   buildReplyBody,
   formatInviteWhen,
   formatRelative,
@@ -170,5 +171,36 @@ describe('tailPath', () => {
   it('keeps short paths whole', () => {
     expect(tailPath('data\\vault')).toBe('data\\vault')
     expect(tailPath('')).toBe('')
+  })
+})
+
+
+describe('Reply-To / multi-From / forward header', () => {
+  const base = {
+    id: 'm1', threadId: 't1', folder: 'inbox',
+    from: { name: 'No Reply', email: 'noreply@example.com' },
+    to: [{ name: 'Ken', email: 'ken@example.com' }],
+    cc: [{ name: 'Cc Person', email: 'cc@example.com' }],
+    bcc: [], subject: 'Hi', snippet: '', date: '2026-12-15T08:30:00Z',
+    read: true, starred: false, important: false, labels: [],
+    bodyMd: 'hello', attachments: []
+  } as never
+  it('reply prefers Reply-To over From', () => {
+    const src = { ...(base as object), replyTo: [{ name: 'Real', email: 'real@example.com' }] } as never
+    expect(collectReplyRecipients(src, 'sender', 'ken@example.com')).toEqual(['Real <real@example.com>'])
+  })
+  it('forward header includes Cc and all From senders', () => {
+    const src = {
+      ...(base as object),
+      fromAll: [
+        { name: 'A', email: 'a@example.com' },
+        { name: 'B', email: 'b@example.com' }
+      ]
+    } as never
+    const body = buildForwardBody(src)
+    expect(body).toContain('副本')
+    expect(body).toContain('cc@example.com')
+    expect(body).toContain('a@example.com')
+    expect(body).toContain('b@example.com')
   })
 })

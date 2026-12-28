@@ -177,6 +177,8 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    // IME composition owns arrows/Enter/Esc (candidate selection).
+    if (isImeComposing(event)) return
     if (event.key === 'ArrowDown') {
       if (suggestions.length === 0) return
       event.preventDefault()

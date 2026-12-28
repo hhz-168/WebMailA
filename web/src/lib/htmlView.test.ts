@@ -139,3 +139,26 @@ describe.skipIf(typeof document === 'undefined')('buildHtmlSrcdoc (DOM)', () => 
     expect(out).toContain('src="https://cdn.example/banner.png"')
   })
 })
+
+describe.skipIf(typeof DOMParser === 'undefined')('/api/ allowlist narrowed to own attachments', () => {
+  const att = {
+    id: 'att-1',
+    name: 'x.png',
+    mime: 'image/png',
+    size: 10,
+    contentId: 'cid1'
+  } as never
+  it('keeps own attachment URL, blocks other /api/ URLs', () => {
+    const out = buildHtmlSrcdoc(
+      '<img src="/api/emails/m-1/attachments/att-1">' +
+        '<img src="/api/settings">' +
+        '<img src="/api/emails/other/attachments/att-9">' +
+        '<img src="/api/uploads/u1">',
+      { emailId: 'm-1', attachments: [att], loadRemoteImages: false }
+    )
+    expect(out).toContain('/api/emails/m-1/attachments/att-1')
+    expect(out).not.toContain('/api/settings')
+    expect(out).not.toContain('/api/emails/other')
+    expect(out).not.toContain('/api/uploads/u1')
+  })
+})

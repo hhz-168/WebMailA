@@ -55,6 +55,7 @@
     rowClickIntent,
     singleSelection,
     selectionRange,
+    summaryFolders,
     targetCapabilities,
     threadQuickActions,
     toggleChecked,
@@ -1372,6 +1373,40 @@
       return
     }
     const count = ids.length
+    // Entry validation shared by toolbar / Reader / context menu /
+    // keyboard: capability from every targeted message's folder.
+    {
+      const pool: ThreadSummary[] = [
+        ...checkedSummaries,
+        ...(summaryHint ? [summaryHint] : []),
+        ...(readerSummary ? [readerSummary] : []),
+        ...baseSummaries,
+        ...threads.filter((t): t is ThreadSummary => t !== null)
+      ]
+      const targets = ids
+        .map((id) => pool.find((t) => t.id === id))
+        .filter((t): t is ThreadSummary => Boolean(t))
+      if (targets.length === ids.length) {
+        const caps = targetCapabilities(targets)
+        const blocked =
+          action === 'archive' && !caps.canArchive
+            ? caps.archiveReason
+            : action === 'junk' && !caps.canJunk
+              ? caps.junkReason
+              : (action === 'addLabel' || action === 'removeLabel') && !caps.canLabel
+                ? caps.labelReason
+                : action === 'delete' && !caps.canDeletePermanently
+                  ? '只有垃圾桶／垃圾郵件／草稿中的郵件可以永久刪除'
+                  : action === 'trash' && !caps.canTrash
+                    ? '垃圾桶／垃圾郵件／草稿中的郵件請用永久刪除'
+                    : ''
+        if (blocked) {
+          pushToast(blocked, 'info')
+          drainQueuedToggles()
+          return
+        }
+      }
+    }
     if (shouldConfirmBulk(action, count)) {
       const ok = await confirmDialog({ title: '批次操作確認', message: bulkConfirmMessage(action, count), confirmLabel: '繼續' })
       if (!ok) {
@@ -1423,13 +1458,14 @@
     bulkBusy = true
     try {
       const bulkResult = await api.bulk(emailIds, action, label)
-      const serverErrors = bulkResult.errors ?? []
+      const localErrors = bulkResult.errors ?? []
+      const syncErrors = bulkResult.syncErrors ?? []
       const outcome = bulkOutcome(
         action,
         emailIds.length,
         bulkResult.updated,
         bulkResult.deleted?.length ?? 0,
-        serverErrors.length
+        localErrors.length + syncErrors.length
       )
       if (outcome !== 'success') {
         // Partial / no-op / server failure: keep the selection and the
@@ -1438,13 +1474,25 @@
         // the reader as if everything had moved.
         await refreshAll({ closeIfMissing: false })
         reconcileSelectionSummaries()
-        const done = bulkResult.updated + (bulkResult.deleted?.length ?? 0)
+        // Backend counts deleted within updated; do not double-count.
+        const done = Math.min(bulkResult.updated, emailIds.length)
+        const detail = [
+          localErrors[0] ? `本機：${localErrors[0]}` : '',
+          syncErrors[0] ? `伺服器同步：${syncErrors[0]}` : ''
+        ]
+          .filter(Boolean)
+          .join('；')
         pushToast(
           outcome === 'failed'
             ? '操作未完成，郵件保留原位置'
             : `只有 ${done}／${emailIds.length} 封完成，其餘保留原位置`,
           'error',
-          serverErrors[0] ?? '請重新整理後再試一次'
+          detail || '請重新整理後再試一次',
+          undefined,
+          // Partial success still gets undo: restoring every group
+          // to its origin returns the succeeded mail and leaves the
+          // failed mail where it already is.
+          done > 0 && undo ? { label: '復原已完成的部分', run: undo } : undefined
         )
         return
       }
@@ -1673,7 +1721,7 @@
     bulkBusy = true
     try {
       const result = await api.moveToFolder(emailIds, targetPath, targetLocalId)
-      const errors = result.errors ?? []
+      const errors = [...(result.errors ?? []), ...(result.syncErrors ?? [])]
       // Moving into trash legitimately skips mail already there.
       const outcome = bulkOutcome(
         targetLocalId === 'trash' ? 'trash' : 'move',
@@ -1687,12 +1735,23 @@
         // zero/partial move must not look like everything moved.
         await refreshAll({ closeIfMissing: false })
         reconcileSelectionSummaries()
+        const partialGroups = undoGroups(threadIds, summaries)
+        const partialCovered = partialGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
         pushToast(
           outcome === 'failed'
             ? '搬移未完成，郵件保留原位置'
-            : `只有 ${result.updated}／${emailIds.length} 封已搬移，其餘保留原位置`,
+            : `只有 ${Math.min(result.updated, emailIds.length)}／${emailIds.length} 封已搬移，其餘保留原位置`,
           'error',
-          errors[0] ?? '請重新整理後再試一次'
+          [
+            result.errors?.[0] ? `本機：${result.errors[0]}` : '',
+            result.syncErrors?.[0] ? `伺服器同步：${result.syncErrors[0]}` : ''
+          ]
+            .filter(Boolean)
+            .join('；') || '請重新整理後再試一次',
+          undefined,
+          result.updated > 0 && partialGroups.length > 0 && partialCovered >= emailIds.length
+            ? { label: '復原已搬移的部分', run: () => undoMove(partialGroups, threadIds.length) }
+            : undefined
         )
         void loadServerFolders()
         return
@@ -1923,7 +1982,7 @@
   function threadContextItems(thread: ThreadSummary): ContextMenuItem[] {
     const inSelection = selectedIds.includes(thread.id) && selectedIds.length > 1
     const count = inSelection ? selectedIds.length : 1
-    const qa = threadQuickActions(thread.latestFolder)
+    const qa = threadQuickActions(summaryFolders(thread))
     const items: ContextMenuItem[] = [
       { id: 'move-to', label: count > 1 ? `移動 ${count} 個對話到資料夾…` : '移動到資料夾…' }
     ]
@@ -2134,12 +2193,18 @@
       seen.add(key)
       list.push(formatRecipient(c))
     }
+    const senders =
+      source.replyTo && source.replyTo.length > 0
+        ? source.replyTo
+        : source.fromAll && source.fromAll.length > 1
+          ? source.fromAll
+          : [source.from]
     if (!all) {
-      add(source.from, to)
+      senders.forEach((c) => add(c, to))
       if (to.length === 0) source.to.forEach((c) => add(c, to))
       return { to, cc: [] }
     }
-    add(source.from, to)
+    senders.forEach((c) => add(c, to))
     source.to.forEach((c) => add(c, to))
     source.cc.forEach((c) => add(c, cc))
     if (to.length === 0) source.to.forEach((c) => add(c, to))
@@ -2164,9 +2229,37 @@
     }
   }
 
-  function startReply(source: Email, kind: 'reply' | 'replyAll' | 'forward') {
+  async function startReply(source: Email, kind: 'reply' | 'replyAll' | 'forward') {
     sidebarOpen = false
     const targets = kind === 'forward' ? { to: [], cc: [] } : replyTargets(source, kind === 'replyAll')
+    let body = kind === 'forward' ? buildForwardBody(source) : buildReplyBody(source)
+    let initialAttachments: Attachment[] = []
+    if (kind === 'forward' && source.attachments.length > 0) {
+      // General forward carries attachments as staged copies the
+      // user can remove in compose; inline cid images are rewritten
+      // to the staged upload URLs so they send as CID parts again.
+      const staged: Attachment[] = []
+      const failures: string[] = []
+      for (const att of source.attachments) {
+        try {
+          const info = await api.stageAttachment(source.id, att.id)
+          staged.push({ ...info, contentId: att.contentId ?? null })
+          body = body
+            .split(`/api/emails/${source.id}/attachments/${att.id}`)
+            .join(`/api/uploads/${info.id}`)
+        } catch (err) {
+          failures.push(`${att.name}：${(err as Error).message}`)
+        }
+      }
+      initialAttachments = staged
+      if (failures.length > 0) {
+        pushToast(
+          `有 ${failures.length} 個附件無法帶入轉寄`,
+          'error',
+          failures.join('；')
+        )
+      }
+    }
     compose = {
       key: ++composeSeq,
       mode: kind,
@@ -2174,11 +2267,11 @@
       initialCc: kind === 'replyAll' ? targets.cc : [],
       initialBcc: [],
       initialSubject: kind === 'forward' ? forwardSubject(source.subject) : replySubject(source.subject),
-      initialBody: kind === 'forward' ? buildForwardBody(source) : buildReplyBody(source),
+      initialBody: body,
       replyToThreadId: kind === 'forward' ? null : source.threadId,
       replyToEmailId: kind === 'forward' ? null : source.id,
       draftId: null,
-      initialAttachments: []
+      initialAttachments
     }
   }
 
@@ -2678,6 +2771,7 @@
           {syncUi}
           onOpenPalette={() => (paletteOpen = true)}
           onOpenSidebar={toggleSidebar}
+          sidebarExpanded={sidebarOpen || !panePrefs.collapsed}
           onOpenSettings={() => (settingsOpen = true)}
           onOpenNotification={(n) => void handleOpenNotification(n)}
         />

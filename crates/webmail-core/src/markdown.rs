@@ -1695,6 +1695,12 @@ pub fn render_email_markdown(email: &Email) -> String {
     out.push_str(&format!("thread_id: {}\n", yaml_string(&email.thread_id)));
     out.push_str(&format!("folder: {}\n", yaml_string(&email.folder)));
     out.push_str(&format!("from: {}\n", yaml_string(&email.from.formatted())));
+    if email.from_all.len() > 1 {
+        out.push_str(&format!("from_all: {}\n", yaml_contacts(&email.from_all)));
+    }
+    if !email.reply_to.is_empty() {
+        out.push_str(&format!("reply_to: {}\n", yaml_contacts(&email.reply_to)));
+    }
     out.push_str(&format!("to: {}\n", yaml_contacts(&email.to)));
     out.push_str(&format!("cc: {}\n", yaml_contacts(&email.cc)));
     out.push_str(&format!("bcc: {}\n", yaml_contacts(&email.bcc)));

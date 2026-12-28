@@ -750,6 +750,13 @@ pub struct PublicSettings {
     pub microsoft_access_token_expires_at: i64,
     pub microsoft_needs_relogin: bool,
     pub credential_ready: bool,
+    /// Local vault directory (settings 資料 page). Filled by the store;
+    /// empty when constructed from settings alone.
+    #[serde(default)]
+    pub vault_path: String,
+    /// Total bytes under the data directory (vault + index + settings).
+    #[serde(default)]
+    pub storage_bytes: u64,
 }
 
 impl From<&AccountSettings> for PublicSettings {
@@ -780,6 +787,8 @@ impl From<&AccountSettings> for PublicSettings {
             microsoft_access_token_expires_at: s.microsoft_access_token_expires_at,
             microsoft_needs_relogin: s.microsoft_needs_relogin,
             credential_ready: s.credential_ready(),
+            vault_path: String::new(),
+            storage_bytes: 0,
         }
     }
 }

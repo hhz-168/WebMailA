@@ -224,7 +224,14 @@ export function buildReplyBody(source: Email): string {
 export function buildForwardBody(source: Email): string {
   const when = formatFullDate(source.date)
   const to = source.to.map(contactLabel).join('、') || '（無）'
-  return `\n\n---\n\n**轉寄的郵件**\n\n- **寄件人：** ${contactLabel(source.from)}\n- **日期：** ${when}\n- **主旨：** ${source.subject}\n- **收件人：** ${to}\n\n${quoteMarkdown(source.bodyMd)}\n`
+  const cc = source.cc?.length
+    ? `\n- **副本：** ${source.cc.map(contactLabel).join('、')}`
+    : ''
+  const from =
+    source.fromAll && source.fromAll.length > 1
+      ? source.fromAll.map(contactLabel).join('、')
+      : contactLabel(source.from)
+  return `\n\n---\n\n**轉寄的郵件**\n\n- **寄件人：** ${from}\n- **日期：** ${when}\n- **主旨：** ${source.subject}\n- **收件人：** ${to}${cc}\n\n${quoteMarkdown(source.bodyMd)}\n`
 }
 
 export function collectReplyRecipients(source: Email, all: 'all' | 'sender', accountEmail = ''): string[] {
@@ -240,7 +247,17 @@ export function collectReplyRecipients(source: Email, all: 'all' | 'sender', acc
     seen.add(key)
     out.push(c.name ? `${c.name} <${email}>` : email)
   }
-  if (!isMe(source.from.email.trim())) push(source.from)
+  // Reply-To wins over From (mailing lists, no-reply senders with a
+  // real reply address); multi-From keeps every sender.
+  const replyTargets =
+    source.replyTo && source.replyTo.length > 0
+      ? source.replyTo
+      : source.fromAll && source.fromAll.length > 1
+        ? source.fromAll
+        : [source.from]
+  for (const c of replyTargets) {
+    if (!isMe(c.email.trim())) push(c)
+  }
   if (all === 'all') {
     source.to.forEach(push)
     source.cc.forEach(push)

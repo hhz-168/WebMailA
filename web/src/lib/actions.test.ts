@@ -509,3 +509,21 @@ describe('undo groups', () => {
     expect(undoGroups(['missing'], [])).toEqual([])
   })
 })
+
+describe('per-message folder capability + undo (emailFolders)', () => {
+  it('thread spanning inbox+sent cannot archive as a whole', () => {
+    const t = thread({ emailIds: ['e1', 'e2'], emailFolders: ['inbox', 'sent'], latestFolder: 'inbox' })
+    const caps = targetCapabilities([t])
+    expect(caps.folders.sort()).toEqual(['inbox', 'sent'])
+    expect(caps.canArchive).toBe(false)
+    expect(threadQuickActions(['inbox', 'sent']).archiveAction).toBeNull()
+  })
+
+  it('undoGroups restores each message to its own folder', () => {
+    const t = thread({ emailIds: ['e1', 'e2', 'e3'], emailFolders: ['inbox', 'sent', 'inbox'] })
+    expect(undoGroups(['t1'], [t])).toEqual([
+      { folder: 'inbox', emailIds: ['e1', 'e3'] },
+      { folder: 'sent', emailIds: ['e2'] }
+    ])
+  })
+})

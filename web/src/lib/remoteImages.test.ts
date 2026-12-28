@@ -67,3 +67,13 @@ describe('safe sender normalization', () => {
     ).toBe(2)
   })
 })
+
+describe('auth-fail safe sender', () => {
+  it('auth fail blocks safe-sender and global-always auto-load', () => {
+    expect(
+      decideRemoteImages({ ...base, safeSenders: ['news@bank.example'], authFailed: true })
+    ).toEqual({ load: false, reason: 'auth-fail' })
+    expect(decideRemoteImages({ ...base, mode: 'always', authFailed: true }).load).toBe(false)
+    expect(decideRemoteImages({ ...base, authFailed: true, shownOnce: true }).load).toBe(true)
+  })
+})

@@ -90,6 +90,18 @@
     onDeleteLabel
   }: Props = $props()
 
+  // Mobile overlay closed: remove from tab order / accessibility tree
+  // (transform alone left every folder button focusable off-screen).
+  let isMobile = $state(false)
+  $effect(() => {
+    const mq = window.matchMedia('(max-width: 980px)')
+    const update = () => (isMobile = mq.matches)
+    update()
+    mq.addEventListener('change', update)
+    return () => mq.removeEventListener('change', update)
+  })
+  const mobileClosed = $derived(isMobile && !open)
+
   interface FolderRow {
     id: string
     label: string
@@ -405,7 +417,14 @@
   }
 </script>
 
-<aside class="sidebar" class:open class:collapsed aria-label="郵件資料夾與標籤">
+<aside
+  class="sidebar"
+  class:open
+  class:collapsed
+  aria-label="郵件資料夾與標籤"
+  aria-hidden={mobileClosed || undefined}
+  inert={mobileClosed || undefined}
+>
   <div class="sidebar-glow" aria-hidden="true"></div>
 
   <div class="sidebar-top">
@@ -732,7 +751,7 @@
             if (e.key === 'Enter' && !isImeComposing(e)) {
               e.preventDefault()
               void saveEditor()
-            } else if (e.key === 'Escape') {
+            } else if (e.key === 'Escape' && !isImeComposing(e)) {
               e.stopPropagation()
               editor = null
             }
@@ -1384,12 +1403,19 @@
       width: min(292px, 86vw);
       height: auto;
       transform: translateX(-104%);
-      transition: transform 0.28s var(--ease-out);
+      visibility: hidden;
+      transition:
+        transform 0.28s var(--ease-out),
+        visibility 0s linear 0.28s;
       box-shadow: 26px 0 60px -24px rgba(5, 16, 11, 0.6);
     }
 
     .sidebar.open {
       transform: translateX(0);
+      visibility: visible;
+      transition:
+        transform 0.28s var(--ease-out),
+        visibility 0s;
     }
   }
 

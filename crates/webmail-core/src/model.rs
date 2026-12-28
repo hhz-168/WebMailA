@@ -573,6 +573,13 @@ pub struct Email {
     pub folder: String,
     #[serde(default)]
     pub from: Contact,
+    /// Every mailbox in the From header (multi-From mail keeps all
+    /// senders; `from` stays the first for display). Empty = legacy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_all: Vec<Contact>,
+    /// Reply-To header mailboxes; replies go here instead of From.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_to: Vec<Contact>,
     #[serde(default)]
     pub to: Vec<Contact>,
     #[serde(default)]
@@ -755,6 +762,11 @@ pub struct ThreadSummary {
     pub category: String,
     /// All message ids in this conversation (used for bulk actions).
     pub email_ids: Vec<String>,
+    /// Folder of each entry in `email_ids` (parallel array), so bulk
+    /// capability/undo use every message's real folder, not only the
+    /// latest message's.
+    #[serde(default)]
+    pub email_folders: Vec<String>,
     /// True when the latest matching message lives in Drafts.
     pub draft: bool,
     pub unread: bool,
@@ -937,6 +949,10 @@ pub struct BulkResult {
     /// locally as well (no pretending the move succeeded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Server-sync failures only (IMAP move/flag write-back), kept
+    /// separate from local errors so the UI can say which side failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_errors: Vec<String>,
     /// Move-to-folder: target was not checked for sync and has been added
     /// (so moved mail stays visible instead of vanishing from local views).
     #[serde(default, skip_serializing_if = "is_false")]

@@ -107,6 +107,13 @@
   let showBcc = $state(initialBcc.length > 0)
   let touched = $state(false)
   let sending = $state(false)
+  // Synchronous send guard: set before any await (recipient flush,
+  // no-subject confirm) so a double-click / Ctrl+Enter repeat during
+  // those awaits cannot start a second send of the same draft.
+  let sendGuard = false
+  // Edit version for baseline snapshots: a save that raced further
+  // typing must not mark the newer edits as saved.
+  let editVersion = 0
   let saving = $state(false)
   let lastSavedAt = $state<Date | null>(null)
   let saveFailed = $state(false)
@@ -214,6 +221,7 @@
   }
 
   function markTouched() {
+    editVersion += 1
     touched = true
     saveFailed = false
     errorMessage = ''
@@ -788,7 +796,16 @@
 
   // ---------- Send / draft / close ----------
   async function handleSend() {
-    if (sending || closing) return
+    if (sendGuard || sending || closing) return
+    sendGuard = true
+    try {
+      await handleSendInner()
+    } finally {
+      sendGuard = false
+    }
+  }
+
+  async function handleSendInner() {
     errorMessage = ''
     if (!sourceMode) syncFromEditor({ mark: false })
     if (uploading > 0) {
@@ -862,6 +879,7 @@
     }
     saving = true
     errorMessage = ''
+    const versionAtSave = editVersion
     try {
       if (!options?.silent) {
         if (toField) await toField.flush()
@@ -881,7 +899,14 @@
       draftId = saved.id
       lastSavedAt = new Date()
       saveFailed = false
-      snapshotBaseline()
+      // Only fold into the baseline when nothing changed during the
+      // save; otherwise the newer edits stay dirty and autosave
+      // will persist them (instead of being silently dropped).
+      if (editVersion === versionAtSave) {
+        snapshotBaseline()
+      } else {
+        scheduleAutoSave()
+      }
       if (autoSaveTimer) {
         clearTimeout(autoSaveTimer)
         autoSaveTimer = undefined
@@ -1104,7 +1129,7 @@
       </div>
     </header>
 
-    <div class="compose-fields">
+    <div class="compose-fields" inert={sending || undefined} aria-busy={sending}>
       <RecipientField bind:this={toField} bind:recipients={to} {contacts} label="收件人" placeholder="輸入姓名或 Email…" onchange={markTouched} onsubmit={handleSend} autofocus={mode === 'new' || mode === 'forward' || mode === 'draft'} />
       {#if showCc}
         <RecipientField bind:this={ccField} bind:recipients={cc} {contacts} label="副本" placeholder="新增副本收件人…" onchange={markTouched} onsubmit={handleSend} />
@@ -1131,7 +1156,7 @@
       </div>
     </div>
 
-    <div class="editor-tabs">
+    <div class="editor-tabs" inert={sending || undefined}>
       <div class="format-bar" role="toolbar" aria-label="文字格式">
         <button
           type="button"
@@ -1302,7 +1327,7 @@
       </div>
     {/if}
 
-    <div class="editor-body">
+    <div class="editor-body" inert={sending || undefined}>
       {#if !sourceMode}
         <div
           bind:this={editorEl}

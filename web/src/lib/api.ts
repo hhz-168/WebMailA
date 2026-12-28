@@ -545,6 +545,12 @@ export const api = {
     })
   },
 
+  stageAttachment(emailId: string, attachmentId: string): Promise<UploadInfo> {
+    return request<UploadInfo>(
+      `/api/emails/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}/stage`,
+      { method: 'POST' }
+    )
+  },
   forwardOriginal(
     emailId: string,
     req: ForwardOriginalRequest

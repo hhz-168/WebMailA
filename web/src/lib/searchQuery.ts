@@ -1,10 +1,10 @@
 /**
  * Frontend mirror of the backend search-operator grammar
- * (crates/webmail-core ParsedSearch::parse). The backend silently
- * ignores unknown `is:`/`has:` values and empty `from:`-style values,
- * which widens the result set with no explanation — `is:banana`
- * showed every mail. This detector produces the user-facing warning
- * for exactly the tokens the backend would drop or misread; it does
+ * (crates/webmail-core ParsedSearch::parse). The backend normalizes
+ * full-width characters and case, honors quoted phrases, and treats
+ * unknown operators as matching NOTHING (bulk refuses outright) —
+ * never as silently ignored. This detector produces the user-facing
+ * warning for exactly the tokens that will behave that way; it does
  * not change what is sent.
  */
 
@@ -21,30 +21,61 @@ const VALUE_OPERATORS: Record<string, string> = {
   category: '分類（primary／updates／social）'
 }
 
+/** Same normalization as the backend: full-width → half-width, case fold. */
+export function normalizeSearchText(raw: string): string {
+  let out = ''
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0
+    if (code === 0x3000) out += ' '
+    else if (code >= 0xff01 && code <= 0xff5e) out += String.fromCodePoint(code - 0xfee0)
+    else out += ch
+  }
+  return out.toLowerCase()
+}
+
+/** Tokenize honoring quoted phrases ("…", “…” , 「…」), like the backend.
+ * Quoted tokens are plain phrases, never operators. */
+export function searchTokens(raw: string): Array<{ text: string; quoted: boolean }> {
+  const tokens: Array<{ text: string; quoted: boolean }> = []
+  let current = ''
+  let quoted = false
+  let close: string | null = null
+  const flush = () => {
+    if (current) tokens.push({ text: current, quoted })
+    current = ''
+    quoted = false
+  }
+  for (const ch of raw) {
+    if (close) {
+      if (ch === close) close = null
+      else current += ch
+    } else if (ch === '"') { close = '"'; quoted = true }
+    else if (ch === '“') { close = '”'; quoted = true }
+    else if (ch === '「') { close = '」'; quoted = true }
+    else if (/\s/.test(ch) || ch === '　') flush()
+    else current += ch
+  }
+  flush()
+  return tokens
+}
+
 /**
  * Warnings for operator tokens that will not do what the user typed.
- * Plain terms (including unknown `foo:bar`, which the backend treats
- * as a literal search term) produce no warning.
+ * Plain terms produce no warning. Unknown `foo:bar` operators match
+ * nothing on the backend, so they warn too.
  */
 export function searchQueryWarnings(query: string): string[] {
   const warnings: string[] = []
-  for (const token of query.split(/\s+/)) {
-    if (!token) continue
-    const lower = token.toLowerCase()
-    // Full-width colon: 標籤：工作 / from：maya never reach the operator
-    // parser and are searched as literal text.
-    const fullWidth = lower.match(/^(from|to|subject|label|tag|category|is|has|標籤)：(.*)$/)
-    if (fullWidth) {
-      warnings.push(`「${token}」的冒號要用半形 :，目前會被當成一般關鍵字搜尋`)
-      continue
-    }
+  for (const { text: token, quoted } of searchTokens(query)) {
+    if (quoted) continue
+    const lower = normalizeSearchText(token)
     if (lower.startsWith('is:')) {
       const value = lower.slice(3)
       if (!IS_VALUES.has(value)) {
         warnings.push(
           value
-            ? `「is:${value}」不是支援的條件，已忽略（可用 is:unread／read／starred／important）`
-            : '「is:」後面要接條件（unread／read／starred／important），目前已忽略'
+            ? `「is:${value}」不是支援的條件，結果會是空的（可用 is:unread／read／starred／important）`
+            : '「is:」後面要接條件（unread／read／starred／important），目前結果會是空的'
         )
       }
       continue
@@ -54,8 +85,8 @@ export function searchQueryWarnings(query: string): string[] {
       if (!HAS_VALUES.has(value)) {
         warnings.push(
           value
-            ? `「has:${value}」不是支援的條件，已忽略（可用 has:attachment）`
-            : '「has:」後面要接 attachment，目前已忽略'
+            ? `「has:${value}」不是支援的條件，結果會是空的（可用 has:attachment）`
+            : '「has:」後面要接 attachment，目前結果會是空的'
         )
       }
       continue
@@ -66,12 +97,14 @@ export function searchQueryWarnings(query: string): string[] {
       const value = lower.slice(colon + 1)
       if (op in VALUE_OPERATORS) {
         if (!value) {
-          warnings.push(`「${op}:」後面要接${VALUE_OPERATORS[op]}，目前已忽略這個條件`)
+          warnings.push(`「${op}:」後面要接${VALUE_OPERATORS[op]}，目前結果會是空的`)
         } else if (op === 'category' && !CATEGORY_VALUES.has(value)) {
           warnings.push(
             `「category:${value}」沒有這個分類，結果會是空的（可用 primary／updates／social）`
           )
         }
+      } else if (/^[a-z][a-z_-]*$/.test(op) && !lower.includes('://')) {
+        warnings.push(`「${op}:」不是支援的搜尋條件，結果會是空的（可用 from:／to:／subject:／label:／is:／has:）`)
       }
     }
   }

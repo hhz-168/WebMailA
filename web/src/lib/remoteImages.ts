@@ -72,15 +72,20 @@ export interface RemoteImageDecisionInput {
   folder: string
   /** User clicked 顯示圖片 for this message (this session). */
   shownOnce: boolean
+  /** Authentication-Results contained a fail (DKIM/SPF/DMARC):
+   *  safe-sender/global auto-load must not apply — the From may be
+   *  spoofed. Per-message show-once still works. */
+  authFailed?: boolean
 }
 
 export type RemoteImageDecision =
   | { load: true; reason: 'shown-once' | 'safe-sender' | 'global-always' }
-  | { load: false; reason: 'blocked' | 'junk' }
+  | { load: false; reason: 'blocked' | 'junk' | 'auth-fail' }
 
 export function decideRemoteImages(input: RemoteImageDecisionInput): RemoteImageDecision {
   if (input.shownOnce) return { load: true, reason: 'shown-once' }
   if (input.folder === 'junk') return { load: false, reason: 'junk' }
+  if (input.authFailed) return { load: false, reason: 'auth-fail' }
   if (input.mode === 'always') return { load: true, reason: 'global-always' }
   if (isSafeImageSender(input.safeSenders, input.fromEmail)) {
     return { load: true, reason: 'safe-sender' }
