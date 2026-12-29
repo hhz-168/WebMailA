@@ -38,9 +38,14 @@ const EXECUTABLE_EXTS = new Set([
   'reg', 'lnk', 'scf', 'gadget', 'msc', 'msp', 'mst', 'pif', 'application', 'xbap', 'xaml'
 ])
 
+const NON_PREVIEWABLE_IMAGE_EXTS = new Set(['heic', 'heif', 'tiff', 'tif'])
+
 export function previewModeFor(name: string, kind?: string): PreviewMode {
   const ext = fileExtLower(name)
   if (EXECUTABLE_EXTS.has(ext)) return 'none'
+  // Browsers (outside Safari) cannot decode HEIC/TIFF in <img>;
+  // kind=image must not route them to a broken preview — download.
+  if (NON_PREVIEWABLE_IMAGE_EXTS.has(ext)) return 'none'
   if (ext === 'pdf' || kind === 'pdf') return 'pdf'
   if (ext === 'docx') return 'docx'
   if (SHEET_EXTS.has(ext)) return 'sheet'

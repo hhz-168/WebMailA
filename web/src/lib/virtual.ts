@@ -114,3 +114,96 @@ export function nextIndex(current: number, delta: number, count: number): number
   if (current < 0) return delta >= 0 ? 0 : count - 1
   return clamp(current + delta, 0, count - 1)
 }
+
+/**
+ * Single source of truth for virtualized list/grid geometry.
+ * MailListView reads every height/gap from here and stamps the grid
+ * row height inline from the same numbers — CSS must not restate
+ * them (the compact grid once virtualized at 296px/10px while CSS
+ * laid cards out at 326px/16px, so rows overlapped).
+ */
+export interface ListMetrics {
+  listPadTop: number
+  listPadBottom: number
+  rowHeight: number
+  rowGap: number
+  gridPadTop: number
+  gridPadBottom: number
+  gridSide: number
+  gridGap: number
+  gridMinCard: number
+  gridCardHeight: number
+}
+
+export const LIST_METRICS: Record<'normal' | 'compact', ListMetrics> = {
+  normal: {
+    listPadTop: 10,
+    listPadBottom: 12,
+    rowHeight: 108,
+    rowGap: 10,
+    gridPadTop: 14,
+    gridPadBottom: 18,
+    gridSide: 18,
+    gridGap: 16,
+    gridMinCard: 268,
+    gridCardHeight: 326
+  },
+  compact: {
+    listPadTop: 6,
+    listPadBottom: 12,
+    // 89 (was 86): sender+subject+snippet+foot clipped at 86.
+    rowHeight: 89,
+    rowGap: 4,
+    gridPadTop: 10,
+    gridPadBottom: 18,
+    gridSide: 18,
+    gridGap: 10,
+    gridMinCard: 268,
+    gridCardHeight: 296
+  }
+}
+
+export interface ScrollAnchor {
+  /** First (partially) visible item index. */
+  index: number
+  /** How far into that item's stride the viewport top sits, 0..1. */
+  offsetRatio: number
+}
+
+export interface AnchorGeometry {
+  padTop: number
+  itemHeight: number
+  gap: number
+  columns: number
+}
+
+/** Capture the reading position before a density/layout metric change. */
+export function captureScrollAnchor(scrollTop: number, geo: AnchorGeometry): ScrollAnchor {
+  const stride = Math.max(1, geo.itemHeight + geo.gap)
+  const columns = Math.max(1, Math.floor(geo.columns))
+  const rel = Math.max(0, scrollTop - geo.padTop)
+  const row = Math.floor(rel / stride)
+  return {
+    index: row * columns,
+    offsetRatio: Math.min(1, Math.max(0, (rel - row * stride) / stride))
+  }
+}
+
+/** ScrollTop that puts the anchored item back at the same relative spot. */
+export function restoreScrollTop(anchor: ScrollAnchor, geo: AnchorGeometry): number {
+  const stride = Math.max(1, geo.itemHeight + geo.gap)
+  const columns = Math.max(1, Math.floor(geo.columns))
+  const row = Math.floor(Math.max(0, anchor.index) / columns)
+  return Math.max(0, geo.padTop + row * stride + anchor.offsetRatio * stride)
+}
+
+/** Top/bottom (content coordinates) of one item, for ensure-visible. */
+export function itemBounds(
+  index: number,
+  geo: AnchorGeometry
+): { top: number; bottom: number } {
+  const stride = Math.max(1, geo.itemHeight + geo.gap)
+  const columns = Math.max(1, Math.floor(geo.columns))
+  const top = geo.padTop + Math.floor(Math.max(0, index) / columns) * stride
+  return { top, bottom: top + geo.itemHeight }
+}

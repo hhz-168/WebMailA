@@ -43,7 +43,8 @@
     formatShortDate,
     previewText
   } from '@/lib/format'
-  import { api, copyText, ApiError } from '@/lib/api'
+  import { api, attachmentUrl, copyText, ApiError } from '@/lib/api'
+  import { ATTACHMENT_CHIP_LIMIT, collapsedAttachments, visibleAttachments } from '@/lib/attachments'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { densityState } from '@/lib/density.svelte'
   import { threadQuickActions } from '@/lib/actions'
@@ -144,7 +145,70 @@
   // would just add a click); two or more fold into one row.
   const groupOlder = $derived(olderMessages.length >= 2)
   const olderUnread = $derived(olderMessages.filter((m) => !m.read).length)
-  const olderAttachments = $derived(olderMessages.reduce((n, m) => n + m.attachments.length, 0))
+  // Inline body images (cid: etc.) are not repeated as chips, and
+  // every attachment count follows the same visible set.
+  function visibleAtts(msg: Email): Attachment[] {
+    return visibleAttachments(msg.attachments, htmlById[msg.id] ?? '', bodyOverrideById[msg.id] ?? msg.bodyMd)
+  }
+  const olderAttachments = $derived(
+    olderMessages.reduce((n, m) => n + visibleAttachments(m.attachments, '', m.bodyMd).length, 0)
+  )
+  let expandedAttIds = $state<Set<string>>(new Set())
+  function toggleAttExpanded(id: string) {
+    const next = new Set(expandedAttIds)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    expandedAttIds = next
+  }
+  let zipBusyId = $state<string | null>(null)
+  async function downloadAllAttachments(msg: Email) {
+    const atts = visibleAtts(msg)
+    if (atts.length === 0 || zipBusyId) return
+    const totalBytes = atts.reduce((n, a) => n + a.size, 0)
+    if (totalBytes > 100 * 1024 * 1024) {
+      const ok = await confirmDialog({
+        title: '附件總大小較大',
+        message: `${atts.length} 個附件共約 ${Math.round(totalBytes / 1024 / 1024)} MB，打包 ZIP 需要先全部下載到瀏覽器記憶體。確定繼續？`,
+        confirmLabel: '打包下載'
+      })
+      if (!ok) return
+    }
+    zipBusyId = msg.id
+    try {
+      const { default: JSZip } = await import('jszip')
+      const zip = new JSZip()
+      const used = new Set<string>()
+      for (const att of atts) {
+        const res = await fetch(attachmentUrl(msg.id, att.id, true))
+        if (!res.ok) throw new Error(`下載 ${att.name} 失敗（HTTP ${res.status}）`)
+        let name = att.name || att.id
+        if (used.has(name)) {
+          const dot = name.lastIndexOf('.')
+          let i = 2
+          let candidate = name
+          while (used.has(candidate)) {
+            candidate = dot > 0 ? `${name.slice(0, dot)} (${i})${name.slice(dot)}` : `${name} (${i})`
+            i += 1
+          }
+          name = candidate
+        }
+        used.add(name)
+        zip.file(name, await res.blob())
+      }
+      const blob = await zip.generateAsync({ type: 'blob' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${(msg.subject || '附件').slice(0, 60)}-附件.zip`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 4000)
+      pushToast(`已打包下載 ${atts.length} 個附件`, 'success')
+    } catch (err) {
+      pushToast('打包下載失敗', 'error', (err as Error).message)
+    } finally {
+      zipBusyId = null
+    }
+  }
   const olderRange = $derived(
     olderMessages.length > 0
       ? `${formatShortDate(olderMessages[0].date)} – ${formatShortDate(olderMessages[olderMessages.length - 1].date)}`
@@ -167,6 +231,8 @@
       markdownAttemptedId = null
       markdownLoading = false
       markdownSeq += 1
+      copiedRaw = false
+      if (copyTimer) clearTimeout(copyTimer)
     } else if (latestId && latestId !== lastLatestId) {
       lastLatestId = latestId
       expandedIds = new Set([...expandedIds, latestId])
@@ -727,7 +793,7 @@
   </div>
 
   {#if loading && !thread}
-    <div class="reader-skeleton" aria-label="正在載入郵件" aria-busy="true">
+    <div class="reader-skeleton" role="status" aria-label="正在載入郵件" aria-busy="true">
       <div class="skeleton skeleton-eyebrow"></div>
       <div class="skeleton skeleton-title"></div>
       <div class="skeleton skeleton-title short"></div>
@@ -934,11 +1000,15 @@
                     </div>
                     {#if detailsOpen}
                       <dl class="msg-details">
+                        <div><dt>主旨</dt><dd>{msg.subject || '（無主旨）'}</dd></div>
                         <div><dt>寄件人</dt><dd>{contactLabel(msg.from)}</dd></div>
                         <div><dt>收件人</dt><dd>{msg.to.map(contactLabel).join('、') || '（無）'}</dd></div>
                         {#if msg.cc.length > 0}<div><dt>副本</dt><dd>{msg.cc.map(contactLabel).join('、')}</dd></div>{/if}
                         {#if msg.bcc.length > 0}<div><dt>密件副本</dt><dd>{msg.bcc.map(contactLabel).join('、')}</dd></div>{/if}
                         <div><dt>日期</dt><dd>{formatFullDate(msg.date)}{#if msg.dateSuspect}<span class="date-suspect">（寄件者日期異常，已改用伺服器接收時間）</span>{/if}</dd></div>
+                        {#if !msg.auth}
+                          <div><dt>驗證</dt><dd>無驗證資料（伺服器未提供 Authentication-Results）</dd></div>
+                        {/if}
                         {#if msg.auth}
                           <div>
                             <dt>驗證</dt>
@@ -946,6 +1016,7 @@
                               {#each authBadges(msg.auth) as badge (badge.label)}
                                 <span class="auth-badge {badge.tone}" title={badge.title}>{badge.label} {badge.result}{badge.domain ? ` · ${badge.domain}` : ''}</span>
                               {/each}
+                              {#if authBadges(msg.auth).length === 0}<span>無驗證資料</span>{/if}
                               {#if msg.auth.raw}<span class="auth-raw">{msg.auth.raw}</span>{/if}
                             </dd>
                           </div>
@@ -958,13 +1029,13 @@
                     <span class="msg-date" title={formatFullDate(msg.date)}>{formatShortDate(msg.date)}</span>
                     {#if msg.folder !== 'drafts'}
                       <div class="msg-actions" role="group" aria-label="郵件動作">
-                        <button type="button" class="msg-action-btn primary" onclick={() => onReply(msg)} title="回覆" aria-label="回覆">
+                        <button type="button" class="msg-action-btn primary" onclick={() => onReply(msg)} title="回覆" aria-label={`回覆 ${contactName(msg.from)} 的郵件「${msg.subject}」`}>
                           <Reply size={15} strokeWidth={2.1} />
                         </button>
-                        <button type="button" class="msg-action-btn" onclick={() => onReplyAll(msg)} title="全部回覆" aria-label="全部回覆">
+                        <button type="button" class="msg-action-btn" onclick={() => onReplyAll(msg)} title="全部回覆" aria-label={`全部回覆 ${contactName(msg.from)} 的郵件「${msg.subject}」`}>
                           <ReplyAll size={15} strokeWidth={2.1} />
                         </button>
-                        <button type="button" class="msg-action-btn" onclick={() => onForward(msg)} title="轉寄" aria-label="轉寄">
+                        <button type="button" class="msg-action-btn" onclick={() => onForward(msg)} title="轉寄" aria-label={`轉寄 ${contactName(msg.from)} 的郵件「${msg.subject}」`}>
                           <Forward size={15} strokeWidth={2.1} />
                         </button>
                         {#if hasOriginal(msg)}
@@ -974,7 +1045,7 @@
                             onclick={() => downloadOriginal(msg)}
                             disabled={emlBusyId === msg.id}
                             title={emlBusyId === msg.id ? '正在從郵件伺服器抓取原文…' : '下載原文（從郵件伺服器重抓 .eml）'}
-                            aria-label="下載原文"
+                            aria-label={`下載原文「${msg.subject}」`}
                           >
                             <Download size={15} strokeWidth={2.1} />
                           </button>
@@ -983,26 +1054,28 @@
                             class="msg-action-btn"
                             onclick={() => openForwardOriginal(msg)}
                             title="轉寄原文（把原始郵件以 .eml 附件轉寄）"
-                            aria-label="轉寄原文"
+                            aria-label={`轉寄原文「${msg.subject}」`}
                           >
                             <Send size={15} strokeWidth={2.1} />
                           </button>
                         {:else}
                           <button
                             type="button"
-                            class="msg-action-btn"
-                            disabled
+                            class="msg-action-btn is-disabled"
+                            aria-disabled="true"
                             title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
                             aria-label="下載原文（無原始郵件）"
+                            onclick={() => pushToast('沒有可重抓的原始郵件', 'info', '這封信不是從郵件伺服器同步的，原文不在伺服器上')}
                           >
                             <Download size={15} strokeWidth={2.1} />
                           </button>
                           <button
                             type="button"
-                            class="msg-action-btn"
-                            disabled
+                            class="msg-action-btn is-disabled"
+                            aria-disabled="true"
                             title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
                             aria-label="轉寄原文（無原始郵件）"
+                            onclick={() => pushToast('沒有可重抓的原始郵件', 'info', '這封信不是從郵件伺服器同步的，原文不在伺服器上')}
                           >
                             <Send size={15} strokeWidth={2.1} />
                           </button>
@@ -1023,9 +1096,11 @@
                   </div>
                 </div>
 
-                  {#if msg.attachments.length > 0}
-                    <div class="attachments" role="group" aria-label={`附件（${msg.attachments.length}）`}>
-                      {#each msg.attachments as att (att.id)}
+                  {#if visibleAtts(msg).length > 0}
+                    {@const atts = visibleAtts(msg)}
+                    {@const attExpanded = expandedAttIds.has(msg.id)}
+                    <div class="attachments" role="group" aria-label={`附件（${atts.length}）`}>
+                      {#each collapsedAttachments(atts, attExpanded) as att (att.id)}
                         <AttachmentCard
                           attachment={att}
                           emailId={msg.id}
@@ -1035,6 +1110,28 @@
                           {onDownload}
                         />
                       {/each}
+                      {#if atts.length > ATTACHMENT_CHIP_LIMIT}
+                        <button
+                          type="button"
+                          class="att-more-btn"
+                          aria-expanded={attExpanded}
+                          onclick={() => toggleAttExpanded(msg.id)}
+                        >
+                          {attExpanded ? '收合附件' : `顯示全部 ${atts.length} 個附件`}
+                        </button>
+                      {/if}
+                      {#if atts.length > 1}
+                        <button
+                          type="button"
+                          class="att-more-btn"
+                          disabled={zipBusyId === msg.id}
+                          onclick={() => void downloadAllAttachments(msg)}
+                          title="把這封信的附件打包成 ZIP 下載"
+                        >
+                          <Download size={13} />
+                          {zipBusyId === msg.id ? '打包中…' : `全部下載（${atts.length}）`}
+                        </button>
+                      {/if}
                     </div>
                   {/if}
 
@@ -1110,13 +1207,13 @@
                       </dl>
                       {#if canRsvp(msg)}
                         <div class="invite-actions">
-                          <button type="button" class="invite-btn accept" class:active={inviteRsvp(msg) === 'accepted'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'accepted')}>
+                          <button type="button" class="invite-btn accept" class:active={inviteRsvp(msg) === 'accepted'} aria-pressed={inviteRsvp(msg) === 'accepted'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'accepted')}>
                             <Check size={14} /> 接受
                           </button>
-                          <button type="button" class="invite-btn" class:active={inviteRsvp(msg) === 'tentative'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'tentative')}>
+                          <button type="button" class="invite-btn" class:active={inviteRsvp(msg) === 'tentative'} aria-pressed={inviteRsvp(msg) === 'tentative'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'tentative')}>
                             <Clock size={14} /> 暫定
                           </button>
-                          <button type="button" class="invite-btn decline" class:active={inviteRsvp(msg) === 'declined'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'declined')}>
+                          <button type="button" class="invite-btn decline" class:active={inviteRsvp(msg) === 'declined'} aria-pressed={inviteRsvp(msg) === 'declined'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'declined')}>
                             <X size={14} /> 拒絕
                           </button>
                           {#if rsvpBusyId === msg.id}<span class="invite-busy" role="status">寄送回覆中…</span>{/if}
@@ -1173,8 +1270,8 @@
                   <span class="collapsed-sender">{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
                   {#if !msg.read}<span class="unread-dot" title="未讀"></span>{/if}
                   <span class="collapsed-snippet truncate">{previewText(msg.snippet || msg.bodyMd, 90)}</span>
-                  {#if msg.attachments.length > 0}
-                    <span class="collapsed-att"><Paperclip size={11} /> {msg.attachments.length}</span>
+                  {#if visibleAtts(msg).length > 0}
+                    <span class="collapsed-att"><Paperclip size={11} /> {visibleAtts(msg).length}</span>
                   {/if}
                   <span class="collapsed-date">{formatShortDate(msg.date)}</span>
                   <span class="collapsed-expand"><ChevronDown size={16} /></span>
@@ -1310,6 +1407,7 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    overflow: hidden;
     font-size: 12px;
     font-weight: 650;
     color: var(--muted);
@@ -1318,6 +1416,17 @@
 
   .crumb-folder {
     color: var(--forest);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .crumb-thread {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .crumb-sep {
@@ -1379,7 +1488,7 @@
 
   .reader-tabs button.active .md-tab-mark {
     color: #fffaf2;
-    background: var(--ember);
+    background: var(--ember-solid);
   }
 
   .reader-actions :global(.icon-btn:disabled) {
@@ -1556,7 +1665,7 @@
 
   .unread-pill {
     color: #fff;
-    background: var(--ember);
+    background: var(--ember-solid);
   }
 
   .draft-pill {
@@ -1569,7 +1678,7 @@
     align-items: center;
     gap: 2px;
     flex: none;
-    height: 20px;
+    min-height: 24px;
     white-space: nowrap;
     padding: 0 5px;
     border-radius: 6px;
@@ -1662,7 +1771,8 @@
     background: rgba(var(--forest-rgb), 0.12);
   }
 
-  .msg-action-btn:disabled {
+  .msg-action-btn:disabled,
+  .msg-action-btn.is-disabled {
     opacity: 0.38;
     cursor: not-allowed;
   }
@@ -1729,6 +1839,30 @@
     gap: 8px;
     margin-top: 8px;
     min-width: 0;
+  }
+
+  .att-more-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px dashed var(--line-strong);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--forest);
+    background: var(--card);
+  }
+
+  .att-more-btn:hover:not(:disabled) {
+    border-color: rgba(var(--forest-rgb), 0.45);
+    background: var(--forest-mist);
+  }
+
+  .att-more-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
   }
 
   /* ---------- Collapsed history ---------- */
@@ -1904,7 +2038,7 @@
     font-weight: 750;
     line-height: 1.5;
     color: #fff;
-    background: var(--ember);
+    background: var(--ember-solid);
     white-space: nowrap;
   }
 
@@ -2307,7 +2441,7 @@
     top: 18px;
     font-family: var(--font-mono);
     color: #fff7ee;
-    background: var(--ember);
+    background: var(--ember-solid);
     transform: rotate(-5deg);
   }
 
@@ -2475,10 +2609,8 @@
        fit without clipping the folder name (「收件匣」was cut off).
        Tabs collapse to icon/.md mark and actions shrink. */
     .reader-crumb {
-      flex: none;
-    }
-    .crumb-folder {
-      white-space: nowrap;
+      flex: 1 1 auto;
+      min-width: 0;
     }
     .reader-tabs {
       margin: 0;
@@ -2505,10 +2637,14 @@
       height: 30px;
       padding: 0;
     }
+    /* Subject gets its own full row; labels/toggle wrap below
+       instead of squeezing it to a few characters. */
     .thread-subject {
-      flex: 1 1 0;
+      flex: 1 1 100%;
       font-size: 17px;
       min-width: 0;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
     /* Narrow: sender line keeps the full row, date + icon actions
        wrap to their own right-aligned row instead of squeezing. */
@@ -2699,7 +2835,7 @@
     height: 36px;
     border-radius: 10px;
     color: #fff;
-    background: var(--forest, #1e5b48);
+    background: var(--forest-solid, #1e5b48);
   }
   .invite-card.cancelled .invite-icon {
     background: #dc2626;
@@ -2814,8 +2950,8 @@
     color: var(--forest, #1e5b48);
   }
   .invite-btn.accept.active {
-    background: #16a34a;
-    border-color: #16a34a;
+    background: #15803d;
+    border-color: #15803d;
     color: #fff;
   }
   .invite-btn.decline.active {
@@ -2839,8 +2975,10 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 15px;
-    height: 15px;
+    width: 24px;
+    height: 24px;
+    margin-top: -2px;
+    margin-bottom: -2px;
     margin-right: -4px;
     border-radius: 50%;
     color: inherit;
@@ -2863,6 +3001,7 @@
     background: var(--card);
   }
   .reader-view-toggle button {
+    min-height: 24px;
     padding: 2px 8px;
     border-radius: 6px;
     font-size: 11px;

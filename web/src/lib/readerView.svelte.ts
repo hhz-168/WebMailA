@@ -45,7 +45,7 @@ export function initReaderView() {
   readerViewState.view = readStoredView()
   if (typeof window === 'undefined') return
   window.addEventListener('storage', (e) => {
-    if (e.key === READER_VIEW_STORAGE_KEY) {
+    if (e.key === READER_VIEW_STORAGE_KEY || e.key === null) { // null = clear() in another tab
       readerViewState.view = parseReaderView(e.newValue)
     }
   })

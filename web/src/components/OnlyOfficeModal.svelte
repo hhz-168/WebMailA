@@ -261,7 +261,7 @@
     padding: 0 12px 0 16px;
     color: #f8f2e7;
     background:
-      radial-gradient(320px 120px at 8% 0%, rgba(72, 152, 126, 0.45), transparent 70%),
+      radial-gradient(320px 120px at 8% 0%, rgba(var(--band-glow-rgb), 0.45), transparent 70%),
       linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
@@ -560,7 +560,7 @@
     font-size: 9.5px;
     font-weight: 800;
     color: #fff;
-    background: var(--ember);
+    background: var(--ember-solid);
     box-shadow: 0 6px 12px -6px rgba(var(--ember-rgb), 0.6);
     transform: rotate(5deg);
   }

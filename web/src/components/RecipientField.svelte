@@ -411,8 +411,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 17px;
-    height: 17px;
+    width: 24px;
+    height: 24px;
     flex: none;
     border-radius: 5px;
     color: var(--forest);

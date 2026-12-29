@@ -225,6 +225,7 @@
     status = 'loading'
     errorMsg = ''
     imageLoaded = false
+    copied = false
     pdfPasswordInput = ''
     pdfPasswordIncorrect = false
     pdfPasswordVisible = false
@@ -357,6 +358,7 @@
       pdfPasswordUpdate = updatePassword
       pdfPasswordIncorrect = pdfPasswordPrompt(reason).incorrect
       pdfPasswordInput = ''
+      pdfPasswordVisible = false
       status = 'password'
       void tick().then(() => pdfPasswordEl?.focus())
     }
@@ -389,6 +391,7 @@
     // a wrong password re-prompts via onPassword with INCORRECT_PASSWORD.
     pdfPasswordInput = ''
     pdfPasswordIncorrect = false
+    pdfPasswordVisible = false
     status = 'loading'
     update(password)
   }
@@ -617,10 +620,10 @@
 
     <div class="viewer-body" class:canvas-mode={mode === 'pdf'}>
       {#if status === 'loading'}
-        <div class="state-panel">
+        <div class="state-panel" role="status" aria-busy="true">
           <span class="loader-ring"></span>
           <strong>正在載入附件…</strong>
-          <span>{attachment.name}</span>
+          <span class="state-filename" title={attachment.name}>{attachment.name}</span>
         </div>
       {:else if status === 'password'}
         <div class="state-panel">
@@ -668,6 +671,7 @@
               <Download size={15} />
               下載原檔
             </button>
+            <button type="button" class="btn btn-soft" onclick={close}>取消</button>
           </div>
         </div>
       {:else if status === 'error'}
@@ -838,7 +842,7 @@
               <span class="text-note">檔案較大，僅顯示前 {MAX_TEXT_CHARS.toLocaleString()} 個字元</span>
             {/if}
             <span class="text-toolbar-spacer"></span>
-            <button type="button" class="text-tool" class:active={textWrap} onclick={() => (textWrap = !textWrap)} title="切換自動換行">
+            <button type="button" class="text-tool" class:active={textWrap} aria-pressed={textWrap} onclick={() => (textWrap = !textWrap)} title="切換自動換行">
               {textWrap ? '自動換行：開' : '自動換行：關'}
             </button>
             <button type="button" class="text-tool" onclick={() => void copyContent()} title="複製全部內容">
@@ -859,9 +863,13 @@
             {/if}
           </span>
           <strong>此格式無法在瀏覽器內預覽</strong>
-          {#if attachment.office}
+          {#if ['HEIC', 'HEIF', 'TIFF', 'TIF'].includes(ext)}
             <span>
-              這是較舊或特殊格式的 Office 檔案（{ext}）。可下載後用本機程式開啟{#if officeAvailable}，或改用 OnlyOffice 檢視{/if}。
+              {ext} 圖片無法在瀏覽器內預覽（多數瀏覽器不支援此格式解碼）。請下載後用本機相片程式開啟。
+            </span>
+          {:else if attachment.office}
+            <span>
+              這是 {ext} 文件，瀏覽器內沒有唯讀預覽。可下載後用本機程式開啟{#if officeAvailable}，或改用 OnlyOffice 檢視／編輯{/if}。
             </span>
           {:else}
             <span>
@@ -941,7 +949,7 @@
     padding: 0 12px 0 16px;
     color: #f8f2e7;
     background:
-      radial-gradient(320px 120px at 8% 0%, rgba(72, 152, 126, 0.45), transparent 70%),
+      radial-gradient(320px 120px at 8% 0%, rgba(var(--band-glow-rgb), 0.45), transparent 70%),
       linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
@@ -1140,7 +1148,8 @@
   }
 
   .state-panel > span:not(.loader-ring):not(.state-icon) {
-    max-width: 440px;
+    max-width: min(440px, 100%);
+    overflow-wrap: anywhere;
     font-size: 12.5px;
     line-height: 1.7;
     color: var(--muted);

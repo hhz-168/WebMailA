@@ -168,6 +168,9 @@ function apply() {
     document.documentElement.dataset.theme = themeState.resolved
     document.documentElement.dataset.scheme = themeState.scheme
     document.documentElement.style.colorScheme = themeState.scheme
+    // Keep the pre-paint inline background (theme-init.js) in sync,
+    // or overscroll / rubber-banding shows the previous theme.
+    document.documentElement.style.background = themeMeta(themeState.resolved).background
     const meta = document.querySelector('meta[name="theme-color"]')
     if (meta) meta.setAttribute('content', themeMeta(themeState.resolved).metaColor)
   }
@@ -197,7 +200,8 @@ export function initTheme() {
     if (themeState.mode === 'system') apply()
   })
   window.addEventListener('storage', (e) => {
-    if (e.key === THEME_STORAGE_KEY) {
+    // e.key === null means localStorage.clear() in another tab.
+    if (e.key === THEME_STORAGE_KEY || e.key === null) {
       themeState.mode = parseThemeMode(e.newValue)
       apply()
     }

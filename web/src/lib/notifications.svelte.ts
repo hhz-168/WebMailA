@@ -173,7 +173,7 @@ export function clearNotifications() {
 // stale. Storage events fire only in other tabs, so no echo loop.
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
-    if (e.key !== NOTIFICATIONS_STORAGE_KEY) return
+    if (e.key !== NOTIFICATIONS_STORAGE_KEY && e.key !== null) return // null = clear() in another tab
     const next = parseNotifications(e.newValue)
     notificationItems.splice(0, notificationItems.length, ...next)
   })

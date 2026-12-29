@@ -3331,7 +3331,7 @@
     font-size: 11.5px;
     font-weight: 750;
     color: #fffaf3;
-    background: var(--rose);
+    background: var(--rose-solid);
     transition: filter 0.15s var(--ease);
   }
 

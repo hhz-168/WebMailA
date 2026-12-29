@@ -1575,7 +1575,7 @@
     padding: 0 10px 0 16px;
     color: #f8f2e7;
     background:
-      radial-gradient(260px 100px at 6% 0%, rgba(72, 152, 126, 0.5), transparent 70%),
+      radial-gradient(260px 100px at 6% 0%, rgba(var(--band-glow-rgb), 0.5), transparent 70%),
       linear-gradient(120deg, var(--band-1) 0%, var(--band-2) 100%);
   }
 
@@ -2222,7 +2222,7 @@
     font-weight: 850;
     line-height: 1;
     color: #fff6ee;
-    background: linear-gradient(180deg, #f67b4d, #e75d2d);
+    background: linear-gradient(180deg, var(--btn-ember-top), var(--btn-ember-bottom));
     box-shadow: 0 4px 10px -6px rgba(226, 92, 42, 0.7);
   }
 

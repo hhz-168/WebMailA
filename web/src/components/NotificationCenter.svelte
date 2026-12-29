@@ -235,7 +235,7 @@
     font-weight: 800;
     line-height: 1;
     color: #fffaf3;
-    background: var(--ember);
+    background: var(--ember-solid);
     box-shadow: 0 0 0 2px var(--surface);
   }
 

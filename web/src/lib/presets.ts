@@ -15,6 +15,12 @@ export interface MailPreset {
   smtpSecurity: string
   /** Login method to select; undefined = leave current. */
   authMode?: 'password' | 'microsoftOAuth2'
+  /**
+   * Known-unusable provider setup. The chip remains clickable so its
+   * explanation is reachable, but applying it must not mutate the form
+   * or overwrite an existing OAuth/password account.
+   */
+  unsupported?: boolean
   hint: string
 }
 
@@ -53,7 +59,8 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 587,
     smtpSecurity: 'starttls',
     authMode: 'password',
-    hint: '商務 Microsoft 365 IMAP 強制 OAuth2，基本驗證已在所有租戶停用且無法重新開啟，應用程式密碼也無效；本版 Microsoft OAuth2 僅支援個人帳號，商務帳號目前無法使用。'
+    unsupported: true,
+    hint: '商務 Microsoft 365 IMAP 強制 OAuth2，基本驗證已在所有租戶停用且無法重新開啟，應用程式密碼也無效；本版 Microsoft OAuth2 僅支援個人帳號，商務帳號目前無法使用。此選項只顯示說明，不會套用或儲存，以免覆寫既有帳號設定。'
   },
   {
     id: 'yahoo',
@@ -159,6 +166,38 @@ export interface PresetFormFields {
   smtpHost: string
   smtpPort: number
   smtpSecurity?: string
+  authMode?: string
+}
+
+function sameHost(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase()
+}
+
+/** The Microsoft 365 work/school host pair, however it was entered. */
+export function isMicrosoft365Hosts(imapHost: string, smtpHost: string): boolean {
+  return sameHost(imapHost, 'outlook.office365.com') && sameHost(smtpHost, 'smtp.office365.com')
+}
+
+export const M365_UNSUPPORTED_MESSAGE =
+  'Microsoft 365 商務／學校帳號封鎖 IMAP 與 SMTP 密碼登入，本程式無法使用這組伺服器設定；請改用 Outlook 網頁版或桌面版。為避免覆寫既有帳號，這組設定不能測試、儲存或同步。'
+
+/**
+ * Username to keep when switching presets. iCloud derives the local
+ * part; switching away must not leave that residue behind (blank means
+ * use the email address). A hand-typed different username is preserved.
+ */
+export function usernameForPreset(preset: MailPreset, email: string, username: string): string {
+  const trimmedEmail = email.trim()
+  const local = trimmedEmail.split('@')[0] ?? ''
+  const trimmedUsername = username.trim()
+  if (preset.id === 'icloud') {
+    return local && (!trimmedUsername || trimmedUsername === trimmedEmail)
+      ? local
+      : username
+  }
+  return trimmedUsername && !trimmedUsername.includes('@') && trimmedUsername === local
+    ? ''
+    : username
 }
 
 export function matchPreset(form: PresetFormFields): MailPreset | null {
@@ -176,7 +215,11 @@ export function matchPreset(form: PresetFormFields): MailPreset | null {
         // "none" must not light the Gmail chip or show its hint as if
         // the form matched the provider's documented setup.
         (form.imapSecurity === undefined || p.imapSecurity === form.imapSecurity) &&
-        (form.smtpSecurity === undefined || p.smtpSecurity === form.smtpSecurity)
+        (form.smtpSecurity === undefined || p.smtpSecurity === form.smtpSecurity) &&
+        // A preset that fixes the auth mode only matches a form
+        // actually in that mode; identical hosts in password mode must
+        // not light the OAuth Outlook chip (or vice versa).
+        (p.authMode === undefined || form.authMode === undefined || form.authMode === p.authMode)
     ) ?? null
   )
 }
@@ -212,7 +255,7 @@ export function presetWouldOverwriteManualConfig(
   form: PresetFormFields,
   preset: MailPreset
 ): boolean {
-  if (preset.id === 'custom') return false
+  if (preset.id === 'custom' || preset.unsupported) return false
   if (!form.imapHost.trim() && !form.smtpHost.trim()) return false
   if (matchPreset(form)) return false
   return (

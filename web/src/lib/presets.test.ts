@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  isMicrosoft365Hosts,
   MAIL_PRESETS,
   matchPreset,
   presetWouldOverwriteManualConfig,
-  resolveActivePreset
+  resolveActivePreset,
+  usernameForPreset
 } from './presets'
 
 const gmailForm = {
@@ -105,5 +107,42 @@ describe('presetWouldOverwriteManualConfig', () => {
     const sameAsGmailButManualSecurity = { ...gmailForm, imapSecurity: 'none' }
     // Hosts/ports already equal the target; only encryption changes.
     expect(presetWouldOverwriteManualConfig(sameAsGmailButManualSecurity, byId['gmail'])).toBe(false)
+  })
+})
+
+
+describe('Microsoft 365 unsupported preset', () => {
+  it('is marked unsupported and host-pair detection is exact', () => {
+    expect(byId['microsoft365'].unsupported).toBe(true)
+    expect(isMicrosoft365Hosts(' OUTLOOK.Office365.com ', 'smtp.office365.com')).toBe(true)
+    // Personal Outlook shares the IMAP host but must remain usable.
+    expect(isMicrosoft365Hosts('outlook.office365.com', 'smtp-mail.outlook.com')).toBe(false)
+    expect(presetWouldOverwriteManualConfig(manualForm, byId['microsoft365'])).toBe(false)
+  })
+
+  it('auth mode is part of preset matching', () => {
+    const outlook = {
+      imapHost: 'outlook.office365.com',
+      imapPort: 993,
+      imapSecurity: 'tls',
+      smtpHost: 'smtp-mail.outlook.com',
+      smtpPort: 587,
+      smtpSecurity: 'starttls'
+    }
+    expect(matchPreset({ ...outlook, authMode: 'microsoftOAuth2' })?.id).toBe('outlook-personal')
+    expect(matchPreset({ ...outlook, authMode: 'password' })).toBeNull()
+    expect(matchPreset({ ...gmailForm, authMode: 'microsoftOAuth2' })).toBeNull()
+  })
+})
+
+describe('usernameForPreset', () => {
+  it('derives iCloud local part and clears only that residue elsewhere', () => {
+    expect(usernameForPreset(byId['icloud'], 'ken@example.com', '')).toBe('ken')
+    expect(usernameForPreset(byId['icloud'], 'ken@example.com', 'ken@example.com')).toBe('ken')
+    expect(usernameForPreset(byId['gmail'], 'ken@example.com', 'ken')).toBe('')
+    expect(usernameForPreset(byId['gmail'], 'ken@example.com', 'ken.work')).toBe('ken.work')
+    expect(usernameForPreset(byId['gmail'], 'ken@example.com', 'other@example.com')).toBe(
+      'other@example.com'
+    )
   })
 })

@@ -53,7 +53,8 @@ export function initDensity() {
   apply()
   if (typeof window === 'undefined') return
   window.addEventListener('storage', (e) => {
-    if (e.key === DENSITY_STORAGE_KEY) {
+    // e.key === null means localStorage.clear() in another tab.
+    if (e.key === DENSITY_STORAGE_KEY || e.key === null) {
       densityState.mode = parseDensityMode(e.newValue)
       apply()
     }

@@ -41,9 +41,14 @@
   import { densityState } from '@/lib/density.svelte'
   import { DRAG_THREADS } from '@/lib/drag'
   import {
+    LIST_METRICS,
+    captureScrollAnchor,
     computeGridMetrics,
     computeVirtualGrid,
-    computeVirtualWindow
+    computeVirtualWindow,
+    itemBounds,
+    restoreScrollTop,
+    type AnchorGeometry
   } from '@/lib/virtual'
 
   interface Props {
@@ -115,21 +120,30 @@
     busy = false
   }: Props = $props()
 
-  // Fixed metrics keep the virtualizer simple and the scrollbar accurate.
+  // Fixed metrics keep the virtualizer simple and the scrollbar
+  // accurate. LIST_METRICS (lib/virtual.ts) is the single source;
+  // CSS must not restate these numbers (compact grid overlap bug).
   const compact = $derived(densityState.mode === 'compact')
-  const LIST_PAD_TOP = $derived(compact ? 6 : 10)
-  const LIST_PAD_BOTTOM = 12
-  const ROW_H = $derived(compact ? 86 : 108)
-  const ROW_GAP = $derived(compact ? 4 : 10)
+  const metrics = $derived(LIST_METRICS[compact ? 'compact' : 'normal'])
+  const LIST_PAD_TOP = $derived(metrics.listPadTop)
+  const LIST_PAD_BOTTOM = $derived(metrics.listPadBottom)
+  const ROW_H = $derived(metrics.rowHeight)
+  const ROW_GAP = $derived(metrics.rowGap)
   const LIST_OVERSCAN = 3
 
-  const GRID_PAD_TOP = $derived(compact ? 10 : 14)
-  const GRID_PAD_BOTTOM = 18
-  const GRID_SIDE = 18
-  const GRID_GAP = $derived(compact ? 10 : 16)
-  const GRID_MIN_CARD = 268
-  const GRID_CARD_H = $derived(compact ? 296 : 326)
+  const GRID_PAD_TOP = $derived(metrics.gridPadTop)
+  const GRID_PAD_BOTTOM = $derived(metrics.gridPadBottom)
+  const GRID_SIDE = $derived(metrics.gridSide)
+  const GRID_GAP = $derived(metrics.gridGap)
+  const GRID_MIN_CARD = $derived(metrics.gridMinCard)
+  const GRID_CARD_H = $derived(metrics.gridCardHeight)
   const GRID_OVERSCAN = 1
+
+  function anchorGeometry(m: typeof metrics, cols: number): AnchorGeometry {
+    return layout === 'grid'
+      ? { padTop: m.gridPadTop, itemHeight: m.gridCardHeight, gap: m.gridGap, columns: cols }
+      : { padTop: m.listPadTop, itemHeight: m.rowHeight, gap: m.rowGap, columns: 1 }
+  }
 
   let scrollEl: HTMLDivElement | undefined = $state()
   let scrollTop = $state(0)
@@ -232,6 +246,52 @@
       scrollEl.scrollTop = 0
       scrollTop = 0
     }
+  })
+
+  // Density switch: row/card heights change under a fixed pixel
+  // scrollTop, which used to teleport the reading position. Anchor
+  // on the first visible item (+ relative offset) with the OLD
+  // metrics, restore with the new ones; a selection that was on
+  // screen stays on screen.
+  let prevCompact: boolean | null = null
+  let prevMetrics = LIST_METRICS.normal
+  let prevColumns = 1
+  $effect(() => {
+    const nowCompact = compact
+    const nowMetrics = metrics
+    const nowColumns = columns
+    if (prevCompact === null) {
+      prevCompact = nowCompact
+      prevMetrics = nowMetrics
+      prevColumns = nowColumns
+      return
+    }
+    if (nowCompact === prevCompact) {
+      prevMetrics = nowMetrics
+      prevColumns = nowColumns
+      return
+    }
+    const oldMetrics = prevMetrics
+    const oldColumns = prevColumns
+    prevCompact = nowCompact
+    prevMetrics = nowMetrics
+    prevColumns = nowColumns
+    const el = scrollEl
+    if (!el || count === 0) return
+    const anchor = captureScrollAnchor(el.scrollTop, anchorGeometry(oldMetrics, oldColumns))
+    const selIdx = selectedThreadId
+      ? threads.findIndex((t) => t?.id === selectedThreadId)
+      : -1
+    const selWasVisible =
+      selIdx >= 0 &&
+      (() => {
+        const b = itemBounds(selIdx, anchorGeometry(oldMetrics, oldColumns))
+        return b.bottom > el.scrollTop && b.top < el.scrollTop + viewH
+      })()
+    const restored = restoreScrollTop(anchor, anchorGeometry(nowMetrics, nowColumns))
+    el.scrollTop = restored
+    scrollTop = el.scrollTop
+    if (selWasVisible) ensureVisible(selIdx)
   })
 
   // Expose live virtualization stats to the sidebar vault card.
@@ -482,7 +542,7 @@
       disabled={busy}
       onclick={() => onQuickAction(thread, qa.archiveAction!)}
       title={busy ? '上一項操作處理中，請稍候' : `${qa.archiveLabel}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
-      aria-label={qa.archiveLabel}
+      aria-label={`${qa.archiveLabel}「${thread.subject}」`}
     >
       {#if qa.archiveAction === 'inbox'}<RotateCcw size={14} />{:else}<Archive size={14} />{/if}
     </button>
@@ -495,7 +555,7 @@
       disabled={busy}
       onclick={() => onQuickAction(thread, 'junk')}
       title={busy ? '上一項操作處理中，請稍候' : '回報為垃圾郵件'}
-      aria-label="回報為垃圾郵件"
+      aria-label={`回報為垃圾郵件「${thread.subject}」`}
     >
       <ShieldAlert size={14} />
     </button>
@@ -508,7 +568,7 @@
       disabled={busy}
       onclick={() => onQuickAction(thread, thread.unread ? 'markRead' : 'markUnread')}
       title={busy ? '上一項操作處理中，請稍候' : thread.unread ? '標示為已讀' : '標示為未讀'}
-      aria-label={thread.unread ? '標示為已讀' : '標示為未讀'}
+      aria-label={`${thread.unread ? '標示為已讀' : '標示為未讀'}「${thread.subject}」`}
     >
       {#if thread.unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
     </button>
@@ -520,7 +580,7 @@
     disabled={busy}
     onclick={() => onQuickAction(thread, qa.deleteAction)}
     title={busy ? '上一項操作處理中，請稍候' : `${qa.deleteLabel}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
-    aria-label={qa.deleteLabel}
+    aria-label={`${qa.deleteLabel}「${thread.subject}」`}
   >
     <Trash2 size={14} />
   </button>
@@ -622,7 +682,7 @@
 
   <div class="list-body">
     {#if loading && count === 0}
-      <div class="skeletons scroll-area" aria-label="正在載入郵件" aria-busy="true">
+      <div class="skeletons scroll-area" role="status" aria-label="正在載入郵件" aria-busy="true">
         {#if layout === 'list'}
           {#each skeletonRows as n (n)}
             <div class="skeleton-row">
@@ -793,7 +853,7 @@
                           tabindex="-1"
                           disabled={busy}
                           title={`移除標籤「${lbl.name}」`}
-                          aria-label={`移除標籤「${lbl.name}」`}
+                          aria-label={`從「${thread.subject}」移除標籤「${lbl.name}」`}
                           onclick={(e) => {
                             e.stopPropagation()
                             onRemoveLabel(thread, lbl.id)
@@ -846,7 +906,7 @@
                         onToggleStar(thread)
                       }}
                       title={busy ? '上一項操作處理中，請稍候' : thread.latestFolder === 'drafts' ? '草稿不能加星號' : thread.starred ? '移除星號' : '加上星號 (S)'}
-                      aria-label={thread.starred ? '移除星號' : '加上星號'}
+                      aria-label={`${thread.starred ? '移除星號' : '加上星號'}「${thread.subject}」`}
                       aria-pressed={thread.starred}
                     >
                       <Star size={16} strokeWidth={2} fill={thread.starred ? 'currentColor' : 'none'} />
@@ -874,6 +934,8 @@
               <div
                 class="grid-row"
                 style:top={`${GRID_PAD_TOP + row.row * (GRID_CARD_H + GRID_GAP)}px`}
+                style:height={`${GRID_CARD_H}px`}
+                style:gap={`${GRID_GAP}px`}
                 style:grid-template-columns={`repeat(${gridWindow.columns}, minmax(0, 1fr))`}
               >
                 {#each row.items as item (item.thread?.id ?? `pending-${item.index}`)}
@@ -953,7 +1015,7 @@
                             onToggleStar(thread)
                           }}
                           title={busy ? '上一項操作處理中，請稍候' : thread.latestFolder === 'drafts' ? '草稿不能加星號' : thread.starred ? '移除星號' : '加上星號 (S)'}
-                          aria-label={thread.starred ? '移除星號' : '加上星號'}
+                          aria-label={`${thread.starred ? '移除星號' : '加上星號'}「${thread.subject}」`}
                           aria-pressed={thread.starred}
                         >
                           <Star size={15} strokeWidth={2.1} fill={thread.starred ? 'currentColor' : 'none'} />
@@ -1016,7 +1078,7 @@
                                 tabindex="-1"
                                 disabled={busy}
                                 title={`移除標籤「${lbl.name}」`}
-                                aria-label={`移除標籤「${lbl.name}」`}
+                                aria-label={`從「${thread.subject}」移除標籤「${lbl.name}」`}
                                 onclick={(e) => {
                                   e.stopPropagation()
                                   onRemoveLabel(thread, lbl.id)
@@ -1769,19 +1831,19 @@
 
   /* ---------- Grid cards ---------- */
   .grid-row {
+    /* Height/gap are stamped inline from LIST_METRICS (single
+       source shared with the virtualizer); do not restate here. */
     position: absolute;
     left: 18px;
     right: 18px;
     display: grid;
-    gap: 16px;
-    height: 326px;
   }
 
   .mail-card {
     position: relative;
     display: flex;
     flex-direction: column;
-    height: 326px;
+    height: 100%;
     min-width: 0;
     border-radius: 20px;
     overflow: hidden;
@@ -1989,7 +2051,7 @@
 
   .badge-unread {
     color: #fff;
-    background: linear-gradient(180deg, #c44a1f, #b8431a);
+    background: linear-gradient(180deg, var(--btn-ember-top), var(--btn-ember-bottom));
     box-shadow: 0 4px 10px -4px rgba(226, 92, 42, 0.7);
   }
 
@@ -2371,9 +2433,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 14px;
-    height: 14px;
-    margin-right: -3px;
+    width: 24px;
+    height: 24px;
+    margin: -5px -8px -5px -4px;
     border-radius: 50%;
     color: inherit;
     opacity: 0;
@@ -2435,8 +2497,6 @@
       opacity: 0.85;
       visibility: visible;
       pointer-events: auto;
-      width: 18px;
-      height: 18px;
     }
     .mini-action {
       width: 30px;

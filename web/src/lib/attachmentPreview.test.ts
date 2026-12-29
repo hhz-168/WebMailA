@@ -91,3 +91,13 @@ describe('pdf password prompt reason', () => {
     expect(pdfPasswordPrompt('2')).toEqual({ incorrect: false })
   })
 })
+
+describe('previewModeFor non-previewable images', () => {
+  it('HEIC/TIFF download instead of a broken image preview', () => {
+    for (const name of ['photo.heic', 'photo.HEIF', 'scan.tiff', 'scan.tif']) {
+      expect(previewModeFor(name, 'image')).toBe('none')
+    }
+    expect(previewModeFor('photo.jpg', 'image')).toBe('image')
+    expect(previewModeFor('photo.png')).toBe('image')
+  })
+})

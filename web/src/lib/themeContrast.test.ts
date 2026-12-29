@@ -58,6 +58,13 @@ const PAIRS: Array<[string, string, string]> = [
   ['md-text/card', '--md-text', '--card'],
   ['md-code-text/card', '--md-code-text', '--card'],
   ['button-text/forest-solid', '#fffaf3', '--forest-solid'],
+  ['button-text/ember-solid', '#fffaf3', '--ember-solid'],
+  ['button-text/rose-solid', '#fffaf3', '--rose-solid'],
+  ['button-text/btn-ember-top', '#fffaf3', '--btn-ember-top'],
+  ['button-text/btn-ember-bottom', '#fffaf3', '--btn-ember-bottom'],
+  ['button-text/btn-primary-top', '#fffaf3', '--btn-primary-top'],
+  ['button-text/btn-primary-hover-top', '#fffaf3', '--btn-primary-hover-top'],
+  ['button-text/btn-primary-hover-bottom', '#fffaf3', '--btn-primary-hover-bottom'],
   ['sidebar-text/sidebar-2', '#f4eee2', '--sidebar-2']
 ]
 

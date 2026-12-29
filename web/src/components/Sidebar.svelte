@@ -910,7 +910,7 @@
     pointer-events: none;
     z-index: -1;
     background:
-      radial-gradient(320px 220px at 8% 0%, rgba(60, 139, 114, 0.36), transparent 70%),
+      radial-gradient(320px 220px at 8% 0%, rgba(var(--band-glow-rgb), 0.36), transparent 70%),
       radial-gradient(280px 260px at 100% 86%, rgba(var(--ember-rgb), 0.16), transparent 72%);
   }
 
@@ -937,7 +937,7 @@
     padding: 0 12px 0 10px;
     border-radius: 16px;
     color: #fffaf3;
-    background: linear-gradient(180deg, var(--btn-ember-top) 0%, var(--ember) 52%, var(--btn-ember-bottom) 100%);
+    background: linear-gradient(180deg, var(--btn-ember-top) 0%, var(--ember-solid) 52%, var(--btn-ember-bottom) 100%);
     box-shadow:
       0 16px 30px -14px rgba(226, 92, 42, 0.8),
       0 2px 0 rgba(255, 255, 255, 0.24) inset,
@@ -1007,7 +1007,7 @@
   .side-section-meta {
     font-size: 10.5px;
     font-weight: 650;
-    color: rgba(244, 238, 226, 0.34);
+    color: rgba(244, 238, 226, 0.56);
     padding-right: 10px;
   }
 
@@ -1111,7 +1111,7 @@
 
   .nav-item.active .nav-count {
     color: #fff8ef;
-    background: var(--ember);
+    background: var(--ember-solid);
   }
 
   .nav-item.active .nav-count.total {
@@ -1146,7 +1146,7 @@
   }
 
   .tree-row.intermediate {
-    color: rgba(244, 238, 226, 0.48);
+    color: rgba(244, 238, 226, 0.56);
   }
 
   .tree-row.intermediate .tree-item {
@@ -1157,8 +1157,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     flex: none;
     border-radius: 6px;
     color: inherit;
@@ -1176,7 +1176,7 @@
   }
 
   .tree-toggle-spacer {
-    width: 18px;
+    width: 24px;
     flex: none;
   }
 
@@ -1218,7 +1218,7 @@
 
   .tree-row.active .nav-count {
     color: #fff8ef;
-    background: var(--ember);
+    background: var(--ember-solid);
   }
 
   .label-dot {
@@ -1237,7 +1237,7 @@
   .label-total {
     font-size: 11px;
     font-weight: 650;
-    color: rgba(244, 238, 226, 0.38);
+    color: rgba(244, 238, 226, 0.56);
     font-variant-numeric: tabular-nums;
   }
 
@@ -1273,7 +1273,7 @@
     margin: 7px 0 0;
     font-size: 11px;
     line-height: 1.65;
-    color: rgba(244, 238, 226, 0.48);
+    color: rgba(244, 238, 226, 0.56);
   }
 
   .vault-card {
@@ -1321,7 +1321,7 @@
 
   .vault-title span {
     font-size: 10.5px;
-    color: rgba(244, 238, 226, 0.45);
+    color: rgba(244, 238, 226, 0.56);
   }
 
   .vault-path {
@@ -1361,7 +1361,7 @@
     display: inline-flex;
     align-items: center;
     flex: none;
-    color: rgba(244, 238, 226, 0.45);
+    color: rgba(244, 238, 226, 0.56);
     font-size: 10px;
     gap: 1px;
   }
@@ -1435,7 +1435,7 @@
     border-radius: 9px;
     font-size: 11.5px;
     font-weight: 650;
-    color: rgba(244, 238, 226, 0.55);
+    color: rgba(244, 238, 226, 0.56);
     transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
   }
 
@@ -1454,8 +1454,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 20px;
-    height: 20px;
+    width: 24px;
+    height: 24px;
     margin-right: 4px;
     border-radius: 6px;
     color: rgba(244, 238, 226, 0.6);
@@ -1508,8 +1508,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 6px;
     color: rgba(244, 238, 226, 0.75);
   }
@@ -1579,8 +1579,8 @@
   }
 
   .palette-dot {
-    width: 17px;
-    height: 17px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     flex: none;
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
@@ -1598,8 +1598,8 @@
   }
 
   .palette-custom {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     margin-left: auto;
     padding: 0;
     border: none;
@@ -1636,7 +1636,7 @@
 
   .editor-btn.primary {
     color: #fffaf3;
-    background: var(--ember);
+    background: var(--ember-solid);
   }
 
   .editor-btn.danger {

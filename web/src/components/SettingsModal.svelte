@@ -36,9 +36,12 @@
   import { densityState, setDensityMode, type DensityMode } from '@/lib/density.svelte'
   import { normalizeSafeImageSender } from '@/lib/remoteImages'
   import {
+    isMicrosoft365Hosts,
+    M365_UNSUPPORTED_MESSAGE,
     MAIL_PRESETS,
     presetWouldOverwriteManualConfig,
     resolveActivePreset,
+    usernameForPreset,
     type MailPreset
   } from '@/lib/presets'
   import {
@@ -367,6 +370,16 @@
   const imapReady = $derived(form.imapHost.trim().length > 0)
   const smtpReady = $derived(form.smtpHost.trim().length > 0)
   const activePreset = $derived(resolveActivePreset(selectedPresetId, form))
+  const microsoft365Blocked = $derived(isMicrosoft365Hosts(form.imapHost, form.smtpHost))
+  const footerDisabledReason = $derived.by(() => {
+    if (microsoft365Blocked) return M365_UNSUPPORTED_MESSAGE
+    if (loading) return '設定載入中，請稍候'
+    if (microsoftWaiting) return '等待 Microsoft 登入完成中；可先關閉設定，授權完成後重新開啟確認'
+    if (busy) return '目前有設定作業進行中，請等它完成'
+    if (loadError) return `設定載入失敗：${loadError}`
+    if (!imapReady) return '請先填寫 IMAP 伺服器'
+    return ''
+  })
   const credentialReadyNow = $derived(
     form.authMode === 'microsoftOAuth2'
       ? microsoftConnected && !microsoftNeedsRelogin
@@ -389,17 +402,25 @@
       serverFolders.map((f) => f.name)
     )
   )
-  // A blank password field keeps the stored password on save, so after
-  // switching servers the old provider's password would silently be
-  // reused for the new host unless the user is told.
+  // Backend contract: if account identity (email or either host)
+  // changes and no new password is supplied, the stored password is
+  // cleared rather than sent to the new server. Warn in those terms.
   const passwordForOtherServer = $derived.by(() => {
     if (form.authMode !== 'password') return false
-    if (!hasPassword && !form.password) return false
+    if (!hasPassword || form.password) return false
     if (!baselineJson) return false
     try {
-      const base = JSON.parse(baselineJson) as { imapHost?: string }
-      const baseHost = (base.imapHost ?? '').trim().toLowerCase()
-      return baseHost !== '' && baseHost !== form.imapHost.trim().toLowerCase()
+      const base = JSON.parse(baselineJson) as {
+        email?: string
+        imapHost?: string
+        smtpHost?: string
+      }
+      const norm = (v: string | undefined) => (v ?? '').trim().toLowerCase()
+      return (
+        norm(base.email) !== norm(form.email) ||
+        norm(base.imapHost) !== norm(form.imapHost) ||
+        norm(base.smtpHost) !== norm(form.smtpHost)
+      )
     } catch {
       return false
     }
@@ -558,6 +579,13 @@
   }
 
   async function applyPreset(preset: MailPreset) {
+    if (preset.unsupported) {
+      // Explanation only: never mutate hosts/authMode, so an existing
+      // personal Outlook OAuth setup cannot be overwritten by a click.
+      selectedPresetId = preset.id
+      errorMessage = ''
+      return
+    }
     // Switching between known presets is reversible (click the old
     // chip back; email/name/password/client ID are never touched), but
     // a hand-entered server config matches no chip and would be lost.
@@ -572,6 +600,9 @@
     }
     editVersion += 1
     selectedPresetId = preset.id
+    if (preset.id === 'custom') {
+      form.username = usernameForPreset(preset, form.email, form.username)
+    }
     if (preset.id !== 'custom') {
       form.imapHost = preset.imapHost
       form.imapPort = preset.imapPort
@@ -580,13 +611,7 @@
       form.smtpPort = preset.smtpPort
       form.smtpSecurity = preset.smtpSecurity
       if (preset.authMode) form.authMode = preset.authMode
-      if (preset.id === 'icloud') {
-        // iCloud IMAP username is usually the part before @.
-        const local = form.email.trim().split('@')[0]
-        if (local && (!form.username.trim() || form.username.trim() === form.email.trim())) {
-          form.username = local
-        }
-      }
+      form.username = usernameForPreset(preset, form.email, form.username)
     }
     markTestStale()
     errorMessage = ''
@@ -678,7 +703,7 @@
    * modal polls settings until the grant lands (or 5 minutes pass).
    */
   async function handleMicrosoftLogin() {
-    if (busy || microsoftWaiting) return
+    if (busy || microsoftWaiting || rejectMicrosoft365()) return
     microsoftStarting = true
     errorMessage = ''
     try {
@@ -752,8 +777,15 @@
     }
   }
 
+  function rejectMicrosoft365(): boolean {
+    if (!microsoft365Blocked) return false
+    errorMessage = M365_UNSUPPORTED_MESSAGE
+    pushToast('Microsoft 365 商務帳號無法使用', 'error', M365_UNSUPPORTED_MESSAGE)
+    return true
+  }
+
   async function handleTest() {
-    if (busy || microsoftWaiting) return
+    if (busy || microsoftWaiting || rejectMicrosoft365()) return
     testing = true
     errorMessage = ''
     testResult = null
@@ -784,7 +816,7 @@
   }
 
   async function handleSave(options?: { silent?: boolean }): Promise<SettingsPublic | null> {
-    if (busy || microsoftWaiting) return null
+    if (busy || microsoftWaiting || rejectMicrosoft365()) return null
     if (!(await confirmSaveDespiteTestFailure())) return null
     saving = true
     errorMessage = ''
@@ -808,7 +840,7 @@
   }
 
   async function handleSync() {
-    if (busy || microsoftWaiting) return
+    if (busy || microsoftWaiting || rejectMicrosoft365()) return
     // Sync saves first, so the failed-test guard applies here too.
     if (!(await confirmSaveDespiteTestFailure())) return
     syncing = true
@@ -1043,14 +1075,23 @@
                 type="button"
                 class="preset-chip"
                 class:active={activePreset?.id === preset.id}
+                class:unsupported={preset.unsupported}
+                aria-pressed={activePreset?.id === preset.id}
+                aria-disabled={preset.unsupported || undefined}
+                title={preset.unsupported ? '無法使用：點選查看說明（不會套用或覆寫目前設定）' : undefined}
                 onclick={() => void applyPreset(preset)}
               >
-                {preset.label}
+                {preset.label}{preset.unsupported ? '（無法使用）' : ''}
               </button>
             {/each}
           </div>
           {#if activePreset?.hint}
-            <p class="preset-hint"><CircleAlert size={13} />{activePreset.hint}</p>
+            <p class="preset-hint" role={activePreset.unsupported ? 'alert' : undefined}>
+              <CircleAlert size={13} />{activePreset.hint}
+            </p>
+          {/if}
+          {#if microsoft365Blocked}
+            <p class="preset-hint" role="alert"><CircleAlert size={13} />{M365_UNSUPPORTED_MESSAGE}</p>
           {/if}
         </section>
         <section class="card">
@@ -1130,7 +1171,7 @@
           {#if passwordForOtherServer}
             <p class="preset-hint" role="alert">
               <CircleAlert size={13} />
-              伺服器已變更：目前的密碼（已儲存或已輸入）可能是先前服務商的。密碼欄留空儲存會沿用本機已儲存的舊密碼，請確認已改填此服務商的密碼／應用程式密碼／授權碼。
+              帳號或伺服器已變更：若密碼欄留空，儲存／測試時本機舊密碼會被清除、不會送到新伺服器。請填入此帳號／服務商的新密碼、應用程式密碼或授權碼。
             </p>
           {/if}
           {#if isMicrosoftOAuth}
@@ -1721,13 +1762,17 @@
     {/if}
 
     <footer class="settings-foot">
+      {#if footerDisabledReason}
+        <p id="settings-foot-reason" class="sr-only" role="status">{footerDisabledReason}</p>
+      {/if}
       <div class="foot-left">
         <button
           type="button"
           class="btn btn-ember"
           onclick={() => void handleSync()}
-          disabled={loading || busy || microsoftWaiting || !imapReady}
-          title={imapReady ? '儲存設定並立即從 IMAP 收信' : '請先填寫 IMAP 伺服器'}
+          disabled={loading || busy || microsoftWaiting || !imapReady || microsoft365Blocked}
+          title={footerDisabledReason || '儲存設定並立即從 IMAP 收信'}
+          aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if syncing}
             <RotateCw size={15} class="spinning" />
@@ -1741,7 +1786,9 @@
           type="button"
           class="btn btn-outline"
           onclick={() => void handleTest()}
-          disabled={loading || busy || microsoftWaiting}
+          disabled={loading || busy || microsoftWaiting || microsoft365Blocked}
+          title={footerDisabledReason || '測試 IMAP 與 SMTP 連線'}
+          aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if testing}
             <RotateCw size={15} class="spinning" />
@@ -1758,7 +1805,9 @@
           type="button"
           class="btn btn-primary"
           onclick={() => void handleSave()}
-          disabled={loading || busy || microsoftWaiting || Boolean(loadError)}
+          disabled={loading || busy || microsoftWaiting || Boolean(loadError) || microsoft365Blocked}
+          title={footerDisabledReason || '儲存帳號設定'}
+          aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if saving}
             <RotateCw size={15} class="spinning" />
@@ -2364,6 +2413,21 @@
     border-color: rgba(var(--forest-rgb), 0.24);
   }
 
+  .preset-chip.unsupported {
+    opacity: 0.72;
+    text-decoration: line-through;
+    text-decoration-thickness: 1px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
   .preset-hint {
     display: flex;
     align-items: flex-start;
@@ -2653,7 +2717,7 @@
   }
 
   .toggle.on {
-    background: var(--forest, #2e6b4f);
+    background: var(--forest-solid, #1e5b48);
     border-color: transparent;
   }
 

@@ -302,7 +302,7 @@
     height: 30px;
     border-radius: 9px;
     color: #fff6ee;
-    background: linear-gradient(180deg, #f67b4d, #e75d2d);
+    background: linear-gradient(180deg, var(--btn-ember-top), var(--btn-ember-bottom));
     box-shadow: 0 8px 16px -10px rgba(226, 92, 42, 0.65);
     transition:
       filter 0.16s var(--ease),

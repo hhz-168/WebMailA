@@ -25,6 +25,8 @@
   --ember-soft: #fce8dc;
   --gold: #c4952b;
   --rose: #b4485a;
+  --ember-solid: #bf3f0e;
+  --rose-solid: #b4485a;
   --sky: #3e7cb1;
   --violet: #7c62a8;
 
@@ -74,10 +76,10 @@
   --code-1: #162a22;
   --code-2: #0e1d17;
   --btn-primary-top: #2b7560;
-  --btn-primary-hover-top: #33846d;
+  --btn-primary-hover-top: #2f7d66;
   --btn-primary-hover-bottom: #236953;
-  --btn-ember-top: #f67b4d;
-  --btn-ember-bottom: #e55c2c;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(var(--ink-rgb), 0.05);
   --shadow-sm: 0 8px 22px -12px rgba(var(--ink-rgb), 0.22);
@@ -132,6 +134,8 @@
   --ember-soft: #3d2517;
   --gold: #dcb45e;
   --rose: #e293a4;
+  --ember-solid: #bf3f0e;
+  --rose-solid: #9c3549;
   --sky: #84b8de;
   --violet: #b8a6de;
 
@@ -179,10 +183,10 @@
   --code-1: #162a22;
   --code-2: #0e1d17;
   --btn-primary-top: #2b7560;
-  --btn-primary-hover-top: #33846d;
+  --btn-primary-hover-top: #2f7d66;
   --btn-primary-hover-bottom: #236953;
-  --btn-ember-top: #f67b4d;
-  --btn-ember-bottom: #e55c2c;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-sm: 0 8px 22px -12px rgba(0, 0, 0, 0.55);
@@ -217,6 +221,8 @@
   --ember-soft: #fdeadd;
   --gold: #8a5f0c;
   --rose: #b03a5b;
+  --ember-solid: #a63e12;
+  --rose-solid: #b03a5b;
   --sky: #0f6cbd;
   --violet: #5b5fc7;
 
@@ -262,11 +268,11 @@
   --band-glow-rgb: 43, 136, 216;
   --code-1: #10283f;
   --code-2: #0a1e33;
-  --btn-primary-top: #2b88d8;
-  --btn-primary-hover-top: #1a74c4;
+  --btn-primary-top: #1a74c4;
+  --btn-primary-hover-top: #1668b4;
   --btn-primary-hover-bottom: #0d5aa8;
-  --btn-ember-top: #dd6835;
-  --btn-ember-bottom: #b84a1a;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(var(--ink-rgb), 0.05);
   --shadow-sm: 0 8px 22px -12px rgba(var(--ink-rgb), 0.22);
@@ -294,6 +300,8 @@
   --ember-soft: #fde7da;
   --gold: #96690f;
   --rose: #b03060;
+  --ember-solid: #a63e12;
+  --rose-solid: #b03060;
   --sky: #3e6fa8;
   --violet: #7a4f9e;
 
@@ -339,11 +347,11 @@
   --band-glow-rgb: 196, 74, 116;
   --code-1: #3d1826;
   --code-2: #2c101b;
-  --btn-primary-top: #c44a74;
-  --btn-primary-hover-top: #b83e68;
+  --btn-primary-top: #b83e68;
+  --btn-primary-hover-top: #a9345e;
   --btn-primary-hover-bottom: #9c2a50;
-  --btn-ember-top: #dd6835;
-  --btn-ember-bottom: #b84a1a;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(var(--ink-rgb), 0.05);
   --shadow-sm: 0 8px 22px -12px rgba(var(--ink-rgb), 0.22);
@@ -371,6 +379,8 @@
   --ember-soft: #fde7da;
   --gold: #96690f;
   --rose: #ad3a5c;
+  --ember-solid: #a63e12;
+  --rose-solid: #ad3a5c;
   --sky: #2e6fa8;
   --violet: #6558a8;
 
@@ -416,11 +426,11 @@
   --band-glow-rgb: 17, 154, 144;
   --code-1: #0c3532;
   --code-2: #082724;
-  --btn-primary-top: #119a90;
-  --btn-primary-hover-top: #0e8a80;
+  --btn-primary-top: #0e7c74;
+  --btn-primary-hover-top: #0b6e66;
   --btn-primary-hover-bottom: #0a6b64;
-  --btn-ember-top: #dd6835;
-  --btn-ember-bottom: #b84a1a;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(var(--ink-rgb), 0.05);
   --shadow-sm: 0 8px 22px -12px rgba(var(--ink-rgb), 0.22);
@@ -448,6 +458,8 @@
   --ember-soft: #3a2718;
   --gold: #e3c06a;
   --rose: #f0a3b8;
+  --ember-solid: #bf3f0e;
+  --rose-solid: #9c3549;
   --sky: #7cc0f5;
   --violet: #b3a8f2;
 
@@ -494,10 +506,10 @@
   --code-1: #0a1a30;
   --code-2: #060f1e;
   --btn-primary-top: #2b74c4;
-  --btn-primary-hover-top: #357fd0;
+  --btn-primary-hover-top: #2b74c4;
   --btn-primary-hover-bottom: #1b5fae;
-  --btn-ember-top: #f08a52;
-  --btn-ember-bottom: #d96f3a;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-sm: 0 8px 22px -12px rgba(0, 0, 0, 0.55);
@@ -525,6 +537,8 @@
   --ember-soft: #3a2a20;
   --gold: #e0c078;
   --rose: #eda9b8;
+  --ember-solid: #bf3f0e;
+  --rose-solid: #9c3549;
   --sky: #9cc4e4;
   --violet: #c2b4e6;
 
@@ -571,10 +585,10 @@
   --code-1: #1e1e1e;
   --code-2: #121212;
   --btn-primary-top: #557468;
-  --btn-primary-hover-top: #5f7f71;
+  --btn-primary-hover-top: #557468;
   --btn-primary-hover-bottom: #466356;
-  --btn-ember-top: #f08a52;
-  --btn-ember-bottom: #d96f3a;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-sm: 0 8px 22px -12px rgba(0, 0, 0, 0.55);
@@ -602,6 +616,8 @@
   --ember-soft: #3d2a1c;
   --gold: #e6c87a;
   --rose: #f2a9c4;
+  --ember-solid: #bf3f0e;
+  --rose-solid: #9c3549;
   --sky: #9cc8f0;
   --violet: #c9b8f5;
 
@@ -648,10 +664,10 @@
   --code-1: #1e183f;
   --code-2: #150f2e;
   --btn-primary-top: #7d5fd0;
-  --btn-primary-hover-top: #8668d8;
+  --btn-primary-hover-top: #7d5fd0;
   --btn-primary-hover-bottom: #5f45a8;
-  --btn-ember-top: #f08a52;
-  --btn-ember-bottom: #d96f3a;
+  --btn-ember-top: #c24e1e;
+  --btn-ember-bottom: #a63e12;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-sm: 0 8px 22px -12px rgba(0, 0, 0, 0.55);
@@ -831,7 +847,7 @@ select:focus-visible {
 
 .btn-ember {
   color: #fffaf3;
-  background: linear-gradient(180deg, var(--btn-ember-top) 0%, var(--ember) 55%, var(--btn-ember-bottom) 100%);
+  background: linear-gradient(180deg, var(--btn-ember-top) 0%, var(--ember-solid) 55%, var(--btn-ember-bottom) 100%);
   box-shadow:
     0 12px 24px -12px rgba(226, 92, 42, 0.75),
     inset 0 1px 0 rgba(255, 255, 255, 0.28);

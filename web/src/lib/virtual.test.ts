@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { computeGridMetrics, computeVirtualGrid, computeVirtualWindow, nextIndex } from './virtual'
+import { readFileSync } from 'node:fs'
+import {
+  LIST_METRICS,
+  captureScrollAnchor,
+  computeGridMetrics,
+  computeVirtualGrid,
+  computeVirtualWindow,
+  itemBounds,
+  nextIndex,
+  restoreScrollTop
+} from './virtual'
 
 describe('computeVirtualWindow', () => {
   it('returns an empty window for an empty collection', () => {
@@ -166,5 +176,52 @@ describe('nextIndex', () => {
     expect(nextIndex(4, 1, 5)).toBe(4)
     expect(nextIndex(0, -1, 5)).toBe(0)
     expect(nextIndex(2, 1, 5)).toBe(3)
+  })
+})
+
+describe('LIST_METRICS single source (compact grid overlap regression)', () => {
+  it('compact grid virtualizes and lays out at the same height/gap', () => {
+    expect(LIST_METRICS.compact.gridCardHeight).toBe(296)
+    expect(LIST_METRICS.compact.gridGap).toBe(10)
+    expect(LIST_METRICS.normal.gridCardHeight).toBe(326)
+    expect(LIST_METRICS.normal.gridGap).toBe(16)
+    expect(LIST_METRICS.compact.rowHeight).toBe(89)
+    // The component must stamp height/gap inline from the metrics,
+    // never restate them in CSS (326px CSS vs 296px virtualizer
+    // overlapped compact rows).
+    const src = readFileSync(new URL('../components/MailListView.svelte', import.meta.url), 'utf8')
+    expect(src).toContain('style:height={`${GRID_CARD_H}px`}')
+    expect(src).toContain('style:gap={`${GRID_GAP}px`}')
+    expect(src).not.toContain('height: 326px')
+    expect(src).not.toContain('compact ? 296')
+  })
+})
+
+describe('scroll anchor across density switches', () => {
+  const normalList = { padTop: 10, itemHeight: 108, gap: 10, columns: 1 }
+  const compactList = { padTop: 6, itemHeight: 89, gap: 4, columns: 1 }
+  it('keeps the first visible row at the same relative offset', () => {
+    const scrollTop = 10 + 40 * 118 + 59 // row 40, halfway through
+    const anchor = captureScrollAnchor(scrollTop, normalList)
+    expect(anchor.index).toBe(40)
+    expect(anchor.offsetRatio).toBeCloseTo(0.5)
+    const restored = restoreScrollTop(anchor, compactList)
+    expect(restored).toBeCloseTo(6 + 40 * 93 + 46.5)
+    // Round trip back to normal lands where we started.
+    const back = restoreScrollTop(captureScrollAnchor(restored, compactList), normalList)
+    expect(back).toBeCloseTo(scrollTop)
+  })
+  it('grid anchors convert through columns', () => {
+    const normalGrid = { padTop: 14, itemHeight: 326, gap: 16, columns: 3 }
+    const compactGrid = { padTop: 10, itemHeight: 296, gap: 10, columns: 3 }
+    const anchor = captureScrollAnchor(14 + 10 * 342 + 171, normalGrid)
+    expect(anchor.index).toBe(30)
+    expect(restoreScrollTop(anchor, compactGrid)).toBeCloseTo(10 + 10 * 306 + 153)
+    expect(itemBounds(31, compactGrid)).toEqual({ top: 10 + 10 * 306, bottom: 10 + 10 * 306 + 296 })
+  })
+  it('top of list stays at the top', () => {
+    const anchor = captureScrollAnchor(0, normalList)
+    expect(anchor.index).toBe(0)
+    expect(restoreScrollTop(anchor, compactList)).toBe(6)
   })
 })
