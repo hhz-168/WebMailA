@@ -469,8 +469,8 @@ export const api = {
     return request('/api/oauth/microsoft/disconnect', { method: 'POST' })
   },
 
-  sync(): Promise<SyncReport> {
-    return request<SyncReport>('/api/sync', { method: 'POST' })
+  sync(signal?: AbortSignal): Promise<SyncReport> {
+    return request<SyncReport>('/api/sync', { method: 'POST', signal })
   },
 
   syncStatus(): Promise<SyncStatus> {

@@ -53,6 +53,7 @@
     preserveDirtyFields
   } from '@/lib/settingsFolders'
   import { applyRemoteImageSettings } from '@/lib/remoteImages.svelte'
+  import { SYNC_WAIT_TIMEOUT_MS, syncTimeoutMessage, syncWaitText } from '@/lib/syncUi'
 
   type SettingsCategory = 'account' | 'sync' | 'appearance' | 'security' | 'data'
   const CATEGORIES: Array<{ id: SettingsCategory; label: string; hint: string }> = [
@@ -206,6 +207,8 @@
   let saving = $state(false)
   let testing = $state(false)
   let syncing = $state(false)
+  let syncElapsedSec = $state(0)
+  let syncTimeoutNotice = $state('')
   let showPassword = $state(false)
   let hasPassword = $state(false)
   let microsoftConnected = $state(false)
@@ -844,25 +847,54 @@
     // Sync saves first, so the failed-test guard applies here too.
     if (!(await confirmSaveDespiteTestFailure())) return
     syncing = true
+    syncElapsedSec = 0
+    syncTimeoutNotice = ''
     errorMessage = ''
     syncResult = null
+    // A manual sync walks every checked folder (plus discovery and
+    // flag write-back), so it can legitimately take minutes. Show
+    // elapsed seconds + the backend's per-folder state (the existing
+    // 5s idleStatus poll) instead of a bare spinner, and stop
+    // *waiting* after SYNC_WAIT_TIMEOUT_MS: aborting the fetch does
+    // not cancel the backend sync, and clearing `syncing` re-enables
+    // the close button instead of locking the dialog forever.
+    const startedAt = Date.now()
+    const tickTimer = setInterval(() => {
+      syncElapsedSec = Math.floor((Date.now() - startedAt) / 1000)
+    }, 1000)
+    const controller = new AbortController()
+    let timedOut = false
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     try {
       const saved = await api.saveSettings(buildPayload())
       hydrate(saved)
       testStale = false
       justSaved = true
       await onSaved(saved)
-      const report = await api.sync()
+      timeoutTimer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, SYNC_WAIT_TIMEOUT_MS)
+      const report = await api.sync(controller.signal)
       syncResult = report
       await onSynced(report)
+      void refreshIdleStatus()
       const addedText =
         (report.added > 0 ? `新增 ${report.added} 封郵件` : '沒有新郵件') +
         (report.backfilled ? `，補抓舊信 ${report.backfilled} 封` : '')
       pushToast(`同步完成：${addedText}`, 'success', `${report.folders?.length ?? 1} 個資料夾共 ${report.totalInMailbox} 封，檢查 ${report.fetched} 封，略過 ${report.skipped} 封已存在郵件`)
     } catch (err) {
-      errorMessage = (err as Error).message || '同步郵件失敗'
-      pushToast('同步郵件失敗', 'error', errorMessage)
+      if (timedOut) {
+        syncTimeoutNotice = syncTimeoutMessage(Math.round(SYNC_WAIT_TIMEOUT_MS / 1000))
+        pushToast('同步等待逾時', 'info', syncTimeoutNotice)
+        void refreshIdleStatus()
+      } else {
+        errorMessage = (err as Error).message || '同步郵件失敗'
+        pushToast('同步郵件失敗', 'error', errorMessage)
+      }
     } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      clearInterval(tickTimer)
       syncing = false
     }
   }
@@ -1749,6 +1781,13 @@
             <div><span>更新狀態</span><strong>{syncResult.updated}</strong></div>
             <div><span>已存在略過</span><strong>{syncResult.skipped}</strong></div>
           </div>
+          {#if syncResult.notices?.length}
+            <ul class="sync-notices">
+              {#each syncResult.notices.slice(0, 5) as msg, i (i)}
+                <li>{msg}</li>
+              {/each}
+            </ul>
+          {/if}
           {#if syncResult.errors.length > 0}
             <ul class="sync-errors">
               {#each syncResult.errors.slice(0, 5) as msg, i (i)}
@@ -1762,6 +1801,11 @@
     {/if}
 
     <footer class="settings-foot">
+      {#if syncing}
+        <p class="sync-wait" role="status" aria-live="polite">{syncWaitText(syncElapsedSec, idleStatus)}</p>
+      {:else if syncTimeoutNotice}
+        <p class="sync-wait" role="status">{syncTimeoutNotice}</p>
+      {/if}
       {#if footerDisabledReason}
         <p id="settings-foot-reason" class="sr-only" role="status">{footerDisabledReason}</p>
       {/if}
@@ -1776,7 +1820,7 @@
         >
           {#if syncing}
             <RotateCw size={15} class="spinning" />
-            正在同步收信…
+            正在同步收信…（已等待 {syncElapsedSec} 秒）
           {:else}
             <RefreshCw size={15} />
             立即同步收信
@@ -2593,6 +2637,22 @@
     font-size: 11.5px;
     line-height: 1.6;
     color: var(--danger);
+  }
+
+  .sync-notices {
+    margin: 9px 0 0;
+    padding-left: 18px;
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: var(--muted, inherit);
+  }
+
+  .sync-wait {
+    flex: 1 1 100%;
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted, inherit);
   }
 
   .settings-dock {

@@ -356,6 +356,8 @@ export interface SyncReport {
   updated: number
   skipped: number
   errors: string[]
+  /** Non-error explanations (e.g. flag ops auto-cleared as already applied / gone). */
+  notices?: string[]
   incremental?: boolean
   lastUid?: number
   flagsChanged?: number

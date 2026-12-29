@@ -166,6 +166,11 @@ pub struct SyncReport {
     /// Total older messages backfilled after a syncLimit raise.
     #[serde(default)]
     pub backfilled: usize,
+    /// Non-error explanations (e.g. queued flag ops that turned out to
+    /// be already applied / gone on the server and were auto-cleared).
+    /// Kept out of `errors` so they never block flag reconcile.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 impl SyncReport {
@@ -187,6 +192,7 @@ impl SyncReport {
             flags_changed: folders.iter().map(|f| f.flags_changed).sum(),
             label_sync_supported: None,
             backfilled: folders.iter().map(|f| f.backfilled).sum(),
+            notices: Vec::new(),
             folders,
         };
         if report.folder.is_empty() {
@@ -1074,6 +1080,7 @@ pub fn sync_folders(
     // skip the flag reconcile this run (import still proceeds).
     let flush = push_flag_ops_on_session(store, &mut session, &account);
     let flush_failed = !flush.errors.is_empty();
+    let mut flag_notices = flush.notices.clone();
 
     let mut reports: Vec<FolderSyncReport> = Vec::new();
     // (report index, folder, uid_validity): the report index is kept
@@ -1147,6 +1154,7 @@ pub fn sync_folders(
             match store.queue_flag_migration(&entries, include_labels) {
                 Ok(_) => {
                     let migration_flush = push_flag_ops_on_session(store, &mut session, &account);
+                    flag_notices.extend(migration_flush.notices.iter().cloned());
                     if migration_flush.errors.is_empty() {
                         migration_ok = true;
                         // Only folders whose flags were actually read
@@ -1218,6 +1226,7 @@ pub fn sync_folders(
         }
     }
     let mut report = SyncReport::aggregate(reports);
+    report.notices = flag_notices;
     report.label_sync_supported = store.label_sync_supported();
     Ok(report)
 }
@@ -1698,6 +1707,64 @@ pub struct FlagPushReport {
     pub pushed: usize,
     /// Human-readable failures; those ops stay queued for the next sync.
     pub errors: Vec<String>,
+    /// Ops resolved without a (further) STORE: the server flags already
+    /// matched, or the UID no longer exists in that folder (moved /
+    /// deleted elsewhere). Informational only — these must NOT count
+    /// as failures, or one already-applied flag would block the flag
+    /// reconcile and be retried forever.
+    pub notices: Vec<String>,
+}
+
+/// Outcome of checking one queued flag op against the flags the server
+/// currently reports for that UID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagVerify {
+    /// Server flags already match the op (add present, remove absent).
+    Satisfied,
+    /// UID not present in the folder any more (moved / deleted by
+    /// another client); that location can never be STOREd again.
+    Gone,
+    /// UID exists but the flags do not match yet; STORE / retry.
+    Unsatisfied,
+}
+
+/// Wire names for the flags a FETCH returned (`\Seen`, keywords, ...).
+fn flag_names(flags: &[Flag]) -> Vec<String> {
+    flags
+        .iter()
+        .filter_map(|flag| match flag {
+            Flag::Seen => Some("\\Seen".to_string()),
+            Flag::Answered => Some("\\Answered".to_string()),
+            Flag::Flagged => Some("\\Flagged".to_string()),
+            Flag::Deleted => Some("\\Deleted".to_string()),
+            Flag::Draft => Some("\\Draft".to_string()),
+            Flag::Recent => Some("\\Recent".to_string()),
+            Flag::Custom(name) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Decide whether a queued op is done, given the server's current flags
+/// for the UID (`None` = UID absent from the folder). Used both as the
+/// pre-STORE check (already-applied flags need no STORE — Outlook in
+/// particular sends no untagged FETCH for a no-change STORE, which used
+/// to look like a failure and retry forever) and to verify after a
+/// STORE whose FETCH response never arrived.
+fn decide_flag_verify(
+    current: Option<&[String]>,
+    add: &[String],
+    remove: &[String],
+) -> FlagVerify {
+    let Some(current) = current else {
+        return FlagVerify::Gone;
+    };
+    let present = |wanted: &str| current.iter().any(|f| f.eq_ignore_ascii_case(wanted));
+    if add.iter().all(|f| present(f)) && remove.iter().all(|f| !present(f)) {
+        FlagVerify::Satisfied
+    } else {
+        FlagVerify::Unsatisfied
+    }
 }
 
 /// Flush queued local flag changes to the IMAP server on a fresh
@@ -1716,12 +1783,17 @@ pub fn push_flag_ops(store: &Store, settings: &AccountSettings) -> Result<FlagPu
 /// Batched write-back: ops are grouped by (folder, UIDVALIDITY, add-set,
 /// remove-set) and applied with UID STORE over UID sets (chunked), so
 /// renaming a label mounted on thousands of messages is a handful of
-/// commands per folder. Non-silent STORE responses are verified per
-/// UID: a missing FETCH response or a flag that did not stick fails
-/// that group only and leaves its ops queued — one group's keyword
-/// failure must not globally degrade label sync or drop other ops.
-/// (The PERMANENTFLAGS probe during sync is the authoritative signal
-/// for servers that cannot create keywords at all.)
+/// commands per folder. Current FLAGS are fetched first: locations
+/// whose flags already match are completed without a STORE (Outlook
+/// sends no untagged FETCH for a no-change STORE, so STOREing them
+/// looked like a permanent failure), and locations whose UID is gone
+/// (moved/deleted elsewhere) are cleared instead of retried forever.
+/// A STORE whose FETCH response is missing is verified by re-fetching
+/// FLAGS before anything is failed. Only a flag that verifiably did
+/// not stick (or a transport error) leaves its ops queued — one
+/// group's keyword failure must not globally degrade label sync or
+/// drop other ops. (The PERMANENTFLAGS probe during sync is the
+/// authoritative signal for servers that cannot create keywords.)
 fn push_flag_ops_on_session(
     store: &Store,
     session: &mut imap::Session<imap::Connection>,
@@ -1809,14 +1881,6 @@ fn push_flag_ops_on_session(
         }
     }
 
-    let flag_present = |flags: &[Flag], wanted: &str| -> bool {
-        flags.iter().any(|f| match f {
-            Flag::Seen => wanted == "\\Seen",
-            Flag::Flagged => wanted == "\\Flagged",
-            Flag::Custom(name) => name.eq_ignore_ascii_case(wanted),
-            _ => false,
-        })
-    };
     let is_keyword = |flag: &str| !flag.starts_with('\\');
 
     // Currently SELECTed folder and its UIDVALIDITY.
@@ -1845,11 +1909,17 @@ fn push_flag_ops_on_session(
             continue;
         }
         // UID STORE against a nonexistent UID returns OK on many
-        // servers; confirm existence first so gone mail is not
-        // reported as synced.
+        // servers, and a no-change STORE may return no FETCH at all
+        // (Outlook), so fetch current FLAGS first: gone locations are
+        // cleared (that copy was moved/deleted; retrying can never
+        // succeed), already-matching locations complete without a
+        // STORE, and only the rest are STOREd below.
         let mut member_failed: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut existing: Vec<(String, u32)> = Vec::new();
+        let mut current_flags: std::collections::HashMap<u32, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut gone_locations = 0usize;
         let mut existence_check_failed = false;
         for chunk in members.chunks(500) {
             let set = chunk
@@ -1857,22 +1927,25 @@ fn push_flag_ops_on_session(
                 .map(|(_, uid)| uid.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            match session.uid_fetch(&set, "(UID)") {
+            match session.uid_fetch(&set, "(UID FLAGS)") {
                 Ok(fetches) => {
-                    let present: std::collections::HashSet<u32> =
-                        fetches.iter().filter_map(|f| f.uid).collect();
+                    for fetch in fetches.iter() {
+                        if let Some(uid) = fetch.uid {
+                            current_flags.insert(uid, flag_names(fetch.flags()));
+                        }
+                    }
                     for (email_id, uid) in chunk {
-                        if present.contains(uid) {
+                        if current_flags.contains_key(uid) {
                             existing.push((email_id.clone(), *uid));
                         } else {
-                            member_failed.insert(email_id.clone());
+                            gone_locations += 1;
                         }
                     }
                 }
                 Err(e) => {
                     existence_check_failed = true;
                     report.errors.push(format!(
-                        "確認郵件是否存在失敗（資料夾「{folder}」）：{e}"
+                        "確認郵件是否存在失敗（資料夾「{folder}」）：{e}，旗標同步保留待重試"
                     ));
                     break;
                 }
@@ -1884,10 +1957,24 @@ fn push_flag_ops_on_session(
             }
             continue;
         }
-        if !member_failed.is_empty() {
-            report.errors.push(format!(
-                "有 {} 封郵件已不存在於伺服器資料夾「{folder}」，旗標同步待下次同步校正",
-                member_failed.len()
+        if gone_locations > 0 {
+            report.notices.push(format!(
+                "有 {gone_locations} 個郵件位置已不存在於伺服器資料夾「{folder}」（可能已搬移或刪除），該位置的旗標同步已清除，不再重試"
+            ));
+        }
+        let already_satisfied = existing
+            .iter()
+            .filter(|(_, uid)| {
+                decide_flag_verify(
+                    current_flags.get(uid).map(|flags| flags.as_slice()),
+                    &add,
+                    &remove,
+                ) == FlagVerify::Satisfied
+            })
+            .count();
+        if already_satisfied > 0 {
+            report.notices.push(format!(
+                "有 {already_satisfied} 個郵件位置的旗標在伺服器資料夾「{folder}」已是目標狀態，已自動清除待同步，不再重試"
             ));
         }
 
@@ -1898,7 +1985,11 @@ fn push_flag_ops_on_session(
         let remove_system: Vec<&String> = remove.iter().filter(|f| !is_keyword(f)).collect();
         let remove_keywords: Vec<&String> = remove.iter().filter(|f| is_keyword(f)).collect();
 
-        let run_store = |session: &mut imap::Session<imap::Connection>,
+        // Locations resolved by re-verification after a STORE whose
+        // FETCH response never arrived (counted for the notice below).
+        let mut verified_after_missing = 0usize;
+        let mut gone_after_store = 0usize;
+        let mut run_store = |session: &mut imap::Session<imap::Connection>,
                              members: &[(String, u32)],
                              sign: char,
                              flags: &[&String],
@@ -1908,14 +1999,33 @@ fn push_flag_ops_on_session(
             if flags.is_empty() || members.is_empty() {
                 return;
             }
-            let flag_list = flags
+            let flag_strings: Vec<String> = flags.iter().map(|f| (*f).clone()).collect();
+            let (want_add, want_remove): (&[String], &[String]) = if expect_present {
+                (&flag_strings, &[])
+            } else {
+                (&[], &flag_strings)
+            };
+            // Skip locations already in the target state for this
+            // subset: STOREing them is a no-change STORE, which some
+            // servers (Outlook) answer without any FETCH response.
+            let pending: Vec<(String, u32)> = members
                 .iter()
-                .map(|f| f.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+                .filter(|(_, uid)| {
+                    decide_flag_verify(
+                        current_flags.get(uid).map(|current| current.as_slice()),
+                        want_add,
+                        want_remove,
+                    ) != FlagVerify::Satisfied
+                })
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            let flag_list = flag_strings.join(" ");
             let mut reported_not_stuck = false;
-            let mut reported_missing = false;
-            for chunk in members.chunks(200) {
+            let mut reported_missing_unsatisfied = false;
+            for chunk in pending.chunks(200) {
                 let set = chunk
                     .iter()
                     .map(|(_, uid)| uid.to_string())
@@ -1923,39 +2033,87 @@ fn push_flag_ops_on_session(
                     .join(",");
                 match session.uid_store(&set, format!("{sign}FLAGS ({flag_list})")) {
                     Ok(fetches) => {
-                        // Verify the change stuck (some servers silently
-                        // ignore keywords they do not support), and that
-                        // every UID got a FETCH response at all.
-                        let mut by_uid: std::collections::HashMap<u32, Vec<Flag>> =
+                        let mut by_uid: std::collections::HashMap<u32, Vec<String>> =
                             std::collections::HashMap::new();
                         for fetch in fetches.iter() {
                             if let Some(uid) = fetch.uid {
-                                by_uid.insert(uid, fetch.flags().to_vec());
+                                by_uid.insert(uid, flag_names(fetch.flags()));
                             }
                         }
+                        let mut missing: Vec<(String, u32)> = Vec::new();
                         for (email_id, uid) in chunk {
                             match by_uid.get(uid) {
                                 Some(flags_now) => {
-                                    for flag in flags {
-                                        if flag_present(flags_now, flag) != expect_present {
-                                            member_failed.insert(email_id.clone());
-                                            if !reported_not_stuck {
-                                                reported_not_stuck = true;
-                                                report.errors.push(format!(
-                                                    "伺服器未接受旗標 {flag} 的變更（資料夾「{folder}」），該批旗標同步保留待重試"
-                                                ));
+                                    if decide_flag_verify(
+                                        Some(flags_now.as_slice()),
+                                        want_add,
+                                        want_remove,
+                                    ) != FlagVerify::Satisfied
+                                    {
+                                        member_failed.insert(email_id.clone());
+                                        if !reported_not_stuck {
+                                            reported_not_stuck = true;
+                                            report.errors.push(format!(
+                                                "伺服器回傳的旗標仍未生效（{flag_list}，資料夾「{folder}」），該批旗標同步保留待重試"
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => missing.push((email_id.clone(), *uid)),
+                            }
+                        }
+                        // No FETCH response for these UIDs. That alone
+                        // is not a failure (no-change STOREs do this):
+                        // re-fetch FLAGS and decide from the truth.
+                        for verify_chunk in missing.chunks(500) {
+                            let verify_set = verify_chunk
+                                .iter()
+                                .map(|(_, uid)| uid.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            match session.uid_fetch(&verify_set, "(UID FLAGS)") {
+                                Ok(refetches) => {
+                                    let mut now_by_uid: std::collections::HashMap<
+                                        u32,
+                                        Vec<String>,
+                                    > = std::collections::HashMap::new();
+                                    for fetch in refetches.iter() {
+                                        if let Some(uid) = fetch.uid {
+                                            now_by_uid
+                                                .insert(uid, flag_names(fetch.flags()));
+                                        }
+                                    }
+                                    for (email_id, uid) in verify_chunk {
+                                        match decide_flag_verify(
+                                            now_by_uid.get(uid).map(|f| f.as_slice()),
+                                            want_add,
+                                            want_remove,
+                                        ) {
+                                            FlagVerify::Satisfied => {
+                                                verified_after_missing += 1;
+                                            }
+                                            FlagVerify::Gone => {
+                                                gone_after_store += 1;
+                                            }
+                                            FlagVerify::Unsatisfied => {
+                                                member_failed.insert(email_id.clone());
+                                                if !reported_missing_unsatisfied {
+                                                    reported_missing_unsatisfied = true;
+                                                    report.errors.push(format!(
+                                                        "伺服器未回傳部分郵件的旗標狀態，重新確認後仍未生效（資料夾「{folder}」），該批旗標同步保留待重試"
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
                                 }
-                                None => {
-                                    member_failed.insert(email_id.clone());
-                                    if !reported_missing {
-                                        reported_missing = true;
-                                        report.errors.push(format!(
-                                            "伺服器未回傳部分郵件的旗標狀態（資料夾「{folder}」），該批旗標同步保留待重試"
-                                        ));
+                                Err(e) => {
+                                    for (email_id, _) in verify_chunk {
+                                        member_failed.insert(email_id.clone());
                                     }
+                                    report.errors.push(format!(
+                                        "伺服器未回傳部分郵件的旗標狀態，且重新確認失敗（資料夾「{folder}」）：{e}，該批旗標同步保留待重試"
+                                    ));
                                 }
                             }
                         }
@@ -1965,7 +2123,7 @@ fn push_flag_ops_on_session(
                             member_failed.insert(email_id.clone());
                         }
                         report.errors.push(format!(
-                            "同步旗標到伺服器失敗（資料夾「{folder}」）：{e}"
+                            "同步旗標到伺服器失敗（資料夾「{folder}」）：{e}，該批旗標同步保留待重試"
                         ));
                     }
                 }
@@ -1976,6 +2134,17 @@ fn push_flag_ops_on_session(
         run_store(session, &existing, '-', &remove_system, false, &mut member_failed, &mut report);
         run_store(session, &existing, '+', &add_keywords, true, &mut member_failed, &mut report);
         run_store(session, &existing, '-', &remove_keywords, false, &mut member_failed, &mut report);
+
+        if verified_after_missing > 0 {
+            report.notices.push(format!(
+                "伺服器未回傳 {verified_after_missing} 個郵件位置的旗標變更回應（資料夾「{folder}」），重新確認旗標已生效，已自動清除待同步"
+            ));
+        }
+        if gone_after_store > 0 {
+            report.notices.push(format!(
+                "有 {gone_after_store} 個郵件位置在同步旗標後確認已不存在於伺服器資料夾「{folder}」（可能已搬移或刪除），該位置的旗標同步已清除，不再重試"
+            ));
+        }
 
         for (email_id, _) in &members {
             if member_failed.contains(email_id) {
@@ -5387,4 +5556,52 @@ JVBERi0xLjQ=\r\n\
         );
     }
 
+    #[test]
+    fn flag_verify_already_satisfied_needs_no_store() {
+        // Pre-STORE check: \Seen already on the server (the Outlook
+        // no-change-STORE case that used to retry forever).
+        let current = vec!["\\Seen".to_string()];
+        let add = vec!["\\Seen".to_string()];
+        assert_eq!(
+            decide_flag_verify(Some(&current), &add, &[]),
+            FlagVerify::Satisfied
+        );
+        // Remove already satisfied, and keyword matching is
+        // case-insensitive.
+        assert_eq!(
+            decide_flag_verify(Some(&[]), &[], &add),
+            FlagVerify::Satisfied
+        );
+        let keyword = vec!["$WMA1-Work".to_string()];
+        assert_eq!(
+            decide_flag_verify(Some(&keyword), &["$wma1-work".to_string()], &[]),
+            FlagVerify::Satisfied
+        );
+        assert_eq!(
+            flag_names(&[Flag::Seen, Flag::Flagged]),
+            vec!["\\Seen".to_string(), "\\Flagged".to_string()]
+        );
+    }
+
+    #[test]
+    fn flag_verify_missing_store_response_decided_by_refetch() {
+        // STORE returned no FETCH for the UID; the re-fetch decides:
+        // satisfied = done, absent = cleared, otherwise retry.
+        let add = vec!["\\Seen".to_string()];
+        let refetched = vec!["\\Seen".to_string(), "\\Flagged".to_string()];
+        assert_eq!(
+            decide_flag_verify(Some(&refetched), &add, &[]),
+            FlagVerify::Satisfied
+        );
+        assert_eq!(decide_flag_verify(None, &add, &[]), FlagVerify::Gone);
+        assert_eq!(
+            decide_flag_verify(Some(&[]), &add, &[]),
+            FlagVerify::Unsatisfied
+        );
+        // Remove that did not stick stays queued.
+        assert_eq!(
+            decide_flag_verify(Some(&refetched), &[], &add),
+            FlagVerify::Unsatisfied
+        );
+    }
 }
