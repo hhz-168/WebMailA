@@ -1,5 +1,6 @@
 import { apiUrl } from './api'
 import { isRemoteImageUrl } from './markdown'
+import { highlightSearchInDom } from './searchHighlight'
 import type { Attachment } from './types'
 
 export interface HtmlViewOptions {
@@ -7,6 +8,8 @@ export interface HtmlViewOptions {
   attachments: Attachment[]
   /** User opted in to remote images for this message. */
   loadRemoteImages: boolean
+  /** Normalized search terms to highlight in the body text. */
+  searchTerms?: string[]
 }
 
 const PLACEHOLDER_SVG =
@@ -76,8 +79,11 @@ function srcsetFirst(srcset: string): string {
 
 /**
  * Build a safe srcdoc document for the original-HTML view.
- * The iframe itself is sandboxed without allow-scripts /
- * allow-same-origin; this pass additionally:
+ * The iframe itself is sandboxed without allow-same-origin, and
+ * without allow-scripts except while search highlighting is active
+ * (then only the nonce-CSP'd navigation script below can run —
+ * mail scripts/handlers are stripped here and any survivor is
+ * blocked by the CSP); this pass additionally:
  * - removes scriptable/navigational elements (script, link, meta,
  *   base) while PRESERVING readable fallback content — form
  *   controls, iframe/object/template/noscript/canvas/frameset
@@ -583,16 +589,59 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     }
   })
 
+  // Search highlighting: wrap hits in <mark class="search-hit"> by
+  // splitting text nodes of the already-sanitized document. Hidden
+  // preheader text is skipped so navigation never lands on
+  // invisible marks. The navigation script (prev/next from the
+  // reader) is the ONLY script allowed, pinned by a per-document
+  // CSP nonce; it accepts just an index from the parent window.
+  const searchTerms = options.searchTerms ?? []
+  let searchHitCount = 0
+  if (searchTerms.length > 0 && doc.body) {
+    searchHitCount = highlightSearchInDom(doc.body, searchTerms, { skipHidden: true })
+  }
+
   if (!doc.head) {
     const head = doc.createElement('head')
     doc.documentElement.insertBefore(head, doc.documentElement.firstChild)
+  }
+  let navNonce = ''
+  if (searchHitCount > 0) {
+    const nonceBytes = new Uint8Array(16)
+    crypto.getRandomValues(nonceBytes)
+    const nonce = [...nonceBytes].map((b) => b.toString(16).padStart(2, '0')).join('')
+    navNonce = nonce
+    const csp = doc.createElement('meta')
+    csp.setAttribute('http-equiv', 'Content-Security-Policy')
+    csp.setAttribute(
+      'content',
+      `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
+        "img-src data: blob: http: https:; media-src data: blob: http: https:; " +
+        "font-src data: http: https:; connect-src 'none'; frame-src 'none'; " +
+        "object-src 'none'; base-uri 'none'; form-action 'none'"
+    )
+    doc.head.insertBefore(csp, doc.head.firstChild)
   }
   const style = doc.createElement('style')
   style.textContent =
     'html,body{display:block !important;visibility:visible !important;opacity:1 !important;' +
     'margin:0;padding:12px;background:#fff;color:#222;overflow-wrap:break-word;' +
     'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans TC",sans-serif;}' +
-    'img,video{max-width:100%;height:auto;}table{max-width:100%;}pre{overflow-x:auto;}'
+    'img,video{max-width:100%;height:auto;}table{max-width:100%;}pre{overflow-x:auto;}' +
+    'mark.search-hit{background:rgba(255,138,61,.45);color:inherit;padding:0 1px;border-radius:3px;}' +
+    'mark.search-hit.current{background:#e8590c;color:#fff;outline:2px solid rgba(232,89,12,.45);}'
   doc.head.appendChild(style)
-  return '<!doctype html>\n' + doc.documentElement.outerHTML
+  let out = '<!doctype html>\n' + doc.documentElement.outerHTML
+  if (navNonce) {
+    // Inject as a string: a DOM script element's nonce attribute is
+    // deliberately not serialized by outerHTML, which would leave
+    // the script nonce-less and blocked by our own CSP.
+    // External same-origin file, not inline code: srcdoc inherits
+    // the app CSP (script-src 'self'), which blocks inline scripts
+    // even nonce'd. The nonce still pins it against the meta CSP
+    // above, so no other script in the mail can run.
+    const nav = `<script nonce="${navNonce}" src="/search-hit-nav.js"></` + 'script>'
+    out = out.includes('</body>') ? out.replace('</body>', `${nav}</body>`) : out + nav
+  }
+  return out
 }

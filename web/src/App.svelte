@@ -2999,6 +2999,7 @@
             onBack={closeReader}
             busy={bulkBusy}
             onCompose={() => openCompose()}
+            searchQuery={debouncedQuery}
           />
         </div>
       </div>

@@ -23,6 +23,7 @@
     ReplyAll,
     RotateCcw,
     RotateCw,
+    Search,
     Star,
     Trash2,
     Users,
@@ -39,6 +40,7 @@
     firstName,
     folderLabel,
     formatFullDate,
+    highlightParts,
     formatInviteWhen,
     formatShortDate,
     previewText
@@ -53,6 +55,7 @@
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { buildHtmlSrcdoc, countRemoteImages } from '@/lib/htmlView'
+  import { countBodySearchHits, parseSearchHighlightTerms } from '@/lib/searchHighlight'
   import {
     countRemoteImagesInMarkdown,
     decideRemoteImages,
@@ -88,6 +91,8 @@
     onBack: () => void
     busy?: boolean
     onCompose: () => void
+    /** Active search query; body hits highlight with prev/next nav. */
+    searchQuery?: string
   }
 
   let {
@@ -111,7 +116,8 @@
     onDownload,
     onBack,
     busy = false,
-    onCompose
+    onCompose,
+    searchQuery = ''
   }: Props = $props()
 
   let expandedIds = $state<Set<string>>(new Set())
@@ -364,13 +370,14 @@
   function htmlSrcdoc(msg: Email): string {
     const html = htmlById[msg.id] ?? ''
     const load = remoteDecision(msg).load
-    const key = `${msg.id}|${load}|${html.length}|${msg.attachments.map((a) => a.id).join(',')}`
+    const key = `${msg.id}|${load}|${html.length}|${msg.attachments.map((a) => a.id).join(',')}|${bodyTerms.join('\u0001')}`
     const hit = srcdocCache.get(key)
     if (hit) return hit
     const built = buildHtmlSrcdoc(html, {
       emailId: msg.id,
       attachments: msg.attachments,
-      loadRemoteImages: load
+      loadRemoteImages: load,
+      searchTerms: bodyTerms
     })
     if (srcdocCache.size > 16) srcdocCache.clear()
     srcdocCache.set(key, built)
@@ -667,6 +674,159 @@
     if (!auth) return false
     return [auth.dkim, auth.spf, auth.dmarc].some((e) => e?.result.toLowerCase() === 'fail')
   }
+
+  // ---- Search highlighting + hit navigation ----
+  // Body terms highlight in both views (Markdown marks in this DOM,
+  // HTML marks inside the sandboxed iframe, driven by postMessage).
+  // The sequence spans every message in the thread: expanded
+  // messages contribute their rendered marks, collapsed ones an
+  // estimated count from their Markdown body — navigating onto a
+  // collapsed hit expands that message first.
+  const searchTerms = $derived(parseSearchHighlightTerms(searchQuery))
+  const bodyTerms = $derived(searchTerms.body)
+  let currentHit = $state(-1)
+  let hitTotal = $state(0)
+  let hitKey = ''
+  let hitAutoGo = false
+
+  type HitUnit =
+    | { kind: 'mark'; msgId: string; el: HTMLElement }
+    | { kind: 'iframe'; msgId: string; el: HTMLIFrameElement; local: number }
+    | { kind: 'collapsed'; msgId: string }
+
+  function isRendered(msg: Email, idx: number): boolean {
+    const isLatest = idx === messages.length - 1
+    return expandedIds.has(msg.id) && (isLatest || !groupOlder || showOlder)
+  }
+
+  function buildHitSequence(): HitUnit[] {
+    if (bodyTerms.length === 0 || !scrollEl) return []
+    const rendered = new Map<string, HitUnit[]>()
+    scrollEl
+      .querySelectorAll<HTMLElement>('mark.search-hit, iframe.html-view-frame')
+      .forEach((el) => {
+        const msgId = el.closest<HTMLElement>('[data-msg-id]')?.dataset.msgId ?? ''
+        if (!msgId) return
+        const list = rendered.get(msgId) ?? []
+        if (el.tagName === 'IFRAME') {
+          const frame = el as HTMLIFrameElement
+          const count = Number(frame.dataset.searchHitCount ?? 0)
+          for (let local = 0; local < count; local += 1) {
+            list.push({ kind: 'iframe', msgId, el: frame, local })
+          }
+        } else {
+          list.push({ kind: 'mark', msgId, el })
+        }
+        rendered.set(msgId, list)
+      })
+    const sequence: HitUnit[] = []
+    messages.forEach((msg, idx) => {
+      if (isRendered(msg, idx)) {
+        sequence.push(...(rendered.get(msg.id) ?? []))
+      } else {
+        const estimate = countBodySearchHits(bodyOverrideById[msg.id] ?? msg.bodyMd, bodyTerms)
+        for (let i = 0; i < estimate; i += 1) sequence.push({ kind: 'collapsed', msgId: msg.id })
+      }
+    })
+    return sequence
+  }
+
+  function postHitToFrame(frame: HTMLIFrameElement, local: number, scroll: boolean) {
+    frame.contentWindow?.postMessage(
+      { type: 'webmaila-search-hit', index: local, scroll },
+      '*'
+    )
+  }
+
+  function applyCurrentHit(scroll: boolean) {
+    const sequence = buildHitSequence()
+    hitTotal = sequence.length
+    if (sequence.length === 0) {
+      currentHit = -1
+      return
+    }
+    if (currentHit < 0) currentHit = 0
+    if (currentHit >= sequence.length) currentHit = sequence.length - 1
+    const unit = sequence[currentHit]
+    if (unit.kind === 'collapsed') {
+      // Expand the message holding this hit, then land on its first
+      // rendered mark once the DOM settles.
+      const targetMsgId = unit.msgId
+      showOlder = true
+      expandedIds = new Set([...expandedIds, targetMsgId])
+      requestAnimationFrame(() => {
+        setTimeout(() => {
+          const next = buildHitSequence()
+          hitTotal = next.length
+          const landed = next.findIndex((u) => u.msgId === targetMsgId && u.kind !== 'collapsed')
+          if (landed >= 0) currentHit = landed
+          applyCurrentHit(true)
+        }, 30)
+      })
+      return
+    }
+    scrollEl
+      ?.querySelectorAll('mark.search-hit.current')
+      .forEach((m) => m.classList.remove('current'))
+    scrollEl
+      ?.querySelectorAll<HTMLIFrameElement>('iframe.html-view-frame')
+      .forEach((frame) => postHitToFrame(frame, -1, false))
+    if (unit.kind === 'mark') {
+      unit.el.classList.add('current')
+      if (scroll) unit.el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    } else {
+      if (scroll) unit.el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      postHitToFrame(unit.el, unit.local, scroll)
+    }
+  }
+
+  function goHit(delta: number) {
+    if (hitTotal === 0) return
+    currentHit = (currentHit + delta + hitTotal) % hitTotal
+    applyCurrentHit(true)
+  }
+
+  function htmlHitCount(msg: Email): number {
+    if (bodyTerms.length === 0) return 0
+    return (htmlSrcdoc(msg).match(/data-search-hit="true"/g) ?? []).length
+  }
+
+  // Refresh totals after renders that change the marks (thread,
+  // query, view toggle, expand/collapse, HTML arriving). A new
+  // thread+query jumps to the first hit, like GitNoteA search.
+  $effect(() => {
+    const key = `${thread?.id ?? ''}|${searchQuery}`
+    void readerView
+    void expandedIds
+    void showOlder
+    void htmlById
+    void tab
+    if (key !== hitKey) {
+      hitKey = key
+      currentHit = bodyTerms.length > 0 ? 0 : -1
+      hitAutoGo = bodyTerms.length > 0
+    }
+    if (bodyTerms.length === 0) {
+      hitTotal = 0
+      currentHit = -1
+      hitAutoGo = false
+      return
+    }
+    const raf = requestAnimationFrame(() => {
+      setTimeout(() => {
+        const sequence = buildHitSequence()
+        hitTotal = sequence.length
+        if (hitAutoGo && sequence.length > 0) {
+          hitAutoGo = false
+          applyCurrentHit(true)
+        } else if (currentHit >= 0) {
+          applyCurrentHit(false)
+        }
+      }, 30)
+    })
+    return () => cancelAnimationFrame(raf)
+  })
+
 </script>
 
 <section class="reader" aria-label="閱讀窗格">
@@ -905,7 +1065,7 @@
     <div class="reader-scroll scroll-area" bind:this={scrollEl}>
       <div class="reader-inner">
         <header class="subject-block">
-          <h1 class="thread-subject" title={thread.subject}>{thread.subject}</h1>
+          <h1 class="thread-subject" title={thread.subject}>{#each highlightParts(thread.subject, searchQuery, 'subject') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</h1>
           {#if summary}
             {#each summary.labels as lid (lid)}
               {@const lm = labelMeta(lid)}
@@ -952,6 +1112,49 @@
           {/if}
         </header>
 
+        {#if bodyTerms.length > 0}
+          <div class="search-hit-bar" role="status" aria-label="搜尋命中導覽">
+            <Search size={14} strokeWidth={2.2} />
+            {#if hitTotal > 0}
+              <span class="search-hit-count">
+                內文命中 {hitTotal} 處 · 第 {currentHit + 1} / {hitTotal} 處
+              </span>
+            {:else}
+              <span class="search-hit-count">內文無命中（可能命中主旨、寄件人或附件名稱）</span>
+            {/if}
+            {#if summary?.searchMatchCounts && summary.searchMatchCounts.total > 0}
+              <span
+                class="search-hit-breakdown"
+                title="搜尋結果列表的命中分計（符合搜尋的郵件）"
+              >
+                {[summary.searchMatchCounts.subject > 0 ? `主旨 ${summary.searchMatchCounts.subject}` : '', summary.searchMatchCounts.sender > 0 ? `寄件人 ${summary.searchMatchCounts.sender}` : '', summary.searchMatchCounts.body > 0 ? `內文 ${summary.searchMatchCounts.body}` : ''].filter(Boolean).join(' · ')}
+              </span>
+            {/if}
+            <span class="search-hit-nav">
+              <button
+                type="button"
+                disabled={hitTotal === 0}
+                onclick={() => goHit(-1)}
+                title="上一處命中"
+                aria-label="上一處命中"
+              >
+                <ChevronUp size={15} />
+                上一處
+              </button>
+              <button
+                type="button"
+                disabled={hitTotal === 0}
+                onclick={() => goHit(1)}
+                title="下一處命中"
+                aria-label="下一處命中"
+              >
+                下一處
+                <ChevronDown size={15} />
+              </button>
+            </span>
+          </div>
+        {/if}
+
         <div class="messages">
           {#if groupOlder}
             <button
@@ -980,12 +1183,12 @@
             {@const detailsOpen = detailIds.has(msg.id)}
             {#if isLatest || !groupOlder || showOlder}
             {#if expanded}
-              <article class="message-card expanded" class:latest={isLatest}>
+              <article class="message-card expanded" class:latest={isLatest} data-msg-id={msg.id}>
                 <div class="msg-head">
                   <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={densityState.mode === 'compact' ? 30 : 34} />
                   <div class="msg-from">
                     <div class="msg-from-line">
-                      <span class="msg-sender" title={contactLabel(msg.from)}>{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
+                      <span class="msg-sender" title={contactLabel(msg.from)}>{#each highlightParts(isMe(msg.from.email) ? accountName : contactName(msg.from), searchQuery, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                       {#if isMe(msg.from.email)}<span class="you-chip">你</span>{/if}
                       {#if !msg.read}<span class="unread-pill">未讀</span>{/if}
                       {#if msg.folder === 'drafts'}<span class="draft-pill">草稿</span>{/if}
@@ -1246,34 +1449,38 @@
                   {#if readerView === 'html' && canShowHtml(msg)}
                     {#if htmlLoadingId === msg.id && !htmlById[msg.id]}
                       <p class="html-view-note" role="status">正在取得原始 HTML…先顯示 Markdown 版（舊信會從伺服器重抓補齊）</p>
-                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
+                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} searchTerms={bodyTerms} />
                     {:else if htmlErrorById[msg.id]}
                       <p class="html-view-note" role="alert">
                         原始 HTML 取得失敗，已改顯示 Markdown：{htmlErrorById[msg.id]}
                         <button type="button" class="html-retry-btn" onclick={() => retryHtml(msg)}>重試</button>
                       </p>
-                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
+                      <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} searchTerms={bodyTerms} />
                     {:else if htmlById[msg.id]}
                       <iframe
                         class="html-view-frame"
                         title="原始 HTML 郵件內容"
-                        sandbox="allow-popups allow-popups-to-escape-sandbox"
+                        sandbox={bodyTerms.length > 0
+                          ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox'
+                          : 'allow-popups allow-popups-to-escape-sandbox'}
+                        data-search-hit-count={htmlHitCount(msg)}
                         srcdoc={htmlSrcdoc(msg)}
+                        onload={() => applyCurrentHit(false)}
                       ></iframe>
                     {/if}
                   {:else}
-                    <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} />
+                    <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} searchTerms={bodyTerms} />
                   {/if}
 
                 </div>
               </article>
             {:else}
-              <article class="message-card collapsed">
+              <article class="message-card collapsed" data-msg-id={msg.id}>
                 <button type="button" class="collapsed-head" onclick={() => expand(msg.id)} aria-expanded="false" title="展開這封郵件">
                   <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={26} />
-                  <span class="collapsed-sender">{isMe(msg.from.email) ? accountName : contactName(msg.from)}</span>
+                  <span class="collapsed-sender">{#each highlightParts(isMe(msg.from.email) ? accountName : contactName(msg.from), searchQuery, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                   {#if !msg.read}<span class="unread-dot" title="未讀"></span>{/if}
-                  <span class="collapsed-snippet truncate">{previewText(msg.snippet || msg.bodyMd, 90)}</span>
+                  <span class="collapsed-snippet truncate">{#each highlightParts(previewText(msg.snippet || msg.bodyMd, 90), searchQuery, 'body') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                   {#if visibleAtts(msg).length > 0}
                     <span class="collapsed-att"><Paperclip size={11} /> {visibleAtts(msg).length}</span>
                   {/if}
@@ -1591,6 +1798,80 @@
     color: var(--muted);
     background: rgba(var(--ink-rgb), 0.06);
     font-variant-numeric: tabular-nums;
+  }
+
+  mark.hit {
+    background: rgba(var(--ember-rgb), 0.32);
+    color: inherit;
+    padding: 0 1px;
+    border-radius: 3px;
+  }
+
+  /* Sticky: stays at the top of .reader-scroll while the body scrolls
+     underneath, so 上一處/下一處 remain reachable mid-mail (Ken:
+     導覽列會被 scroll 捲上去). Opaque background (ember tint mixed
+     into --card) so scrolled text does not show through; themes all
+     redefine --card/--ember, so light/dark both stay readable. */
+  .search-hit-bar {
+    position: sticky;
+    /* Flush with the reader top when stuck: a floating gap would let
+       half a line of body text peek above the bar while scrolling. */
+    top: 0;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    margin-top: 10px;
+    padding: 7px 10px;
+    border-radius: 11px;
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--ink-2);
+    background: color-mix(in srgb, var(--ember) 12%, var(--card));
+    border: 1px solid rgba(var(--ember-rgb), 0.32);
+    box-shadow: 0 8px 20px -12px rgba(var(--ink-rgb), 0.45);
+  }
+
+  .search-hit-count {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .search-hit-breakdown {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .search-hit-nav {
+    margin-left: auto;
+    display: inline-flex;
+    gap: 6px;
+  }
+
+  .search-hit-nav button {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-height: 28px;
+    padding: 3px 9px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 750;
+    color: var(--ink-2);
+    background: rgba(var(--card-rgb), 0.85);
+    border: 1px solid rgba(var(--ember-rgb), 0.4);
+    cursor: pointer;
+  }
+
+  .search-hit-nav button:hover:not(:disabled) {
+    background: var(--card);
+  }
+
+  .search-hit-nav button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   /* ---------- Messages ---------- */
@@ -2671,6 +2952,22 @@
     }
     .quick-reply-icon {
       display: none;
+    }
+    /* Narrow: sticky hit bar must stay one compact row — drop the
+       breakdown (still in the list chip hover), tighten spacing so
+       count + 上一處/下一處 fit without wrapping or overflow. */
+    .search-hit-bar {
+      gap: 4px 7px;
+      padding: 6px 8px;
+    }
+    .search-hit-breakdown {
+      display: none;
+    }
+    .search-hit-nav {
+      gap: 4px;
+    }
+    .search-hit-nav button {
+      padding: 3px 7px;
     }
   }
 

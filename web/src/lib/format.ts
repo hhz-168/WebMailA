@@ -1,4 +1,5 @@
 import type { CalendarInvite, Contact, Email, ThreadSummary } from './types'
+import { highlightPartsForQuery, type SearchField } from './searchHighlight'
 
 const WEEKDAYS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六']
 
@@ -274,20 +275,18 @@ export function previewText(text: string, max = 160): string {
   return clean.length > max ? `${clean.slice(0, max)}…` : clean
 }
 
-export function threadSearchTokens(q: string): string[] {
-  return q
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-}
-
-export function highlightParts(text: string, q: string): Array<{ text: string; hit: boolean }> {
-  const tokens = threadSearchTokens(q).filter((t) => !t.includes(':') && t.length > 1)
-  if (!text || tokens.length === 0) return [{ text, hit: false }]
-  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  const re = new RegExp(`(${escaped.join('|')})`, 'gi')
-  const parts = text.split(re)
-  return parts.filter((p) => p.length > 0).map((p) => ({ text: p, hit: tokens.some((t) => t.toLowerCase() === p.toLowerCase()) }))
+/**
+ * Highlight the parts of `text` the search query matches in the
+ * given field (free terms everywhere, from:/subject: only in their
+ * own field, filter operators nowhere). See lib/searchHighlight.
+ */
+export function highlightParts(
+  text: string,
+  q: string,
+  field: SearchField = 'body'
+): Array<{ text: string; hit: boolean }> {
+  if (!text || !q.trim()) return [{ text, hit: false }]
+  return highlightPartsForQuery(text, q, field)
 }
 
 export function summaryIsUnread(t: ThreadSummary): boolean {

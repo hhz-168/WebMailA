@@ -3113,10 +3113,11 @@ impl Store {
         category_filter: Option<&str>,
         view: &str,
         search: &ParsedSearch,
-    ) -> HashSet<usize> {
+    ) -> (HashSet<usize>, HashMap<usize, Arc<str>>) {
         let mut hits = HashSet::new();
+        let mut bodies: HashMap<usize, Arc<str>> = HashMap::new();
         if search.terms.is_empty() || search.unknown_operator {
-            return hits;
+            return (hits, bodies);
         }
         // Candidates: pass the prefilter and have at least one term
         // that only the body can satisfy.
@@ -3158,7 +3159,7 @@ impl Store {
             }
         }
         if candidates.is_empty() {
-            return hits;
+            return (hits, bodies);
         }
         // Read the bodies that are neither loaded nor cached.
         let to_read: Vec<usize> = candidates
@@ -3219,12 +3220,114 @@ impl Store {
         }
         for candidate in candidates {
             if let Some(body) = &candidate.body {
+                // Hand the loaded bodies back so search hit counting
+                // does not re-read the same .md files.
+                bodies.insert(candidate.pos, body.clone());
                 if candidate.remaining.iter().all(|t| body_contains(body, t)) {
                     hits.insert(candidate.pos);
                 }
             }
         }
-        hits
+        (hits, bodies)
+    }
+
+    /// Per-group search hit counts (subject / sender / body) across
+    /// the messages matching the query. Bodies already loaded by
+    /// `body_search_hits` are reused; matching messages whose terms
+    /// all hit metadata (so their body was never read) are loaded
+    /// here — through the bounded body cache, so repeat searches
+    /// stay in memory. Only runs when the query has highlightable
+    /// terms; a missing .md counts as zero body hits (its loss is
+    /// already surfaced in vault health).
+    fn search_match_counts(
+        &self,
+        emails: &[Email],
+        groups: &HashMap<&str, Vec<(usize, &Email)>>,
+        search: &ParsedSearch,
+        loaded_bodies: &HashMap<usize, Arc<str>>,
+    ) -> HashMap<String, SearchMatchCounts> {
+        let mut out: HashMap<String, SearchMatchCounts> = HashMap::new();
+        if !search.has_highlight_terms() {
+            return out;
+        }
+        // Resolve bodies for matching messages when body terms exist.
+        let mut bodies: HashMap<usize, Arc<str>> = HashMap::new();
+        if !search.terms.is_empty() {
+            let mut missing: Vec<(usize, String, PathBuf)> = Vec::new();
+            {
+                let cache = self.body_cache.read().unwrap();
+                for matching in groups.values() {
+                    for (pos, email) in matching {
+                        if bodies.contains_key(pos) {
+                            continue;
+                        }
+                        if let Some(body) = loaded_bodies.get(pos) {
+                            bodies.insert(*pos, body.clone());
+                        } else if email.body_loaded {
+                            bodies.insert(*pos, Arc::from(email.body_md.as_str()));
+                        } else if let Some(body) = cache.get(&email.id) {
+                            bodies.insert(*pos, body);
+                        } else {
+                            missing.push((*pos, email.id.clone(), self.md_path(email)));
+                        }
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let read_one = |item: &(usize, String, PathBuf)| -> (usize, String, Option<Arc<str>>) {
+                    let body = fs::read_to_string(&item.2)
+                        .ok()
+                        .and_then(|text| extract_md_body_str(&text).map(Arc::<str>::from));
+                    (item.0, item.1.clone(), body)
+                };
+                let fetched: Vec<(usize, String, Option<Arc<str>>)> = if missing.len() > 64 {
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .clamp(1, 8)
+                        .min(missing.len());
+                    let chunk = missing.len().div_ceil(workers);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = missing
+                            .chunks(chunk)
+                            .map(|batch| {
+                                scope.spawn(move || batch.iter().map(read_one).collect::<Vec<_>>())
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap_or_default())
+                            .collect()
+                    })
+                } else {
+                    missing.iter().map(read_one).collect()
+                };
+                let mut cache = self.body_cache.write().unwrap();
+                for (pos, id, body) in fetched {
+                    if let Some(body) = body {
+                        cache.insert(&id, body.clone());
+                        bodies.insert(pos, body);
+                    }
+                }
+            }
+        }
+        let _ = emails;
+        for (group_id, matching) in groups {
+            let mut counts = SearchMatchCounts::default();
+            for (pos, email) in matching {
+                counts.subject += search.count_subject_hits(email);
+                counts.sender += search.count_sender_hits(email);
+                if let Some(body) = bodies.get(pos) {
+                    counts.body += count_term_hits(
+                        &normalize_search_text(&strip_md_markup(body)),
+                        &search.terms,
+                    );
+                }
+            }
+            counts.total = counts.subject + counts.sender + counts.body;
+            out.insert(group_id.to_string(), counts);
+        }
+        out
     }
 
     /// Group matching messages by thread (or, in single-message mode,
@@ -3247,23 +3350,27 @@ impl Store {
             all_by_thread.entry(email.thread_id.as_str()).or_default().push(email);
         }
 
-        let body_hits = self.body_search_hits(emails, defs, folder, label_filter, category_filter, view, &search);
+        let (body_hits, loaded_bodies) =
+            self.body_search_hits(emails, defs, folder, label_filter, category_filter, view, &search);
         // Group key: the thread id in conversation mode, the message's
         // own id in single mode — every other rule (folder/label/view/
         // search matching, sort keys, cursor) is shared, so the two
         // modes can never disagree about which mail matches.
-        let mut groups: HashMap<&str, Vec<&Email>> = HashMap::with_capacity(emails.len());
+        let mut groups: HashMap<&str, Vec<(usize, &Email)>> = HashMap::with_capacity(emails.len());
         for (pos, email) in emails.iter().enumerate() {
             if !email_matches_query(email, defs, folder, label_filter, category_filter, view, &search, body_hits.contains(&pos)) {
                 continue;
             }
             let group_id = if single { email.id.as_str() } else { email.thread_id.as_str() };
-            groups.entry(group_id).or_default().push(email);
+            groups.entry(group_id).or_default().push((pos, email));
         }
+        let match_counts = self.search_match_counts(emails, &groups, &search, &loaded_bodies);
 
         let mut out: Vec<ThreadGroup> = groups
             .into_iter()
-            .filter_map(|(thread_id, matching)| {
+            .filter_map(|(thread_id, matching_pairs)| {
+                let matching: Vec<&Email> =
+                    matching_pairs.iter().map(|(_, email)| *email).collect();
                 // Whole-conversation messages feed attachment chips and
                 // the message count; a single row only ever describes
                 // itself, even when its conversation has more mail
@@ -3312,6 +3419,7 @@ impl Store {
                     attachment_count,
                     matching,
                     all_count,
+                    search_match_counts: match_counts.get(thread_id).copied(),
                 })
             })
             .collect();
@@ -3412,6 +3520,7 @@ impl Store {
             email_folders,
             draft: display.folder == "drafts",
             unread: group.unread,
+            search_match_counts: group.search_match_counts,
         }
     }
 
@@ -3513,6 +3622,7 @@ impl Store {
                             all_count: group.all_count,
                             latest_date: group.latest_date,
                             unread: group.unread,
+                            search_match_counts: group.search_match_counts,
                         })
                         .collect();
                     let groups = Arc::new(groups);
@@ -3568,6 +3678,7 @@ impl Store {
                     latest_date: cached.latest_date,
                     unread: cached.unread,
                     key: cached.key.clone(),
+                    search_match_counts: cached.search_match_counts,
                 };
                 self.summarize(&group, defs, &own_lower)
             })
@@ -3609,7 +3720,8 @@ impl Store {
         let current_key = self.settings().account_key();
         let (ids, foreign_count): (Vec<String>, usize) = {
             let state = self.state.read().unwrap();
-            let body_hits = self.body_search_hits(&state.emails, label_defs(&state), folder, label_filter, category_filter, view, &search);
+            let (body_hits, _) =
+                self.body_search_hits(&state.emails, label_defs(&state), folder, label_filter, category_filter, view, &search);
             let mut ids = Vec::new();
             let mut foreign = 0usize;
             for (pos, email) in state.emails.iter().enumerate().filter(|(pos, e)| {
@@ -6949,6 +7061,7 @@ struct CachedGroup {
     all_count: usize,
     latest_date: DateTime<Utc>,
     unread: bool,
+    search_match_counts: Option<SearchMatchCounts>,
 }
 
 
@@ -6968,6 +7081,7 @@ struct ThreadGroup<'a> {
     latest_date: DateTime<Utc>,
     unread: bool,
     key: GroupKey,
+    search_match_counts: Option<SearchMatchCounts>,
 }
 
 impl ThreadGroup<'_> {
@@ -7418,6 +7532,64 @@ impl ParsedSearch {
                         .unwrap_or(false)
             })
     }
+
+    /// True when some part of the query is literal text worth
+    /// highlighting/counting. Filter-only queries (tag:/is:/has:/
+    /// category:/to:) produce no hit counts.
+    fn has_highlight_terms(&self) -> bool {
+        !self.unknown_operator
+            && (!self.terms.is_empty() || !self.subject.is_empty() || !self.from.is_empty())
+    }
+
+    /// Subject hits: free terms plus subject: values.
+    fn count_subject_hits(&self, email: &Email) -> usize {
+        let mut terms = self.terms.clone();
+        terms.extend(self.subject.iter().cloned());
+        count_term_hits(&normalize_search_text(&email.subject), &terms)
+    }
+
+    /// Sender hits: free terms plus from: values. Name and address
+    /// are the same identity, so per term only the larger of the two
+    /// counts (from:maya on "Maya <maya@…>" is one hit, not two).
+    fn count_sender_hits(&self, email: &Email) -> usize {
+        let mut terms = self.terms.clone();
+        terms.extend(self.from.iter().cloned());
+        terms.sort();
+        terms.dedup();
+        let name = normalize_search_text(&email.from.name);
+        let addr = normalize_search_text(&email.from.email);
+        terms
+            .iter()
+            .map(|t| {
+                count_term_hits(&name, std::slice::from_ref(t))
+                    .max(count_term_hits(&addr, std::slice::from_ref(t)))
+            })
+            .sum()
+    }
+}
+
+/// Non-overlapping occurrence count of any term in already-normalized
+/// text. Longest term wins at each position (a quoted phrase beats
+/// its own words), mirroring the frontend highlighter so the list
+/// count and the reader marks agree.
+fn count_term_hits(normalized: &str, terms: &[String]) -> usize {
+    let mut uniq: Vec<&str> = terms.iter().map(|t| t.as_str()).filter(|t| !t.is_empty()).collect();
+    uniq.sort_by(|a, b| b.len().cmp(&a.len()));
+    uniq.dedup();
+    if uniq.is_empty() || normalized.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < normalized.len() {
+        if let Some(term) = uniq.iter().find(|t| normalized[pos..].starts_with(**t)) {
+            count += 1;
+            pos += term.len();
+        } else {
+            pos += normalized[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        }
+    }
+    count
 }
 
 /// `word:value` with an ASCII operator word (from:/is:/before:/in:…).
@@ -9250,6 +9422,73 @@ mod tests {
         assert!(body_contains("這是 **重要** 通知 [點我](https://x.example) `code`", "重要"));
         assert!(body_contains("這是 **重要** 通知 [點我](https://x.example)", "點我"));
         assert!(!body_contains("[點我](https://x.example)", "x.example"));
+    }
+
+    #[test]
+    fn search_match_counts_split_by_field() {
+        // Longest-term-wins, non-overlapping, like the frontend.
+        assert_eq!(count_term_hits("quarterly report quarterly", &["quarterly".into(), "quarterly report".into()]), 2);
+        assert_eq!(count_term_hits("aaaa", &["aa".into()]), 2);
+        assert_eq!(count_term_hits("預算預算表", &["預算".into()]), 2);
+
+        let (_dir, store) = test_store();
+        // Free term: counts present, total is the field sum, and a
+        // body-only hit still counts body occurrences.
+        let hits = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("設計系統".into()),
+            ..Default::default()
+        });
+        assert!(!hits.is_empty());
+        for hit in &hits {
+            let counts = hit.search_match_counts.expect("free-term search carries counts");
+            assert_eq!(counts.total, counts.subject + counts.sender + counts.body);
+            assert!(counts.total > 0, "row {} matched but counted zero", hit.id);
+        }
+        // Operator-only highlight terms count their own field only.
+        let hits = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("from:maya".into()),
+            ..Default::default()
+        });
+        assert!(!hits.is_empty());
+        for hit in &hits {
+            let counts = hit.search_match_counts.expect("from: carries counts");
+            assert!(counts.sender > 0);
+            assert_eq!(counts.subject, 0);
+            assert_eq!(counts.body, 0);
+        }
+        // Filter-only and empty queries carry no counts.
+        for q in [Some("is:unread".to_string()), Some("tag:travel".to_string()), None] {
+            let hits = store.list_threads(&ThreadQuery {
+                folder: Some("all".into()),
+                q,
+                ..Default::default()
+            });
+            assert!(hits.iter().all(|h| h.search_match_counts.is_none()));
+        }
+        // Paged listing (cached groups) carries the same counts.
+        let page = store
+            .list_threads_page(&ThreadQuery {
+                folder: Some("all".into()),
+                q: Some("設計系統".into()),
+                limit: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(page.threads.iter().all(|h| h.search_match_counts.is_some()));
+        let page2 = store
+            .list_threads_page(&ThreadQuery {
+                folder: Some("all".into()),
+                q: Some("設計系統".into()),
+                limit: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            page.threads.iter().map(|h| h.search_match_counts.unwrap().total).collect::<Vec<_>>(),
+            page2.threads.iter().map(|h| h.search_match_counts.unwrap().total).collect::<Vec<_>>()
+        );
     }
 
     #[test]

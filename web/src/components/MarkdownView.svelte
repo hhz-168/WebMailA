@@ -3,6 +3,7 @@
   import { copyText, openExternal } from '@/lib/api'
   import { lazyMedia } from '@/lib/lazy'
   import { renderMarkdown } from '@/lib/markdown'
+  import { highlightSearchInDom } from '@/lib/searchHighlight'
 
   interface Props {
     markdown: string
@@ -18,6 +19,8 @@
     onShowRemoteImages?: () => void
     /** Reader renders the unified banner itself. */
     hideRemoteBanner?: boolean
+    /** Normalized search terms to highlight in the body. */
+    searchTerms?: string[]
   }
   let {
     markdown,
@@ -27,7 +30,8 @@
     resetKey = '',
     remoteImagesAllowed,
     onShowRemoteImages,
-    hideRemoteBanner = false
+    hideRemoteBanner = false,
+    searchTerms = []
   }: Props = $props()
 
   // Per-message opt-in: loadedFor remembers which message the user
@@ -44,6 +48,18 @@
     renderMarkdown(markdown, { lazyImages: lazy, blockRemoteImages: !remoteAllowed })
   )
   const blockedCount = $derived((html.match(/data-remote-src=/g) ?? []).length)
+
+  let bodyEl: HTMLDivElement | undefined = $state()
+  // Highlight after every render: {@html} replaces the DOM, so marks
+  // are re-applied to the fresh text nodes. Text-node splitting only
+  // — links/images/structure untouched. Clearing the search passes
+  // no terms and the marks come off.
+  $effect(() => {
+    void html
+    const terms = searchTerms
+    if (!bodyEl) return
+    highlightSearchInDom(bodyEl, terms)
+  })
 
   function handleClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null
@@ -96,7 +112,7 @@
     <button type="button" onclick={showRemoteImages}>顯示圖片</button>
   </div>
 {/if}
-<div class="md-body {className}" onclick={handleClick} use:lazyMedia={lazy}>
+<div class="md-body {className}" bind:this={bodyEl} onclick={handleClick} use:lazyMedia={lazy}>
   {@html html}
 </div>
 

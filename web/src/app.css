@@ -1093,6 +1093,21 @@ select:focus-visible {
   line-break: strict;
 }
 
+/* Search hits in mail bodies (Markdown view; the HTML view carries
+   its own copy inside the sandboxed srcdoc). */
+mark.search-hit {
+  background: rgba(var(--ember-rgb), 0.32);
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 3px;
+}
+
+mark.search-hit.current {
+  background: var(--ember);
+  color: #fff;
+  outline: 2px solid rgba(var(--ember-rgb), 0.45);
+}
+
 .md-body > *:first-child {
   margin-top: 0;
 }

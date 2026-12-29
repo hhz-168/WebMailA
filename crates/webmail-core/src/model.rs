@@ -732,6 +732,18 @@ pub fn normalize_subject(subject: &str) -> String {
     }
 }
 
+/// Search hit counts for one list row, split by field. Present only
+/// when the query has highlightable terms (free text / quoted phrase /
+/// from: / subject:); filter-only queries (tag:/is:/has:) omit it.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchMatchCounts {
+    pub subject: usize,
+    pub sender: usize,
+    pub body: usize,
+    pub total: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
@@ -777,6 +789,10 @@ pub struct ThreadSummary {
     /// True when the latest matching message lives in Drafts.
     pub draft: bool,
     pub unread: bool,
+    /// Hit counts across the messages matching the search (the whole
+    /// conversation in conversation mode sums its matching messages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_match_counts: Option<SearchMatchCounts>,
 }
 
 /// One page of thread summaries for the virtualized list. `next_cursor` is an

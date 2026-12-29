@@ -220,3 +220,32 @@ describe.skipIf(typeof DOMParser === 'undefined')('/api/ allowlist narrowed to o
     expect(out).not.toContain('/api/uploads/u1')
   })
 })
+
+describe.skipIf(typeof document === 'undefined')('buildHtmlSrcdoc search highlighting', () => {
+  const opts = { emailId: 'm-1', attachments: [], loadRemoteImages: false }
+  it('marks body hits, keeps links/images, skips hidden and attributes', () => {
+    const out = buildHtmlSrcdoc(
+      '<p>預算預算 <a href="https://example.com/預算">預算連結</a></p>' +
+        '<div style="display:none">預算隱藏</div>' +
+        '<img src="cid:x" alt="預算圖片">' +
+        '<script>alert("預算")</script>',
+      { ...opts, searchTerms: ['預算'] }
+    )
+    expect((out.match(/data-search-hit="true"/g) ?? []).length).toBe(3)
+    expect(out).toContain('href="https://example.com/預算"')
+    expect(out).toContain('alt="預算圖片"')
+    expect(out).not.toContain('alert')
+    // Only the nonce-pinned navigation script may run.
+    expect(out).toContain("script-src 'nonce-")
+    expect((out.match(/<script/g) ?? []).length).toBe(1)
+    expect(out).toContain('src="/search-hit-nav.js"')
+  })
+  it('no terms or no hits: no marks, no script, no CSP', () => {
+    const plain = buildHtmlSrcdoc('<p>預算</p>', opts)
+    expect(plain).not.toContain('search-hit')
+    expect(plain).not.toContain('<script')
+    const noHit = buildHtmlSrcdoc('<p>其他</p>', { ...opts, searchTerms: ['預算'] })
+    expect(noHit).not.toContain('data-search-hit')
+    expect(noHit).not.toContain('<script')
+  })
+})

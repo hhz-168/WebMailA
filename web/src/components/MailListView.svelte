@@ -470,6 +470,19 @@
     return email && !text.includes(email) ? `${text} <${email}>` : text
   }
 
+  /** Search hit chip: total up front, per-field split in the title. */
+  function matchCountTitle(thread: ThreadSummary): string {
+    const c = thread.searchMatchCounts
+    if (!c) return ''
+    const parts: string[] = []
+    if (c.subject > 0) parts.push(`主旨 ${c.subject} 處`)
+    if (c.sender > 0) parts.push(`寄件人 ${c.sender} 處`)
+    if (c.body > 0) parts.push(`內文 ${c.body} 處`)
+    const scope =
+      displayModeState.mode === 'single' ? '這封郵件' : '這個對話中符合搜尋的郵件'
+    return `${scope}共命中 ${c.total} 處（${parts.join('、')}）`
+  }
+
   /** Dragging a selected row drags the whole selection; dragging an
    *  unselected row drags just it (selection itself is left alone). */
   function rowDragStart(event: DragEvent, thread: ThreadSummary) {
@@ -831,11 +844,17 @@
 
                 <div class="row-main">
                   <div class="row-line1">
-                    <span class="row-sender truncate" title={senderTitle(thread)}>{senderText(thread)}</span>
+                    <span class="row-sender truncate" title={senderTitle(thread)}>{#each highlightParts(senderText(thread), query, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                     {#if thread.messageCount > 1}
                       <span class="thread-count" title={`這個對話共有 ${thread.messageCount} 封郵件`}>
                         <MessageSquare size={10} strokeWidth={2.4} />
                         {thread.messageCount}
+                      </span>
+                    {/if}
+                    {#if thread.searchMatchCounts && thread.searchMatchCounts.total > 0}
+                      <span class="match-count-chip" title={matchCountTitle(thread)}>
+                        <Search size={10} strokeWidth={2.6} />
+                        命中 {thread.searchMatchCounts.total} 處
                       </span>
                     {/if}
                     {#if thread.draft}
@@ -871,12 +890,12 @@
                     {/if}
                   </div>
                   <div class="row-subject truncate" title={thread.subject}>
-                    {#each highlightParts(thread.subject, query) as part, i (i)}
+                    {#each highlightParts(thread.subject, query, 'subject') as part, i (i)}
                       {#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}
                     {/each}
                   </div>
                   <div class="row-snippet truncate">
-                    {#each highlightParts(thread.snippet, query) as part, i (i)}
+                    {#each highlightParts(thread.snippet, query, 'body') as part, i (i)}
                       {#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}
                     {/each}
                   </div>
@@ -1039,6 +1058,12 @@
                             {thread.attachmentCount}
                           </span>
                         {/if}
+                        {#if thread.searchMatchCounts && thread.searchMatchCounts.total > 0}
+                          <span class="badge match-count-badge" title={matchCountTitle(thread)}>
+                            <Search size={10} strokeWidth={2.6} />
+                            命中 {thread.searchMatchCounts.total} 處
+                          </span>
+                        {/if}
                       </div>
                       <div class="card-actions" onclick={stop}>
                         {@render quickActions(thread)}
@@ -1048,16 +1073,16 @@
                     <div class="card-body">
                       <div class="card-meta">
                         <Avatar name={contactName(thread.from)} email={thread.from.email} size={24} />
-                        <span class="card-sender truncate" title={senderTitle(thread)}>{senderText(thread)}</span>
+                        <span class="card-sender truncate" title={senderTitle(thread)}>{#each highlightParts(senderText(thread), query, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                         <span class="card-time">{formatListTime(thread.latestDate)}</span>
                       </div>
                       <h3 class="card-subject" title={thread.subject}>
-                        {#each highlightParts(thread.subject, query) as part, i (i)}
+                        {#each highlightParts(thread.subject, query, 'subject') as part, i (i)}
                           {#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}
                         {/each}
                       </h3>
                       <p class="card-snippet">
-                        {#each highlightParts(thread.snippet, query) as part, i (i)}
+                        {#each highlightParts(thread.snippet, query, 'body') as part, i (i)}
                           {#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}
                         {/each}
                       </p>
@@ -1828,6 +1853,25 @@
     color: inherit;
     padding: 0 2px;
     border-radius: 4px;
+  }
+
+  .match-count-chip {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 800;
+    color: var(--ember-deep, var(--ember));
+    background: rgba(var(--ember-rgb), 0.14);
+    border: 1px solid rgba(var(--ember-rgb), 0.35);
+    white-space: nowrap;
+  }
+
+  .match-count-badge {
+    gap: 3px;
   }
 
   /* ---------- Grid cards ---------- */

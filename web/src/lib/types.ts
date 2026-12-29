@@ -129,6 +129,13 @@ export interface ImapLocation {
   uidValidity?: number | null
 }
 
+export interface SearchMatchCounts {
+  subject: number
+  sender: number
+  body: number
+  total: number
+}
+
 export interface ThreadSummary {
   /** Row id: thread id in conversation mode, email id in single mode. */
   id: string
@@ -157,6 +164,8 @@ export interface ThreadSummary {
   emailFolders?: string[]
   draft: boolean
   unread: boolean
+  /** Search hit counts by field; absent for filter-only queries. */
+  searchMatchCounts?: SearchMatchCounts | null
 }
 
 export interface ThreadPage {
