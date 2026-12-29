@@ -1,5 +1,5 @@
 use crate::keywords::{decode_label_keyword, encode_label_keyword, thunderbird_keyword_for_name, thunderbird_label};
-use crate::mailio::IncomingMessage;
+use crate::mailio::{backfill_auth_from_raw, IncomingMessage};
 use crate::markdown::{make_snippet, render_email_markdown};
 use crate::model::*;
 use crate::office::{self, EditorSession, OfficeError, OnlyOfficeConfig, RefClaims};
@@ -1495,6 +1495,7 @@ impl Store {
                     store.migrate_labels()?;
                     store.migrate_locations()?;
                     store.migrate_account_key()?;
+                    store.migrate_auth_raw()?;
                     let healed = store.heal_markdown_files()?;
                     store.refresh_vault_health(healed, from_backup);
                 }
@@ -1646,6 +1647,43 @@ impl Store {
         })();
         if result.is_err() {
             *state = snapshot;
+        }
+        result
+    }
+
+    /// Backfill authentication methods that the old parser swallowed
+    /// when Authentication-Results started directly with a method
+    /// (no authserv-id). Only the already-stored raw header text is
+    /// re-parsed; no server mail is touched, and existing verdicts
+    /// are never overwritten. Writes happen only when a method is
+    /// actually filled (metadata-only `.md` rewrite preserves body).
+    fn migrate_auth_raw(&self) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap();
+        let snapshot = state.clone();
+        let mut changed: Vec<Email> = Vec::new();
+        for email in state.emails.iter_mut() {
+            if let Some(auth) = email.auth.as_mut() {
+                if backfill_auth_from_raw(auth) {
+                    changed.push(email.clone());
+                }
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let result = (|| -> Result<(), StoreError> {
+            for email in &changed {
+                self.write_md(email)?;
+            }
+            self.persist_locked(&state)
+        })();
+        if result.is_err() {
+            *state = snapshot;
+        } else {
+            eprintln!(
+                "[webmaila] 已由既有 Authentication-Results 原文回填 {} 封郵件的驗證結果",
+                changed.len()
+            );
         }
         result
     }
@@ -2179,6 +2217,7 @@ impl Store {
         self.migrate_labels()?;
         self.migrate_locations()?;
         self.migrate_account_key()?;
+        self.migrate_auth_raw()?;
         let healed = self.heal_markdown_files()?;
         self.refresh_vault_health(healed, false);
         Ok(RebuildReport {

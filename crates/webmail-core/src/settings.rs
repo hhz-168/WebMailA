@@ -171,6 +171,19 @@ pub const KNOWN_SETTINGS_KEYS: &[&str] = &[
 pub const AUTH_MODE_PASSWORD: &str = "password";
 pub const AUTH_MODE_MICROSOFT_OAUTH2: &str = "microsoftOAuth2";
 
+/// Microsoft 365 work/school mailboxes reject the password IMAP/SMTP
+/// login this app can offer, and the bundled Microsoft OAuth2 flow is
+/// personal-account only. The exact host pair is therefore unsupported;
+/// personal Outlook shares the IMAP host but uses smtp-mail.outlook.com
+/// and must remain usable.
+pub const MICROSOFT365_UNSUPPORTED_MESSAGE: &str =
+    "Microsoft 365 商務／學校帳號封鎖 IMAP 與 SMTP 密碼登入，本程式無法使用這組伺服器設定；請改用 Outlook 網頁版或桌面版。為避免覆寫既有帳號，這組設定不能測試、儲存或同步。";
+
+pub fn is_microsoft365_hosts(imap_host: &str, smtp_host: &str) -> bool {
+    imap_host.trim().eq_ignore_ascii_case("outlook.office365.com")
+        && smtp_host.trim().eq_ignore_ascii_case("smtp.office365.com")
+}
+
 fn default_auth_mode() -> String {
     AUTH_MODE_PASSWORD.to_string()
 }
@@ -217,6 +230,18 @@ impl AccountSettings {
 
     pub fn is_microsoft_oauth(&self) -> bool {
         self.auth_mode == AUTH_MODE_MICROSOFT_OAUTH2
+    }
+
+    pub fn is_microsoft365_unsupported(&self) -> bool {
+        is_microsoft365_hosts(&self.imap_host, &self.smtp_host)
+    }
+
+    pub fn ensure_supported_mail_hosts(&self) -> Result<(), String> {
+        if self.is_microsoft365_unsupported() {
+            Err(MICROSOFT365_UNSUPPORTED_MESSAGE.to_string())
+        } else {
+            Ok(())
+        }
     }
 
     /// The single credential-readiness check for every mail path.
@@ -379,6 +404,7 @@ impl AccountSettings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.ensure_supported_mail_hosts()?;
         if !is_valid_email_address(self.email.trim()) {
             return Err("請填寫有效的電子郵件地址".to_string());
         }
@@ -631,7 +657,9 @@ impl AccountSettings {
         if (email_changed || host_changed) && !password_supplied {
             next.password.clear();
         }
-        Ok(next.normalized())
+        let next = next.normalized();
+        next.ensure_supported_mail_hosts()?;
+        Ok(next)
     }
 }
 
@@ -1037,6 +1065,38 @@ mod tests {
             assert!(stored().apply_update(&update).is_err(), "{json}");
         }
         assert!(serde_json::from_str::<SettingsUpdate>(r#"{"imapHostt":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn microsoft365_host_pair_is_rejected_but_personal_outlook_is_not() {
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"imapHost":"outlook.office365.com","smtpHost":"smtp.office365.com","authMode":"password"}"#,
+        )
+        .unwrap();
+        let err = stored().apply_update(&update).unwrap_err();
+        assert!(err.contains("Microsoft 365"), "{err}");
+
+        // Case/whitespace variants cannot bypass the guard.
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"imapHost":" OUTLOOK.Office365.com ","smtpHost":"SMTP.Office365.com"}"#,
+        )
+        .unwrap();
+        assert!(stored().apply_update(&update).is_err());
+
+        // Personal Outlook/Hotmail: same IMAP host, different SMTP host.
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"imapHost":"outlook.office365.com","smtpHost":"smtp-mail.outlook.com","authMode":"microsoftOAuth2"}"#,
+        )
+        .unwrap();
+        assert!(stored().apply_update(&update).is_ok());
+        assert!(is_microsoft365_hosts(
+            "outlook.office365.com",
+            "smtp.office365.com"
+        ));
+        assert!(!is_microsoft365_hosts(
+            "outlook.office365.com",
+            "smtp-mail.outlook.com"
+        ));
     }
 
     #[test]

@@ -1257,21 +1257,15 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
 
 async fn upload_preview(
     State(state): State<AppState>,
+    headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
     ApiQuery(params): ApiQuery<AttachmentParams>,
 ) -> Response {
     match state.store.upload(&id) {
         Ok((info, path)) => {
-            let read = tokio::task::spawn_blocking(move || std::fs::read(&path)).await;
-            match read {
-                Ok(Ok(bytes)) => {
-                    let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
-                    let disposition = if !force_download && info.kind == "image" { "inline" } else { "attachment" };
-                    attachment_response(&info.name, &info.mime, bytes, disposition)
-                }
-                Ok(Err(err)) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取上傳檔案失敗：{err}")),
-                Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取上傳檔案工作失敗：{err}")),
-            }
+            let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
+            let disposition = if !force_download && info.kind == "image" { "inline" } else { "attachment" };
+            attachment_file_response(&headers, &info.name, &info.mime, path, disposition, "讀取上傳檔案").await
         }
         Err(err) => store_error_response(err),
     }
@@ -1688,6 +1682,9 @@ async fn microsoft_oauth_disconnect(State(state): State<AppState>) -> Response {
 
 async fn sync_mailbox(State(state): State<AppState>) -> Response {
     let settings = state.store.settings();
+    if let Err(message) = settings.ensure_supported_mail_hosts() {
+        return error_json(StatusCode::BAD_REQUEST, message);
+    }
     if !settings.imap_configured() {
         return error_json(StatusCode::BAD_REQUEST, "尚未設定 IMAP 收信伺服器，請先到「帳號與 IMAP/SMTP 設定」填寫");
     }
@@ -2599,27 +2596,85 @@ async fn stage_attachment(
 
 async fn attachment(
     State(state): State<AppState>,
+    headers: HeaderMap,
     ApiPath((email_id, attachment_id)): ApiPath<(String, String)>,
     ApiQuery(params): ApiQuery<AttachmentParams>,
 ) -> Response {
     match state.store.attachment(&email_id, &attachment_id) {
         Ok((_, att, path)) => {
-            let read = tokio::task::spawn_blocking(move || std::fs::read(&path)).await;
-            match read {
-                Ok(Ok(bytes)) => {
-                    let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
-                    let disposition = if !force_download && att.kind == "image" { "inline" } else { "attachment" };
-                    attachment_response(&att.name, &att.mime, bytes, disposition)
-                }
-                Ok(Err(err)) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取附件失敗：{err}")),
-                Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("讀取附件工作失敗：{err}")),
-            }
+            let force_download = params.download.as_deref() == Some("1") || params.download.as_deref() == Some("true");
+            let disposition = if !force_download && att.kind == "image" { "inline" } else { "attachment" };
+            attachment_file_response(&headers, &att.name, &att.mime, path, disposition, "讀取附件").await
         }
         Err(err) => store_error_response(err),
     }
 }
 
-fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: &str) -> Response {
+/// Version tag for a vault file: size + mtime (nanos). An OnlyOffice
+/// write-back replaces the file, so size/mtime change and the ETag
+/// rolls over; identical size+mtime rewrites are the residual risk.
+fn file_etag(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("\"{:x}-{:x}\"", meta.len(), nanos))
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
+}
+
+/// Serve a vault attachment/upload with private caching. Thumbnails
+/// and previews re-request the same URL constantly; `no-store`
+/// forced a full re-download every time. Now: `private, max-age`
+/// plus ETag revalidation (304, no body read) once stale.
+async fn attachment_file_response(
+    headers: &HeaderMap,
+    filename: &str,
+    mime: &str,
+    path: PathBuf,
+    disposition: &str,
+    error_label: &str,
+) -> Response {
+    let etag_path = path.clone();
+    let etag = tokio::task::spawn_blocking(move || file_etag(&etag_path))
+        .await
+        .ok()
+        .flatten();
+    if let Some(etag) = &etag {
+        if if_none_match_matches(headers, etag) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, "private, max-age=86400")
+                .body(Body::empty())
+                .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應"));
+        }
+    }
+    let read = tokio::task::spawn_blocking(move || std::fs::read(&path)).await;
+    match read {
+        Ok(Ok(bytes)) => attachment_response(filename, mime, bytes, disposition, etag.as_deref()),
+        Ok(Err(err)) => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{error_label}失敗：{err}"),
+        ),
+        Err(err) => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{error_label}工作失敗：{err}"),
+        ),
+    }
+}
+
+fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: &str, etag: Option<&str>) -> Response {
     // Inline rendering is only for raster images. SVG (scriptable), HTML,
     // PDF-with-JS etc. are forced to download even when the caller asked
     // for inline, so a crafted attachment cannot run script in this
@@ -2655,11 +2710,24 @@ fn attachment_response(filename: &str, mime: &str, bytes: Vec<u8>, disposition: 
     let cd = format!("{disposition}; filename=\"attachment.{ext}\"; filename*=UTF-8''{encoded}");
     let content_type = HeaderValue::from_str(mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let content_disposition = HeaderValue::from_str(&cd).unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-    let mut resp = Response::builder()
+    // Cacheable only when we have a version tag to revalidate
+    // against. The OnlyOffice token download passes no ETag and
+    // stays no-store: that URL is a capability for the Document
+    // Server, not a browser cache entry.
+    let cache_control = if etag.is_some() {
+        "private, max-age=86400"
+    } else {
+        "no-store"
+    };
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, content_disposition)
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, cache_control);
+    if let Some(etag) = etag {
+        builder = builder.header(header::ETAG, etag);
+    }
+    let mut resp = builder
         .body(Body::from(bytes))
         .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "無法建立回應"));
     resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -2761,7 +2829,7 @@ struct TokenQuery {
 
 async fn office_download(State(state): State<AppState>, ApiQuery(query): ApiQuery<TokenQuery>) -> Response {
     match state.store.office_download(&query.token) {
-        Ok((att, bytes)) => attachment_response(&att.name, &att.mime, bytes, "attachment"),
+        Ok((att, bytes)) => attachment_response(&att.name, &att.mime, bytes, "attachment", None),
         Err(err) => store_error_response(err),
     }
 }
@@ -3119,6 +3187,18 @@ mod tests {
         assert!(body_json(resp).await["error"].is_string());
     }
 
+    #[test]
+    fn if_none_match_weak_list_and_star() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"abc\", \"def\""));
+        assert!(if_none_match_matches(&headers, "\"abc\""));
+        assert!(if_none_match_matches(&headers, "\"def\""));
+        assert!(!if_none_match_matches(&headers, "\"xyz\""));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match_matches(&headers, "\"anything\""));
+        assert!(!if_none_match_matches(&HeaderMap::new(), "\"abc\""));
+    }
+
     #[tokio::test]
     async fn media_markdown_and_attachments_are_served_correctly() {
         let (_dir, state) = test_state();
@@ -3149,15 +3229,44 @@ mod tests {
         assert!(md.contains("attachments:\n  - id: \"att-q4-2-1\""));
         assert!(md.contains("Q4 設計衝刺回顧"));
 
-        // Office attachment downloads with UTF-8 filename
+        // Office attachment downloads with UTF-8 filename, privately
+        // cacheable with an ETag (thumbnails must not re-download).
         let resp = app.clone().oneshot(Request::builder().uri("/api/emails/m-q4-2/attachments/att-q4-2-1").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), 200);
         let cd = resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().to_string();
         assert!(cd.starts_with("attachment;"));
         assert!(cd.contains("filename*=UTF-8''"));
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL].to_str().unwrap(),
+            "private, max-age=86400"
+        );
+        let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.starts_with(b"PK"), "pptx should be a zip archive");
         assert!(bytes.len() > 10_000);
+
+        // Revalidation with the same ETag: 304, empty body.
+        let resp = app.clone().oneshot(
+            Request::builder()
+                .uri("/api/emails/m-q4-2/attachments/att-q4-2-1")
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(resp.status(), 304);
+        assert_eq!(resp.headers()[header::ETAG].to_str().unwrap(), etag);
+        assert!(resp.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // A stale ETag gets the full body again.
+        let resp = app.clone().oneshot(
+            Request::builder()
+                .uri("/api/emails/m-q4-2/attachments/att-q4-2-1")
+                .header(header::IF_NONE_MATCH, "\"stale\"")
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(resp.status(), 200);
 
         // SVG attachments are forced to download (scriptable); raster
         // images would be inline with a CSP sandbox.
@@ -3241,6 +3350,9 @@ mod tests {
         let dl_path = dl_url.strip_prefix("http://webmail:8080").unwrap().to_string();
         let resp = app.clone().oneshot(Request::builder().uri(&dl_path).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), 200);
+        // Token capability URL for the Document Server: never cached.
+        assert_eq!(resp.headers()[header::CACHE_CONTROL].to_str().unwrap(), "no-store");
+        assert!(!resp.headers().contains_key(header::ETAG));
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.starts_with(b"PK"));
         // Tampered token is rejected

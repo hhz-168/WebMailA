@@ -3466,10 +3466,26 @@ fn parse_one_auth_results(
     let mut spf = None;
     let mut dmarc = None;
     for (idx, segment) in split_auth_segments(value, ';').into_iter().enumerate() {
-        if idx == 0 {
-            continue; // authserv-id
-        }
         let segment = strip_comments(&segment);
+        if idx == 0 {
+            // Normally the first segment is the authserv-id. Some
+            // servers omit it and start directly with a method result
+            // (`spf=pass ...`); only skip the segment when it is not
+            // a known dkim/spf/dmarc method result.
+            let first = segment.split_whitespace().next().unwrap_or_default();
+            let is_method = first
+                .split_once('=')
+                .map(|(method, result)| {
+                    matches!(
+                        method.trim().to_ascii_lowercase().as_str(),
+                        "dkim" | "spf" | "dmarc"
+                    ) && !result.trim().trim_matches('"').is_empty()
+                })
+                .unwrap_or(false);
+            if !is_method {
+                continue; // authserv-id
+            }
+        }
         let mut tokens = segment.split_whitespace();
         let Some(first) = tokens.next() else { continue };
         let Some((method, result)) = first.split_once('=') else { continue };
@@ -3565,6 +3581,36 @@ pub fn parse_auth_results(raw: &[u8]) -> Option<AuthResults> {
         dkim_signed,
         dkim_domain,
     })
+}
+
+/// Re-parse stored Authentication-Results raw value(s) (joined by
+/// newlines in `AuthResults::raw`) and fill only missing methods.
+/// Used by the startup backfill for mail imported before the
+/// first-segment method fix; existing verdicts are never overwritten.
+pub fn backfill_auth_from_raw(auth: &mut AuthResults) -> bool {
+    if auth.raw.trim().is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for value in auth.raw.lines() {
+        let (dkim, spf, dmarc) = parse_one_auth_results(value);
+        if auth.dkim.is_none() && dkim.is_some() {
+            auth.dkim = dkim;
+            changed = true;
+        }
+        if auth.spf.is_none() && spf.is_some() {
+            auth.spf = spf;
+            changed = true;
+        }
+        if auth.dmarc.is_none() && dmarc.is_some() {
+            auth.dmarc = dmarc;
+            changed = true;
+        }
+        if auth.dkim.is_some() && auth.spf.is_some() && auth.dmarc.is_some() {
+            break;
+        }
+    }
+    changed
 }
 
 /// Parse calendar invite + auth evidence from a raw original (used to
@@ -4572,6 +4618,41 @@ JVBERi0xLjQ=\r\n\
         assert_eq!(auth.spf.as_ref().unwrap().result, "softfail");
         assert_eq!(auth.dmarc.as_ref().unwrap().result, "fail");
         assert!(!auth.dkim_signed);
+    }
+
+    #[test]
+    fn auth_results_first_segment_method_is_not_swallowed() {
+        // No authserv-id: the first segment itself is spf=pass.
+        let raw = b"From: a@example.com\r\nAuthentication-Results: spf=pass smtp.mailfrom=example.com; dkim=pass header.d=example.com; dmarc=pass header.from=example.com\r\nSubject: x\r\n\r\nbody\r\n";
+        let auth = parse_auth_results(raw).unwrap();
+        assert_eq!(auth.spf.as_ref().unwrap().result, "pass");
+        assert_eq!(auth.spf.as_ref().unwrap().domain.as_deref(), Some("example.com"));
+        assert_eq!(auth.dkim.as_ref().unwrap().result, "pass");
+        assert_eq!(auth.dmarc.as_ref().unwrap().result, "pass");
+
+        // First segment dkim also survives; normal authserv-id still skipped.
+        let raw = b"From: a@example.com\r\nAuthentication-Results: dkim=fail header.d=example.com; spf=neutral\r\nSubject: x\r\n\r\nbody\r\n";
+        let auth = parse_auth_results(raw).unwrap();
+        assert_eq!(auth.dkim.as_ref().unwrap().result, "fail");
+        assert_eq!(auth.spf.as_ref().unwrap().result, "neutral");
+
+        // Stored-raw backfill fills only the missing method.
+        let mut stored = AuthResults {
+            source: "server".to_string(),
+            dkim: Some(AuthMethodResult {
+                result: "fail".to_string(),
+                domain: Some("keep.example".to_string()),
+            }),
+            spf: None,
+            dmarc: None,
+            raw: "spf=pass smtp.mailfrom=example.com; dkim=pass header.d=example.com".to_string(),
+            dkim_signed: false,
+            dkim_domain: None,
+        };
+        assert!(backfill_auth_from_raw(&mut stored));
+        assert_eq!(stored.spf.as_ref().unwrap().result, "pass");
+        assert_eq!(stored.dkim.as_ref().unwrap().result, "fail");
+        assert!(!backfill_auth_from_raw(&mut stored));
     }
 
     #[test]
