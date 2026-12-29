@@ -39,6 +39,7 @@
   import { safeLabelColor } from '@/lib/labels'
   import { perfStats } from '@/lib/stats.svelte'
   import { densityState } from '@/lib/density.svelte'
+  import { displayModeState, unitCount } from '@/lib/displayMode.svelte'
   import { DRAG_THREADS } from '@/lib/drag'
   import {
     LIST_METRICS,
@@ -485,7 +486,7 @@
     event.dataTransfer.setData(DRAG_THREADS, JSON.stringify({ threadIds }))
     event.dataTransfer.setData(
       'text/plain',
-      threadIds.length > 1 ? `${threadIds.length} 個對話` : thread.subject
+      threadIds.length > 1 ? unitCount(displayModeState.mode, threadIds.length) : thread.subject
     )
   }
 
@@ -591,7 +592,7 @@
     <div class="header-row-top">
       <label
         class="check select-all"
-        title={loadedCount === 0 ? '目前沒有可選取的對話' : busy ? '上一項操作處理中，請稍候' : `全選已載入的 ${loadedCount} 個對話（共 ${count} 個）`}
+        title={loadedCount === 0 ? (displayModeState.mode === 'single' ? '目前沒有可選取的郵件' : '目前沒有可選取的對話') : busy ? '上一項操作處理中，請稍候' : `全選已載入的 ${unitCount(displayModeState.mode, loadedCount)}（共 ${unitCount(displayModeState.mode, count)}）`}
       >
         <input
           type="checkbox"
@@ -605,12 +606,12 @@
             // threads on unloaded pages are never silently cleared here.
             onSelectAll()
           }}
-          aria-label={`全選已載入的 ${loadedCount} 個對話`}
+          aria-label={`全選已載入的 ${unitCount(displayModeState.mode, loadedCount)}`}
         />
       </label>
       <div class="title-group">
         <h1 class="list-title">{headerTitle}</h1>
-        <span class="title-count">{count}</span>
+        <span class="title-count" title={unitCount(displayModeState.mode, count)}>{count}</span>
       </div>
       {#if showCategoryTabs}
         <div class="category-tabs" role="tablist" aria-label="郵件分類">
@@ -643,7 +644,7 @@
             class="filter-chip"
             class:active={viewFilter === f.id}
             aria-pressed={viewFilter === f.id}
-            title={viewFilter === f.id ? `目前顯示：${f.label}` : `只顯示${f.label === '全部' ? '全部對話' : f.label}`}
+            title={viewFilter === f.id ? `目前顯示：${f.label}` : `只顯示${f.label === '全部' ? (displayModeState.mode === 'single' ? '全部郵件' : '全部對話') : f.label}`}
             onclick={() => onFilterChange(f.id as ThreadView)}
           >
             {f.label}
@@ -652,7 +653,7 @@
       </div>
       <div class="header-meta">
         {#if labelInfo}
-          <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的對話（所有資料夾，垃圾桶/垃圾郵件除外）`}>
+          <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的${displayModeState.mode === 'single' ? '郵件' : '對話'}（所有資料夾，垃圾桶/垃圾郵件除外）`}>
             <span class="tag-dot" style:background={safeLabelColor(labelInfo.color)}></span>
             <span class="search-chip-text">標籤：{labelInfo.name}</span>
           </span>
@@ -675,7 +676,7 @@
             清除
           </button>
         {/if}
-        <span class="conversation-count">{count} 個對話{#if loadedCount < count}（已載入 {loadedCount}）{/if}</span>
+        <span class="conversation-count">{unitCount(displayModeState.mode, count)}{#if loadedCount < count}（已載入 {loadedCount}）{/if}</span>
       </div>
     </div>
   </header>
@@ -725,14 +726,14 @@
           <span class="empty-dot dot-forest"></span>
           <span class="empty-dot dot-gold"></span>
         </div>
-        <h2>{labelInfo && !query.trim() && viewFilter === 'all' && categoryFilter === 'all' ? `標籤「${labelInfo.name}」還沒有郵件` : query.trim() || hasActiveFilter ? '沒有符合條件的對話' : folder === 'drafts' ? '還沒有草稿' : '這裡很安靜'}</h2>
+        <h2>{labelInfo && !query.trim() && viewFilter === 'all' && categoryFilter === 'all' ? `標籤「${labelInfo.name}」還沒有郵件` : query.trim() || hasActiveFilter ? (displayModeState.mode === 'single' ? '沒有符合條件的郵件' : '沒有符合條件的對話') : folder === 'drafts' ? '還沒有草稿' : '這裡很安靜'}</h2>
         <p>
           {#if query.trim()}
             找不到符合「{query.trim()}」的郵件。搜尋只涵蓋已同步到本機的郵件，伺服器上較舊未同步的郵件不會出現；可到設定「同步」調高每資料夾同步封數後重新同步補抓。也可以試試簡短一點的關鍵字，或 from:、is:unread、has:attachment 等運算子。
           {:else if labelInfo && viewFilter === 'all' && categoryFilter === 'all'}
-            還沒有郵件加上「{labelInfo.name}」標籤。在郵件列表選取對話後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。
+            還沒有郵件加上「{labelInfo.name}」標籤。在郵件列表選取{displayModeState.mode === 'single' ? '郵件' : '對話'}後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。
           {:else if hasActiveFilter}
-            目前的篩選條件沒有符合的對話，換個條件或清除篩選再看看。
+            目前的篩選條件沒有符合的{displayModeState.mode === 'single' ? '郵件' : '對話'}，換個條件或清除篩選再看看。
           {:else if folder === 'drafts'}
             按「新增郵件」開始撰寫，草稿會自動以 Markdown 儲存在郵件庫裡。
           {:else if folder === 'inbox' && !imapConfigured}
@@ -806,7 +807,7 @@
                 }}
                 tabindex={item.index === rovingIndex ? 0 : -1}
                 onfocus={() => (focusedIndex = item.index)}
-                aria-label={`開啟對話「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
+                aria-label={`開啟${displayModeState.mode === 'single' ? '郵件' : '對話'}「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
                 aria-current={selected ? 'true' : undefined}
                 data-thread-id={thread.id}
                 data-row-index={item.index}
@@ -971,7 +972,7 @@
                     }}
                     tabindex={item.index === rovingIndex ? 0 : -1}
                     onfocus={() => (focusedIndex = item.index)}
-                    aria-label={`開啟對話「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
+                    aria-label={`開啟${displayModeState.mode === 'single' ? '郵件' : '對話'}「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
                     aria-current={selected ? 'true' : undefined}
                     data-thread-id={thread.id}
                     data-row-index={item.index}

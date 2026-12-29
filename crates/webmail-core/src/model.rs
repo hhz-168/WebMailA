@@ -735,7 +735,14 @@ pub fn normalize_subject(subject: &str) -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
+    /// Row id: the thread id in conversation mode, the email id in
+    /// single-message mode (`mode=single`).
     pub id: String,
+    /// The real conversation this row belongs to (== `id` in
+    /// conversation mode). Lets the UI map a single-message row back
+    /// to its thread (notifications, mode switches).
+    #[serde(default)]
+    pub thread_id: String,
     pub subject: String,
     pub latest_date: DateTime<Utc>,
     pub latest_email_id: String,
@@ -796,8 +803,16 @@ pub struct ThreadDetail {
 #[serde(rename_all = "camelCase")]
 pub struct FolderInfo {
     pub id: String,
+    /// Unread conversations (conversation-mode count).
     pub unread: u64,
+    /// Total conversations (conversation-mode count).
     pub total: u64,
+    /// Unread messages (single-message-mode count).
+    #[serde(default)]
+    pub email_unread: u64,
+    /// Total messages (single-message-mode count).
+    #[serde(default)]
+    pub email_total: u64,
     /// Display name for custom server folders (leaf name for the sidebar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -832,8 +847,16 @@ pub struct LabelInfo {
     pub id: String,
     pub name: String,
     pub color: String,
+    /// Total conversations carrying the label.
     pub total: u64,
+    /// Unread conversations carrying the label.
     pub unread: u64,
+    /// Total messages carrying the label (single-message mode).
+    #[serde(default)]
+    pub email_total: u64,
+    /// Unread messages carrying the label (single-message mode).
+    #[serde(default)]
+    pub email_unread: u64,
     /// Set on rename/recolor responses when the local change succeeded but
     /// the IMAP keyword write-back failed (queued for retry).
     #[serde(default, skip_serializing_if = "Option::is_none")]

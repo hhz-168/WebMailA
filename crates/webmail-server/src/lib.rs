@@ -804,6 +804,11 @@ async fn delete_label(State(state): State<AppState>, ApiPath(id): ApiPath<String
 }
 
 async fn list_threads(State(state): State<AppState>, ApiQuery(query): ApiQuery<ThreadQuery>) -> Response {
+    // `mode=single` lists every message as its own row; absent or
+    // `mode=thread` keeps the historical conversation grouping.
+    if let Err(err) = query.validate_mode() {
+        return store_error_response(err);
+    }
     if query.limit.is_some() || query.cursor.is_some() || query.offset.is_some() {
         match run_store_blocking(&state, move |store| store.list_threads_page(&query)).await {
             Ok(page) => Json(page).into_response(),
@@ -832,8 +837,37 @@ async fn bulk_query(State(state): State<AppState>, ApiJson(req): ApiJson<BulkQue
     }
 }
 
-async fn get_thread(State(state): State<AppState>, ApiPath(id): ApiPath<String>) -> Response {
-    match run_store_blocking(&state, move |store| store.get_thread(&id)).await {
+/// `?mode=single` reads one message by email id (the single-mode row
+/// id); absent/`thread` reads the whole conversation by thread id.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadDetailQuery {
+    mode: Option<String>,
+}
+
+async fn get_thread(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ThreadDetailQuery>,
+) -> Response {
+    let single = match query.mode.as_deref() {
+        None | Some("thread") => false,
+        Some("single") => true,
+        Some(other) => {
+            return store_error_response(StoreError::Invalid(format!(
+                "不支援的顯示方式：{other}（可用 thread 或 single）"
+            )));
+        }
+    };
+    let result = run_store_blocking(&state, move |store| {
+        if single {
+            store.get_email_detail(&id)
+        } else {
+            store.get_thread(&id)
+        }
+    })
+    .await;
+    match result {
         Ok(detail) => Json::<ThreadDetail>(detail).into_response(),
         Err(err) => store_error_response(err),
     }
@@ -3185,6 +3219,47 @@ mod tests {
         let resp = app.clone().oneshot(Request::builder().uri("/api/nope").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), 404);
         assert!(body_json(resp).await["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn api_single_mode_rows_detail_and_validation() {
+        let (_dir, state) = test_state();
+        let app = build_router(state.store.clone(), None);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move { app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap() }
+        };
+        // Conversation mode is the default and unchanged.
+        let resp = get("/api/threads?folder=inbox&limit=5".into()).await;
+        assert_eq!(resp.status(), 200);
+        let page = body_json(resp).await;
+        let thread_total = page["total"].as_u64().unwrap();
+        // Single mode: one row per message, messageCount always 1.
+        let resp = get("/api/threads?folder=inbox&limit=5&mode=single".into()).await;
+        assert_eq!(resp.status(), 200);
+        let page = body_json(resp).await;
+        assert!(page["total"].as_u64().unwrap() > thread_total);
+        let rows = page["threads"].as_array().unwrap();
+        assert!(rows.iter().all(|t| t["messageCount"] == 1 && t["emailIds"].as_array().unwrap().len() == 1));
+        assert!(rows.iter().all(|t| t["id"] == t["latestEmailId"] && !t["threadId"].as_str().unwrap().is_empty()));
+        let email_id = rows[0]["id"].as_str().unwrap().to_string();
+        // Single detail returns exactly that message.
+        let resp = get(format!("/api/threads/{email_id}?mode=single")).await;
+        assert_eq!(resp.status(), 200);
+        let detail = body_json(resp).await;
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["messages"][0]["id"], email_id);
+        // Bootstrap carries message counts for single-mode badges.
+        let resp = get("/api/bootstrap".into()).await;
+        let boot = body_json(resp).await;
+        let inbox = boot["folders"].as_array().unwrap().iter().find(|f| f["id"] == "inbox").unwrap();
+        assert_eq!(inbox["emailTotal"], page["total"]);
+        assert!(inbox["emailUnread"].as_u64().unwrap() >= inbox["unread"].as_u64().unwrap());
+        // Unknown mode is a clean 400 on list and detail.
+        for uri in ["/api/threads?folder=inbox&mode=singel", "/api/threads?folder=inbox&limit=5&mode=singel", "/api/threads/t-q4-review?mode=singel"] {
+            let resp = get(uri.into()).await;
+            assert_eq!(resp.status(), 400, "{uri}");
+        }
     }
 
     #[test]

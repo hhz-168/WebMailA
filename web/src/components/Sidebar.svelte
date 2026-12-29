@@ -32,6 +32,7 @@
   import { isInSubtree } from '@/lib/folderOps'
   import { isImeComposing } from '@/lib/ime'
   import { tailPath } from '@/lib/format'
+  import { displayModeState } from '@/lib/displayMode.svelte'
 
   export interface SidebarFolderRef {
     /** Display path on the server (null when the special folder does not exist yet). */
@@ -124,8 +125,9 @@
   const folderRows = $derived<FolderRow[]>(
     ['inbox', 'starred', 'sent', 'drafts', 'archive', 'junk', 'trash'].map((id) => {
       const info = folders.find((f) => f.id === id)
-      const unread = info?.unread ?? 0
-      const total = info?.total ?? 0
+      const single = displayModeState.mode === 'single'
+      const unread = (single ? info?.emailUnread : info?.unread) ?? info?.unread ?? 0
+      const total = (single ? info?.emailTotal : info?.total) ?? info?.total ?? 0
       if (id === 'drafts') {
         return {
           id,
@@ -162,7 +164,7 @@
   // Only selectable folders get an icon in the collapsed rail; the
   // expanded sidebar renders the full hierarchy tree.
   const railFolders = $derived(customFolders.filter((f) => f.selectable !== false))
-  const folderTree = $derived(buildFolderTree(customFolders))
+  const folderTree = $derived(buildFolderTree(customFolders, displayModeState.mode))
 
   const TREE_COLLAPSED_KEY = 'webmaila.folderTree.collapsed'
   function loadCollapsedPaths(): Set<string> {
@@ -584,14 +586,14 @@
                     },
                     e
                   )}
-                title={`${folder.imapName ?? folder.name ?? folder.id}：${folder.unread} 封未讀 · 共 ${folder.total} 封`}
+                title={`${folder.imapName ?? folder.name ?? folder.id}：${displayModeState.mode === 'single' ? (folder.emailUnread ?? folder.unread) : folder.unread} 封未讀 · 共 ${displayModeState.mode === 'single' ? (folder.emailTotal ?? folder.total) : folder.total} 封`}
                 aria-label={`資料夾 ${folder.imapName ?? folder.name ?? folder.id}`}
                 aria-current={active ? 'page' : undefined}
               >
                 <Folder size={17} strokeWidth={active ? 2.25 : 1.9} class="nav-icon" />
                 <span class="nav-label">{folder.name ?? folder.imapName ?? folder.id}</span>
-                {#if folder.unread > 0}
-                  <span class="nav-count">{folder.unread}</span>
+                {#if (displayModeState.mode === 'single' ? (folder.emailUnread ?? folder.unread) : folder.unread) > 0}
+                  <span class="nav-count">{displayModeState.mode === 'single' ? (folder.emailUnread ?? folder.unread) : folder.unread}</span>
                 {/if}
               </button>
             </li>
@@ -808,17 +810,17 @@
               openEditLabel(label, e.currentTarget as HTMLElement)
             }}
             title={collapsed
-              ? `標籤「${label.name}」：${label.unread} 封未讀 / 共 ${label.total} 封`
-              : `${label.name}：${label.unread} 封未讀 / 共 ${label.total} 封（右鍵編輯）`}
+              ? `標籤「${label.name}」：${displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread} 封未讀 / 共 ${displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total} 封`
+              : `${label.name}：${displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread} 封未讀 / 共 ${displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total} 封（右鍵編輯）`}
             aria-label={`標籤 ${label.name}`}
             aria-current={active ? 'page' : undefined}
           >
             <span class="label-dot" style:background={safeLabelColor(label.color)}></span>
             <span class="nav-label">{label.name}</span>
-            {#if label.unread > 0}
-              <span class="nav-count">{label.unread}</span>
-            {:else if label.total > 0}
-              <span class="label-total">{label.total}</span>
+            {#if (displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread) > 0}
+              <span class="nav-count">{displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread}</span>
+            {:else if (displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total) > 0}
+              <span class="label-total">{displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total}</span>
             {/if}
           </button>
           <span class="label-row-actions">

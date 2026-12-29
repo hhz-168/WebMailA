@@ -184,6 +184,30 @@ pub struct ThreadQuery {
     pub cursor: Option<String>,
     /// Random-access offset (used when jumping deep into a huge list).
     pub offset: Option<usize>,
+    /// Display mode: absent/`thread` groups messages into
+    /// conversations (the historical behaviour); `single` lists every
+    /// matching message as its own row (row id = email id,
+    /// `message_count` = 1). Unknown values are rejected by the paged
+    /// list, bulk-query and the HTTP layer instead of silently
+    /// widening or regrouping the result.
+    pub mode: Option<String>,
+}
+
+impl ThreadQuery {
+    /// True when rows are individual messages, not conversations.
+    pub fn single_mode(&self) -> bool {
+        self.mode.as_deref() == Some("single")
+    }
+
+    /// Reject a typo'd display mode rather than guessing.
+    pub fn validate_mode(&self) -> Result<(), StoreError> {
+        match self.mode.as_deref() {
+            None | Some("thread") | Some("single") => Ok(()),
+            Some(other) => Err(StoreError::Invalid(format!(
+                "不支援的顯示方式：{other}（可用 thread 或 single）"
+            ))),
+        }
+    }
 }
 
 /// Bulk action applied server-side to every message matching a list query,
@@ -1691,14 +1715,18 @@ impl Store {
     fn label_info(state: &PersistedState, def: &LabelDef) -> LabelInfo {
         let mut all_threads: HashSet<&str> = HashSet::new();
         let mut unread_threads: HashSet<&str> = HashSet::new();
+        let mut email_total = 0u64;
+        let mut email_unread = 0u64;
         for email in state
             .emails
             .iter()
             .filter(|e| e.folder != "trash" && e.folder != "junk" && e.labels.iter().any(|l| l == &def.id))
         {
             all_threads.insert(email.thread_id.as_str());
+            email_total += 1;
             if !email.read {
                 unread_threads.insert(email.thread_id.as_str());
+                email_unread += 1;
             }
         }
         LabelInfo {
@@ -1707,6 +1735,8 @@ impl Store {
             color: def.color.clone(),
             total: all_threads.len() as u64,
             unread: unread_threads.len() as u64,
+            email_total,
+            email_unread,
             sync_error: None,
         }
     }
@@ -2830,13 +2860,28 @@ impl Store {
         struct ThreadCounts<'a> {
             all: HashSet<&'a str>,
             unread: HashSet<&'a str>,
+            // Message counts for single-message display mode, where
+            // folder/label badges must agree with the per-message list.
+            email_total: u64,
+            email_unread: u64,
         }
         impl<'a> ThreadCounts<'a> {
             fn add(&mut self, email: &'a Email) {
                 self.all.insert(email.thread_id.as_str());
+                self.email_total += 1;
                 if !email.read {
                     self.unread.insert(email.thread_id.as_str());
+                    self.email_unread += 1;
                 }
+            }
+            /// (unread, total, email_unread, email_total)
+            fn tuple(&self) -> (u64, u64, u64, u64) {
+                (
+                    self.unread.len() as u64,
+                    self.all.len() as u64,
+                    self.email_unread,
+                    self.email_total,
+                )
             }
         }
         let mut folder_counts: HashMap<&str, ThreadCounts> = HashMap::new();
@@ -2871,17 +2916,16 @@ impl Store {
                 }
             }
         }
-        let counts_for = |id: &str| -> (u64, u64) {
-            folder_counts
-                .get(id)
-                .map(|c| (c.unread.len() as u64, c.all.len() as u64))
-                .unwrap_or((0, 0))
+        let counts_for = |id: &str| -> (u64, u64, u64, u64) {
+            folder_counts.get(id).map(|c| c.tuple()).unwrap_or((0, 0, 0, 0))
         };
-        let folder_info = |id: &str, unread: u64, total: u64| -> FolderInfo {
+        let folder_info = |id: &str, counts: (u64, u64, u64, u64)| -> FolderInfo {
             FolderInfo {
                 id: id.to_string(),
-                unread,
-                total,
+                unread: counts.0,
+                total: counts.1,
+                email_unread: counts.2,
+                email_total: counts.3,
                 name: None,
                 imap_name: None,
                 special_use: None,
@@ -2894,14 +2938,9 @@ impl Store {
 
         let mut folders = Vec::new();
         for id in ["inbox", "sent", "drafts", "archive", "junk", "trash"] {
-            let (unread, total) = counts_for(id);
-            folders.push(folder_info(id, unread, total));
+            folders.push(folder_info(id, counts_for(id)));
             if id == "inbox" {
-                folders.push(folder_info(
-                    "starred",
-                    starred_counts.unread.len() as u64,
-                    starred_counts.all.len() as u64,
-                ));
+                folders.push(folder_info("starred", starred_counts.tuple()));
             }
         }
         // Sync selection as normalized keys (modified-UTF-7 decoded,
@@ -2964,8 +3003,7 @@ impl Store {
                 continue;
             }
             let selected = is_selected(&def.name);
-            let (unread, total) = counts_for(&def.local_id);
-            let mut info = folder_info(&def.local_id, unread, total);
+            let mut info = folder_info(&def.local_id, counts_for(&def.local_id));
             let is_ancestor = match &def.delimiter {
                 Some(delim) if !delim.is_empty() => {
                     has_visible_descendant(&format!("{}{}", def.display_name, delim))
@@ -2999,16 +3037,18 @@ impl Store {
         let labels: Vec<LabelInfo> = label_defs(&state)
             .iter()
             .map(|def| {
-                let (unread, total) = label_counts
+                let (unread, total, email_unread, email_total) = label_counts
                     .get(def.id.as_str())
-                    .map(|c| (c.unread.len() as u64, c.all.len() as u64))
-                    .unwrap_or((0, 0));
+                    .map(|c| c.tuple())
+                    .unwrap_or((0, 0, 0, 0));
                 LabelInfo {
                     id: def.id.clone(),
                     name: def.name.clone(),
                     color: def.color.clone(),
                     total,
                     unread,
+                    email_total,
+                    email_unread,
                     sync_error: None,
                 }
             })
@@ -3187,9 +3227,11 @@ impl Store {
         hits
     }
 
-    /// Group matching messages by thread and sort the groups. Only lightweight
+    /// Group matching messages by thread (or, in single-message mode,
+    /// one group per message) and sort the groups. Only lightweight
     /// sort keys are computed here; full summaries are built per page slice.
     fn sorted_groups<'a>(&self, emails: &'a [Email], defs: &[LabelDef], query: &ThreadQuery) -> Vec<ThreadGroup<'a>> {
+        let single = query.single_mode();
         let folder = query.folder.as_deref().unwrap_or("inbox");
         let label_filter = query.label.as_deref().filter(|s| !s.is_empty());
         let category_filter = query
@@ -3206,18 +3248,31 @@ impl Store {
         }
 
         let body_hits = self.body_search_hits(emails, defs, folder, label_filter, category_filter, view, &search);
+        // Group key: the thread id in conversation mode, the message's
+        // own id in single mode — every other rule (folder/label/view/
+        // search matching, sort keys, cursor) is shared, so the two
+        // modes can never disagree about which mail matches.
         let mut groups: HashMap<&str, Vec<&Email>> = HashMap::with_capacity(emails.len());
         for (pos, email) in emails.iter().enumerate() {
             if !email_matches_query(email, defs, folder, label_filter, category_filter, view, &search, body_hits.contains(&pos)) {
                 continue;
             }
-            groups.entry(email.thread_id.as_str()).or_default().push(email);
+            let group_id = if single { email.id.as_str() } else { email.thread_id.as_str() };
+            groups.entry(group_id).or_default().push(email);
         }
 
         let mut out: Vec<ThreadGroup> = groups
             .into_iter()
             .filter_map(|(thread_id, matching)| {
-                let all_msgs = all_by_thread.get(thread_id)?;
+                // Whole-conversation messages feed attachment chips and
+                // the message count; a single row only ever describes
+                // itself, even when its conversation has more mail
+                // (in this or another folder).
+                let all_msgs: &[&Email] = if single {
+                    &matching
+                } else {
+                    all_by_thread.get(thread_id)?
+                };
                 let display = matching.iter().max_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)))?;
                 let sender_key = if display.from.name.trim().is_empty() {
                     display.from.email.to_lowercase()
@@ -3238,8 +3293,10 @@ impl Store {
                     }
                 }
                 let unread = matching.iter().any(|e| !e.read);
+                let all_count = all_msgs.len();
                 Some(ThreadGroup {
                     thread_id,
+                    single,
                     unread,
                     latest_date: display.date,
                     key: GroupKey {
@@ -3254,7 +3311,7 @@ impl Store {
                     attachments,
                     attachment_count,
                     matching,
-                    all_count: all_msgs.len(),
+                    all_count,
                 })
             })
             .collect();
@@ -3311,7 +3368,13 @@ impl Store {
         if participants.is_empty() {
             participants.push(display.from.clone());
         }
-        let subject = {
+        let subject = if group.single {
+            // A single row shows the message's own subject, Re:/Fwd:
+            // prefixes included — stripping them would make rows of
+            // one conversation indistinguishable.
+            let own = display.subject.trim();
+            if own.is_empty() { "（無主旨）".to_string() } else { own.to_string() }
+        } else {
             let base = display.base_subject();
             if base.is_empty() { "（無主旨）".to_string() } else { base }
         };
@@ -3326,6 +3389,7 @@ impl Store {
             .collect();
         ThreadSummary {
             id: group.thread_id.to_string(),
+            thread_id: display.thread_id.clone(),
             subject,
             latest_date: group.latest_date,
             latest_email_id: display.id.clone(),
@@ -3370,14 +3434,24 @@ impl Store {
     /// duplicates or gaps. `offset` supports jumping deep into a
     /// huge list in one request.
     pub fn list_threads_page(&self, query: &ThreadQuery) -> Result<ThreadPage, StoreError> {
+        query.validate_mode()?;
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let sort = query.sort.as_deref().unwrap_or("newest").to_string();
+        let mode = if query.single_mode() { "single" } else { "thread" }.to_string();
         let cursor = match &query.cursor {
             Some(raw) if !raw.is_empty() => {
                 let cursor = decode_cursor(raw)?;
                 if cursor.sort != sort {
                     return Err(StoreError::Invalid(
                         "cursor 與目前排序方式不符，請重新載入清單".into(),
+                    ));
+                }
+                // Row ids differ between modes (thread id vs email id);
+                // a cursor from the other mode would skip/duplicate
+                // rows instead of paging the current list.
+                if cursor.mode != mode {
+                    return Err(StoreError::Invalid(
+                        "cursor 與目前顯示方式不符，請重新載入清單".into(),
                     ));
                 }
                 Some(cursor)
@@ -3394,6 +3468,7 @@ impl Store {
             query.view.as_deref().unwrap_or("all"),
             query.sort.as_deref().unwrap_or("newest"),
             query.category.as_deref().unwrap_or(""),
+            mode.as_str(),
         ))
         .unwrap_or_default();
         let own_lower = self.own_email_lower();
@@ -3459,7 +3534,7 @@ impl Store {
         let page_groups: Vec<&CachedGroup> = iter.by_ref().skip(offset).take(limit).collect();
         let has_more = iter.next().is_some();
         let next_cursor = if has_more {
-            page_groups.last().map(|g| encode_cursor(&sort, &g.key))
+            page_groups.last().map(|g| encode_cursor(&sort, &mode, &g.key))
         } else {
             None
         };
@@ -3480,6 +3555,9 @@ impl Store {
                     .unwrap_or(&state.emails[0]);
                 let group = ThreadGroup {
                     thread_id: &cached.thread_id,
+                    // The cache key includes the mode, so cached groups
+                    // always belong to this query's display mode.
+                    single: query.single_mode(),
                     matching,
                     attachments: cached.attachments.clone(),
                     attachment_count: cached.attachment_count,
@@ -3510,6 +3588,9 @@ impl Store {
                 return Err(StoreError::Invalid(format!("不支援的檢視：{view}")));
             }
         }
+        // Display mode does not change which messages match, but a
+        // typo'd mode must not pass silently on a mutation either.
+        req.query.validate_mode()?;
         if ParsedSearch::parse(req.query.q.as_deref().unwrap_or("")).unknown_operator {
             return Err(StoreError::Invalid(
                 "搜尋條件含有不支援或空值的運算子，已取消批次操作".into(),
@@ -3577,6 +3658,32 @@ impl Store {
             id: thread_id.to_string(),
             subject,
             messages,
+        })
+    }
+
+    /// Single-message detail for `mode=single`: exactly the one
+    /// message, never its conversation siblings. The subject is the
+    /// message's own (Re:/Fwd: kept), matching its list row.
+    pub fn get_email_detail(&self, email_id: &str) -> Result<ThreadDetail, StoreError> {
+        let mut message = {
+            let state = self.state.read().unwrap();
+            state
+                .emails
+                .iter()
+                .find(|e| e.id == email_id)
+                .cloned()
+                .ok_or(StoreError::EmailNotFound)?
+        };
+        self.load_body_for_read(&mut message);
+        message.has_html = self.has_html_sidecar(&message.id);
+        let subject = {
+            let own = message.subject.trim();
+            if own.is_empty() { "（無主旨）".to_string() } else { own.to_string() }
+        };
+        Ok(ThreadDetail {
+            id: email_id.to_string(),
+            subject,
+            messages: vec![message],
         })
     }
 
@@ -6847,7 +6954,10 @@ struct CachedGroup {
 
 /// One thread's matching messages plus precomputed sort keys.
 struct ThreadGroup<'a> {
+    /// Row id: thread id, or the email id in single-message mode.
     thread_id: &'a str,
+    /// Single-message mode: the row describes exactly one message.
+    single: bool,
     matching: Vec<&'a Email>,
     attachments: Vec<Attachment>,
     attachment_count: usize,
@@ -6878,7 +6988,15 @@ struct GroupKey {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CursorPayload {
     sort: String,
+    /// Display mode the cursor was issued in; cursors minted before
+    /// single-message mode existed decode as conversation mode.
+    #[serde(default = "default_cursor_mode")]
+    mode: String,
     key: GroupKey,
+}
+
+fn default_cursor_mode() -> String {
+    "thread".to_string()
 }
 
 fn cmp_group_keys(sort: &str, a: &GroupKey, b: &GroupKey) -> std::cmp::Ordering {
@@ -6896,8 +7014,8 @@ fn cmp_group_keys(sort: &str, a: &GroupKey, b: &GroupKey) -> std::cmp::Ordering 
     }
 }
 
-fn encode_cursor(sort: &str, key: &GroupKey) -> String {
-    let payload = CursorPayload { sort: sort.to_string(), key: key.clone() };
+fn encode_cursor(sort: &str, mode: &str, key: &GroupKey) -> String {
+    let payload = CursorPayload { sort: sort.to_string(), mode: mode.to_string(), key: key.clone() };
     hex::encode(serde_json::to_vec(&payload).unwrap_or_default())
 }
 
@@ -7530,6 +7648,108 @@ mod tests {
         assert!(sent_deploy.from.is_me());
     }
 
+
+    #[test]
+    fn single_mode_lists_every_message_as_its_own_row() {
+        let (_dir, store) = test_store();
+        let single_q = |extra: ThreadQuery| ThreadQuery {
+            folder: Some("inbox".into()),
+            mode: Some("single".into()),
+            ..extra
+        };
+        let threads = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
+        let singles = store.list_threads(&single_q(ThreadQuery::default()));
+        // More rows than conversations, exactly the inbox message count.
+        let boot = store.bootstrap();
+        let inbox_info = boot.folders.iter().find(|f| f.id == "inbox").unwrap();
+        assert_eq!(inbox_info.total as usize, threads.len());
+        assert_eq!(inbox_info.email_total as usize, singles.len());
+        assert!(singles.len() > threads.len(), "seed inbox has multi-message threads");
+        assert!(inbox_info.email_unread >= inbox_info.unread);
+        // Every row is one message describing only itself.
+        let mut ids = HashSet::new();
+        for row in &singles {
+            assert_eq!(row.message_count, 1);
+            assert_eq!(row.email_ids, vec![row.id.clone()]);
+            assert_eq!(row.latest_email_id, row.id);
+            assert!(!row.thread_id.is_empty());
+            assert_eq!(row.unread, row.unread_count == 1);
+            assert!(ids.insert(row.id.clone()), "duplicate single row {}", row.id);
+        }
+        assert!(singles.windows(2).all(|w| w[0].latest_date >= w[1].latest_date));
+        // A multi-message conversation splits into one row per message,
+        // each keeping its own subject (Re: not stripped).
+        let q4_thread = threads.iter().find(|t| t.id == "t-q4-review").unwrap();
+        assert!(q4_thread.email_ids.len() >= 2);
+        let q4_rows: Vec<&ThreadSummary> = singles.iter().filter(|t| t.thread_id == "t-q4-review").collect();
+        assert_eq!(q4_rows.len(), q4_thread.email_ids.len());
+        // Views filter per message, not per conversation.
+        let unread = store.list_threads(&single_q(ThreadQuery { view: Some("unread".into()), ..Default::default() }));
+        assert!(!unread.is_empty() && unread.iter().all(|t| t.unread && t.unread_count == 1));
+        assert_eq!(unread.len() as u64, inbox_info.email_unread);
+        let starred = store.list_threads(&single_q(ThreadQuery { view: Some("starred".into()), ..Default::default() }));
+        assert!(starred.iter().all(|t| t.starred));
+        let attach = store.list_threads(&single_q(ThreadQuery { view: Some("attachments".into()), ..Default::default() }));
+        assert!(!attach.is_empty() && attach.iter().all(|t| t.has_attachments && t.attachment_count >= 1));
+        // Search matches individual messages.
+        let search = store.list_threads(&ThreadQuery {
+            folder: Some("all".into()),
+            q: Some("from:maya 設計系統".into()),
+            mode: Some("single".into()),
+            ..Default::default()
+        });
+        assert!(!search.is_empty() && search.iter().all(|t| t.message_count == 1));
+        // Cursor walk covers every message once, in list order.
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = store.list_threads_page(&single_q(ThreadQuery {
+                limit: Some(7),
+                cursor: cursor.clone(),
+                ..Default::default()
+            })).unwrap();
+            assert_eq!(page.total, singles.len());
+            seen.extend(page.threads.iter().map(|t| t.id.clone()));
+            if !page.has_more { break; }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(seen, singles.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+        // A cursor minted in one mode is refused in the other.
+        let thread_page = store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()), limit: Some(5), ..Default::default()
+        }).unwrap();
+        assert!(store.list_threads_page(&single_q(ThreadQuery {
+            limit: Some(5), cursor: thread_page.next_cursor.clone(), ..Default::default()
+        })).is_err());
+        let single_page = store.list_threads_page(&single_q(ThreadQuery {
+            limit: Some(5), ..Default::default()
+        })).unwrap();
+        assert!(store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()), limit: Some(5),
+            cursor: single_page.next_cursor.clone(), ..Default::default()
+        }).is_err());
+        // Unknown mode is rejected, never guessed.
+        assert!(store.list_threads_page(&ThreadQuery {
+            folder: Some("inbox".into()), mode: Some("singel".into()), ..Default::default()
+        }).is_err());
+        assert!(store.bulk_query(BulkQueryRequest {
+            query: ThreadQuery { folder: Some("inbox".into()), mode: Some("singel".into()), ..Default::default() },
+            action: "markRead".into(),
+        }).is_err());
+        // Single detail is exactly that message, not its conversation.
+        let row = q4_rows[0];
+        let detail = store.get_email_detail(&row.id).unwrap();
+        assert_eq!(detail.id, row.id);
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(detail.messages[0].id, row.id);
+        assert_eq!(detail.subject, row.subject);
+        assert!(store.get_email_detail("t-q4-review").is_err(), "thread id is not an email id");
+        // Label message counts cover at least the conversation counts.
+        for label in &boot.labels {
+            assert!(label.email_total >= label.total, "label {}", label.id);
+            assert!(label.email_unread >= label.unread, "label {}", label.id);
+        }
+    }
 
     #[test]
     fn paged_listing_cursor_offset_and_total() {

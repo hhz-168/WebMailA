@@ -1,4 +1,4 @@
-import type { FolderInfo } from './types'
+import type { DisplayMode, FolderInfo } from './types'
 
 /**
  * Server-folder hierarchy for the sidebar.
@@ -47,7 +47,10 @@ function compareNodes(a: FolderTreeNode, b: FolderTreeNode): number {
   return a.name.localeCompare(b.name, 'zh-Hant', { numeric: true })
 }
 
-export function buildFolderTree(folders: FolderInfo[]): FolderTreeNode[] {
+export function buildFolderTree(
+  folders: FolderInfo[],
+  displayMode: DisplayMode = 'thread'
+): FolderTreeNode[] {
   const roots: FolderTreeNode[] = []
   const byPath = new Map<string, FolderTreeNode>()
 
@@ -84,8 +87,10 @@ export function buildFolderTree(folders: FolderInfo[]): FolderTreeNode[] {
     const node = ensureNode(segments, folder.delimiter ?? '/')
     node.folderId = folder.id
     node.selectable = folder.selectable !== false
-    node.unread = folder.unread
-    node.total = folder.total
+    // Badges follow the display mode: conversations, or messages in
+    // single mode (falling back to conversation counts on old data).
+    node.unread = displayMode === 'single' ? (folder.emailUnread ?? folder.unread) : folder.unread
+    node.total = displayMode === 'single' ? (folder.emailTotal ?? folder.total) : folder.total
   }
 
   const finish = (nodes: FolderTreeNode[]): number => {

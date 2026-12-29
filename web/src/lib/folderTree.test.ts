@@ -75,6 +75,21 @@ describe('buildFolderTree', () => {
     expect(tree[0].children[0].children[0].path).toBe('INBOX.Projects.Nova')
   })
 
+  it('single mode badges count messages, thread mode conversations', () => {
+    const folders = [
+      folder('專案', { unread: 1, total: 2, emailUnread: 3, emailTotal: 7 }),
+      folder('專案/曜星', { unread: 1, total: 1, emailUnread: 2, emailTotal: 4 })
+    ]
+    const threadTree = buildFolderTree(folders)
+    expect(threadTree[0].unread).toBe(1)
+    expect(threadTree[0].subtreeUnread).toBe(2)
+    const singleTree = buildFolderTree(folders, 'single')
+    expect(singleTree[0].unread).toBe(3)
+    expect(singleTree[0].total).toBe(7)
+    expect(singleTree[0].subtreeUnread).toBe(5)
+    expect(singleTree[0].children[0].total).toBe(4)
+  })
+
   it('ignores non-custom folders', () => {
     const tree = buildFolderTree([{ id: 'inbox', unread: 1, total: 2 }, folder('專案')])
     expect(tree.map((n) => n.name)).toEqual(['專案'])

@@ -1,4 +1,4 @@
-import type { BulkAction, ThreadSummary } from './types'
+import type { BulkAction, DisplayMode, ThreadSummary } from './types'
 
 export type TargetMode = 'checked' | 'opened' | 'none'
 
@@ -61,7 +61,12 @@ const NO_ARCHIVE = new Set(['archive', 'trash', 'junk', 'drafts', 'sent'])
 const NO_JUNK = new Set(['junk', 'trash', 'drafts', 'sent'])
 const NO_LABEL = new Set(['trash', 'junk', 'drafts'])
 
-function folderReason(folders: string[], verb: string, targets: ThreadSummary[] = []): string {
+function folderReason(
+  folders: string[],
+  verb: string,
+  targets: ThreadSummary[] = [],
+  displayMode: DisplayMode = 'thread'
+): string {
   if (folders.length === 1) {
     switch (folders[0]) {
       case 'sent':
@@ -81,13 +86,18 @@ function folderReason(folders: string[], verb: string, targets: ThreadSummary[] 
       case 'archive':
         return `已封存的郵件不能再${verb}`
       default:
-        return `目前的對話不能${verb}`
+        return displayMode === 'single' ? `目前的郵件不能${verb}` : `目前的對話不能${verb}`
     }
   }
-  return `選取的對話來自不同資料夾，不能一起${verb}；請分開處理`
+  return displayMode === 'single'
+    ? `選取的郵件來自不同資料夾，不能一起${verb}；請分開處理`
+    : `選取的對話來自不同資料夾，不能一起${verb}；請分開處理`
 }
 
-export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities {
+export function targetCapabilities(
+  targets: ThreadSummary[],
+  displayMode: DisplayMode = 'thread'
+): TargetCapabilities {
   // Capability is decided by every targeted message's real folder
   // (emailFolders, parallel to emailIds), not just each thread's
   // latest message: a thread spanning inbox+sent must not offer
@@ -118,9 +128,9 @@ export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities
           ? '還原'
           : '移回收件匣',
     canArchive: none(NO_ARCHIVE),
-    archiveReason: folderReason(folders, '封存', targets),
+    archiveReason: folderReason(folders, '封存', targets, displayMode),
     canJunk: none(NO_JUNK),
-    junkReason: folderReason(folders, '回報為垃圾郵件', targets),
+    junkReason: folderReason(folders, '回報為垃圾郵件', targets, displayMode),
     canTrash: targets.length > 0 && folders.every((f) => !PERMANENT_DELETE.has(f)),
     canDeletePermanently,
     deleteLabel: allDrafts ? '刪除草稿' : '永久刪除',
@@ -131,7 +141,7 @@ export function targetCapabilities(targets: ThreadSummary[]): TargetCapabilities
     canImportant: targets.length > 0 && !allDrafts,
     allImportant: targets.length > 0 && targets.every((t) => t.important),
     canLabel: none(NO_LABEL),
-    labelReason: folderReason(folders, '加上標籤', targets)
+    labelReason: folderReason(folders, '加上標籤', targets, displayMode)
   }
 }
 
@@ -299,8 +309,13 @@ export type BulkOutcome = 'success' | 'partial' | 'failed'
  * Classify a bulk/move result against what was sent. Most actions count
  * every email they touch, so `updated + deleted` must reach the number
  * of email ids sent; anything less (or any server error) is not a full
- * success. Trash and label toggles legitimately skip emails already in
- * the target state, so for those only a zero count is a failure.
+ * success. Idempotent toggles (read/star/important/label, trash)
+ * legitimately skip emails already in the target state — the backend
+ * counts only actual changes — so for those any count with no errors
+ * is a success, including zero (everything was already in the target
+ * state; unknown/foreign ids surface as errors instead). Without
+ * this, opening a message (auto mark-read) then batch-marking it read
+ * with another message reported a false "1/2 partial".
  */
 export function bulkOutcome(
   action: BulkAction | 'move',
@@ -311,10 +326,20 @@ export function bulkOutcome(
 ): BulkOutcome {
   const done = updated // backend counts deleted within updated; deletedCount kept for call-site clarity
   void deletedCount
+  if (errorCount > 0) return done > 0 ? 'partial' : 'failed'
+  const idempotent =
+    action === 'trash' ||
+    action === 'markRead' ||
+    action === 'markUnread' ||
+    action === 'star' ||
+    action === 'unstar' ||
+    action === 'important' ||
+    action === 'unimportant' ||
+    action === 'addLabel' ||
+    action === 'removeLabel'
+  if (idempotent) return 'success'
   if (done <= 0) return 'failed'
-  if (errorCount > 0) return 'partial'
-  const lenient = action === 'trash' || action === 'addLabel' || action === 'removeLabel'
-  if (!lenient && done < expected) return 'partial'
+  if (done < expected) return 'partial'
   return 'success'
 }
 
@@ -493,10 +518,15 @@ export function shouldConfirmBulk(action: BulkAction, count: number): boolean {
   )
 }
 
-export function bulkConfirmMessage(action: BulkAction, count: number): string {
+export function bulkConfirmMessage(
+  action: BulkAction,
+  count: number,
+  displayMode: DisplayMode = 'thread'
+): string {
   const verb =
     action === 'archive' ? '封存' : action === 'trash' ? '移至垃圾桶' : '移至垃圾郵件'
-  return `確定要將選取的 ${count} 個對話${verb}嗎？完成後可用通知上的「復原」移回原位置。`
+  const unit = displayMode === 'single' ? `${count} 封郵件` : `${count} 個對話`
+  return `確定要將選取的 ${unit}${verb}嗎？完成後可用通知上的「復原」移回原位置。`
 }
 
 /** Actions whose toast offers one-click undo back to the origin folder. */

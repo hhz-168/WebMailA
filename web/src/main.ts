@@ -7,11 +7,13 @@ import { initApiBase } from './lib/api'
 import { initTheme } from './lib/theme.svelte'
 import { initDensity } from './lib/density.svelte'
 import { initReaderView } from './lib/readerView.svelte'
+import { initDisplayMode } from './lib/displayMode.svelte'
 
 async function boot() {
   initTheme()
   initDensity()
   initReaderView()
+  initDisplayMode()
   try {
     await initApiBase()
   } catch (err) {

@@ -47,6 +47,7 @@
   import { ATTACHMENT_CHIP_LIMIT, collapsedAttachments, visibleAttachments } from '@/lib/attachments'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { densityState } from '@/lib/density.svelte'
+  import { displayModeState } from '@/lib/displayMode.svelte'
   import { threadQuickActions } from '@/lib/actions'
   import { safeLabelColor } from '@/lib/labels'
   import { pushToast } from '@/lib/toast.svelte'
@@ -675,7 +676,10 @@
     </button>
     <div class="reader-crumb">
       <span class="crumb-folder" title={folderLabel(latestFolder)}>{folderLabel(latestFolder)}</span>
-      {#if messages.length > 1}
+      {#if displayModeState.mode === 'single' && summary}
+        <span class="crumb-sep">/</span>
+        <span class="crumb-thread">單封郵件</span>
+      {:else if messages.length > 1}
         <span class="crumb-sep">/</span>
         <span class="crumb-thread">{messages.length} 封對話</span>
       {:else if summary}
@@ -835,7 +839,7 @@
       </div>
       <h2>選一封郵件，<br />讓閱讀成為享受。</h2>
       <p>
-        在左側挑選對話開始閱讀。信件會以 Markdown 儲存在你的硬碟，插圖只在你看到時才載入，Office 附件可直接用 OnlyOffice 開啟。
+        在左側挑選{displayModeState.mode === 'single' ? '郵件' : '對話'}開始閱讀。信件會以 Markdown 儲存在你的硬碟，插圖只在你看到時才載入，Office 附件可直接用 OnlyOffice 開啟。
       </p>
       <div class="empty-cta">
         <button type="button" class="btn btn-primary" onclick={onCompose}>
@@ -1303,7 +1307,7 @@
 
         <footer class="reader-foot">
           <span class="foot-dot"></span>
-          此對話的每一封郵件都已存成 Markdown 檔案（{rawPath(latest)}）
+          {displayModeState.mode === 'single' ? '這封郵件已存成 Markdown 檔案' : '此對話的每一封郵件都已存成 Markdown 檔案'}（{rawPath(latest)}）
         </footer>
       </div>
     </div>

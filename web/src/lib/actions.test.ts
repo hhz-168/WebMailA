@@ -416,11 +416,19 @@ describe('bulkOutcome', () => {
     expect(bulkOutcome('delete', 2, 1, 0, 0)).toBe('partial')
   })
 
-  it('trash/label toggles may skip mail already in the target state', () => {
+  it('idempotent toggles may skip mail already in the target state', () => {
     expect(bulkOutcome('trash', 3, 1, 0, 0)).toBe('success')
     expect(bulkOutcome('addLabel', 3, 1, 0, 0)).toBe('success')
-    expect(bulkOutcome('removeLabel', 3, 0, 0, 0)).toBe('failed')
+    // Opened mail is auto-marked read, so batch mark-read over it plus
+    // one unread message updates only 1 of 2 — still a full success.
+    expect(bulkOutcome('markRead', 2, 1, 0, 0)).toBe('success')
+    expect(bulkOutcome('star', 2, 1, 0, 0)).toBe('success')
+    // Zero changes with no errors = everything already in target state.
+    expect(bulkOutcome('removeLabel', 3, 0, 0, 0)).toBe('success')
+    expect(bulkOutcome('markRead', 2, 0, 0, 0)).toBe('success')
+    // Errors still win: unknown/foreign ids are reported by the backend.
     expect(bulkOutcome('addLabel', 3, 1, 0, 1)).toBe('partial')
+    expect(bulkOutcome('markRead', 2, 0, 0, 1)).toBe('failed')
   })
 })
 
@@ -483,6 +491,9 @@ describe('bulk confirm threshold', () => {
     expect(bulkConfirmMessage('trash', 42)).toContain('42')
     expect(bulkConfirmMessage('trash', 42)).toContain('垃圾桶')
     expect(bulkConfirmMessage('archive', 21)).toContain('封存')
+    expect(bulkConfirmMessage('trash', 42)).toContain('42 個對話')
+    expect(bulkConfirmMessage('trash', 42, 'single')).toContain('42 封郵件')
+    expect(bulkConfirmMessage('trash', 42, 'single')).not.toContain('對話')
   })
 })
 

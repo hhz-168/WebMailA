@@ -130,7 +130,10 @@ export interface ImapLocation {
 }
 
 export interface ThreadSummary {
+  /** Row id: thread id in conversation mode, email id in single mode. */
   id: string
+  /** Real conversation this row belongs to (== id in conversation mode). */
+  threadId?: string
   subject: string
   latestDate: string
   latestEmailId: string
@@ -171,8 +174,14 @@ export interface ThreadDetail {
 
 export interface FolderInfo {
   id: string
+  /** Unread conversations. */
   unread: number
+  /** Total conversations. */
   total: number
+  /** Unread messages (single-message mode badge). */
+  emailUnread?: number
+  /** Total messages (single-message mode badge). */
+  emailTotal?: number
   /** Leaf display name for custom server folders. */
   name?: string | null
   /** Full server folder path for custom folders. */
@@ -211,8 +220,14 @@ export interface LabelInfo {
   id: string
   name: string
   color: string
+  /** Total conversations carrying the label. */
   total: number
+  /** Unread conversations carrying the label. */
   unread: number
+  /** Total messages carrying the label (single-message mode). */
+  emailTotal?: number
+  /** Unread messages carrying the label (single-message mode). */
+  emailUnread?: number
   /** Local change ok but IMAP keyword write-back failed (queued). */
   syncError?: string | null
 }
@@ -422,6 +437,8 @@ export interface SendRequest extends DraftRequest {
 }
 
 export type ThreadView = 'all' | 'unread' | 'starred' | 'attachments'
+/** Conversation grouping vs one row per message. */
+export type DisplayMode = 'thread' | 'single'
 export type SortMode = 'newest' | 'oldest' | 'sender' | 'unread'
 export type LayoutMode = 'list' | 'grid'
 export type CategoryFilter = 'all' | 'primary' | 'updates' | 'social'
@@ -437,6 +454,7 @@ export interface ThreadQueryParams {
   limit?: number
   cursor?: string | null
   offset?: number
+  mode?: DisplayMode
 }
 
 export type BulkAction =

@@ -26,6 +26,7 @@
   import { popover } from '@/lib/popover'
   import { isImeComposing } from '@/lib/ime'
   import { pushToast } from '@/lib/toast.svelte'
+  import { displayModeState, unitCount } from '@/lib/displayMode.svelte'
 
   interface Props {
     labels: LabelInfo[]
@@ -82,7 +83,11 @@
   const exact = $derived(exactLabel(labels, labelQuery))
   const canCreate = $derived(labelQuery.trim().length > 0 && !exact)
 
-  const NO_TARGET_REASON = '先點選一封郵件，或選取要處理的對話'
+  const NO_TARGET_REASON = $derived(
+    displayModeState.mode === 'single'
+      ? '先點選或選取要處理的郵件'
+      : '先點選一封郵件，或選取要處理的對話'
+  )
   const BUSY_REASON = '上一項操作處理中，請稍候'
 
   /** Disabled buttons keep their tooltip: aria-disabled + click guard,
@@ -215,28 +220,28 @@
 <div class="command-bar" class:has-selection={targetMode !== 'none'} role="toolbar" aria-label="郵件操作">
   <div class="cmd-left scroll-area">
     {#if targetMode === 'checked' && targetIsOpened}
-      <span class="selection-chip opened-chip" title="工具列動作作用於目前開啟的對話">
+      <span class="selection-chip opened-chip" title={displayModeState.mode === 'single' ? '工具列動作作用於目前開啟的郵件' : '工具列動作作用於目前開啟的對話'}>
         <span class="selection-pulse"></span>
-        目前開啟的對話
-        <button type="button" onclick={onCloseReader} aria-label="關閉目前對話" title="關閉目前對話（Esc）">
+        {displayModeState.mode === 'single' ? '目前開啟的郵件' : '目前開啟的對話'}
+        <button type="button" onclick={onCloseReader} aria-label={displayModeState.mode === 'single' ? '關閉目前郵件' : '關閉目前對話'} title={displayModeState.mode === 'single' ? '關閉目前郵件（Esc）' : '關閉目前對話（Esc）'}>
           <X size={12} strokeWidth={2.6} />
         </button>
       </span>
       <span class="divider-v"></span>
     {:else if targetMode === 'checked'}
-      <span class="selection-chip" title="工具列動作作用於選取的對話">
+      <span class="selection-chip" title={displayModeState.mode === 'single' ? '工具列動作作用於選取的郵件' : '工具列動作作用於選取的對話'}>
         <span class="selection-pulse"></span>
-        已選取 {targetCount} 個對話
+        已選取 {unitCount(displayModeState.mode, targetCount)}
         <button type="button" onclick={onClearSelection} aria-label="取消選取" title="取消選取（Esc）">
           <X size={12} strokeWidth={2.6} />
         </button>
       </span>
       <span class="divider-v"></span>
     {:else if targetMode === 'opened'}
-      <span class="selection-chip opened-chip" title="工具列動作作用於目前開啟的對話">
+      <span class="selection-chip opened-chip" title={displayModeState.mode === 'single' ? '工具列動作作用於目前開啟的郵件' : '工具列動作作用於目前開啟的對話'}>
         <span class="selection-pulse"></span>
-        目前開啟的對話
-        <button type="button" onclick={onCloseReader} aria-label="關閉目前對話" title="關閉目前對話（Esc）">
+        {displayModeState.mode === 'single' ? '目前開啟的郵件' : '目前開啟的對話'}
+        <button type="button" onclick={onCloseReader} aria-label={displayModeState.mode === 'single' ? '關閉目前郵件' : '關閉目前對話'} title={displayModeState.mode === 'single' ? '關閉目前郵件（Esc）' : '關閉目前對話（Esc）'}>
           <X size={12} strokeWidth={2.6} />
         </button>
       </span>
@@ -252,7 +257,7 @@
     {#if caps.canDeletePermanently}
       {@render actionBtn('delete', caps.deleteLabel, true, '', caps.deleteLabel, true)}
     {:else}
-      {@render actionBtn('trash', '刪除', caps.canTrash, '選取的對話來自不同資料夾，不能一起刪除；請分開處理', '移至垃圾桶 (#)', true)}
+      {@render actionBtn('trash', '刪除', caps.canTrash, displayModeState.mode === 'single' ? '選取的郵件來自不同資料夾，不能一起刪除；請分開處理' : '選取的對話來自不同資料夾，不能一起刪除；請分開處理', '移至垃圾桶 (#)', true)}
     {/if}
 
     {@render actionBtn('junk', '垃圾郵件', caps.canJunk, caps.junkReason, '回報為垃圾郵件')}
@@ -316,8 +321,10 @@
         <div class="label-popover" role="menu" data-shortcut-shield bind:this={labelPopoverEl} use:popover={{ anchor: labelBtnEl }}>
           <div class="popover-title">
             {targetMode === 'checked' && !targetIsOpened
-              ? `套用到選取的 ${targetCount} 個對話`
-              : '套用到目前開啟的對話'}
+              ? `套用到選取的 ${unitCount(displayModeState.mode, targetCount)}`
+              : displayModeState.mode === 'single'
+                ? '套用到目前開啟的郵件'
+                : '套用到目前開啟的對話'}
           </div>
           <input
             bind:this={labelSearchEl}
@@ -343,12 +350,12 @@
                 role="menuitemcheckbox"
                 aria-checked={state === 'all' ? true : state === 'some' ? 'mixed' : false}
                 aria-disabled={busy || undefined}
-                title={busy ? BUSY_REASON : state === 'all' ? '點擊移除標籤' : state === 'some' ? '部分對話已有此標籤，點擊全部加上' : '點擊加上標籤'}
+                title={busy ? BUSY_REASON : state === 'all' ? '點擊移除標籤' : state === 'some' ? displayModeState.mode === 'single' ? '部分郵件已有此標籤，點擊全部加上' : '部分對話已有此標籤，點擊全部加上' : '點擊加上標籤'}
                 onclick={() => toggleLabel(label)}
               >
                 <span class="label-swatch" style:background={safeLabelColor(label.color)}></span>
                 <span class="label-option-name">{label.name}</span>
-                <span class="label-option-count">{label.total}</span>
+                <span class="label-option-count">{displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total}</span>
                 {#if state === 'all'}
                   <Check size={14} strokeWidth={2.6} class="label-check" />
                 {:else if state === 'some'}

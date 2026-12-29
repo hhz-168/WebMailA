@@ -2,6 +2,7 @@ import type {
   Bootstrap,
   BulkAction,
   BulkResult,
+  DisplayMode,
   DraftRequest,
   EmailHtml,
   FolderOpResult,
@@ -280,6 +281,7 @@ export const api = {
     if (params.view && params.view !== 'all') qs.set('view', params.view)
     if (params.sort) qs.set('sort', params.sort)
     if (params.category && params.category !== 'all') qs.set('category', params.category)
+    if (params.mode === 'single') qs.set('mode', 'single')
     return request<ThreadSummary[]>(`/api/threads?${qs.toString()}`, { signal })
   },
 
@@ -293,6 +295,7 @@ export const api = {
     if (params.view && params.view !== 'all') qs.set('view', params.view)
     if (params.sort) qs.set('sort', params.sort)
     if (params.category && params.category !== 'all') qs.set('category', params.category)
+    if (params.mode === 'single') qs.set('mode', 'single')
     qs.set('limit', String(params.limit ?? 100))
     if (params.cursor) qs.set('cursor', params.cursor)
     if (params.offset) qs.set('offset', String(params.offset))
@@ -310,15 +313,19 @@ export const api = {
           q: params.q ?? null,
           view: params.view ?? null,
           sort: params.sort ?? null,
-          category: params.category ?? null
+          category: params.category ?? null,
+          mode: params.mode ?? null
         },
         action
       })
     })
   },
 
-  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
-    return request<ThreadDetail>(`/api/threads/${encodeURIComponent(threadId)}`, { signal })
+  /** Conversation detail by thread id, or — with mode 'single' —
+   *  exactly one message by email id (never its thread siblings). */
+  getThread(threadId: string, mode?: DisplayMode, signal?: AbortSignal): Promise<ThreadDetail> {
+    const qs = mode === 'single' ? '?mode=single' : ''
+    return request<ThreadDetail>(`/api/threads/${encodeURIComponent(threadId)}${qs}`, { signal })
   },
 
   async emailMarkdown(emailId: string): Promise<string> {

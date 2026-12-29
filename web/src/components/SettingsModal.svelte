@@ -10,6 +10,7 @@
     KeyRound,
     LayoutTemplate,
     Mail,
+    MessagesSquare,
     Palette,
     Rows2,
     Rows3,
@@ -34,6 +35,7 @@
   import { setThemeMode, themeState, THEME_CATALOG, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
   import { densityState, setDensityMode, type DensityMode } from '@/lib/density.svelte'
+  import { displayModeState, setDisplayMode, type DisplayMode } from '@/lib/displayMode.svelte'
   import { normalizeSafeImageSender } from '@/lib/remoteImages'
   import {
     isMicrosoft365Hosts,
@@ -59,7 +61,7 @@
   const CATEGORIES: Array<{ id: SettingsCategory; label: string; hint: string }> = [
     { id: 'account', label: '帳號', hint: 'preset、登入、IMAP/SMTP' },
     { id: 'sync', label: '同步', hint: '資料夾、封數、自動同步' },
-    { id: 'appearance', label: '外觀與閱讀', hint: '主題、密度、預設檢視' },
+    { id: 'appearance', label: '外觀與閱讀', hint: '主題、密度、顯示方式' },
     { id: 'security', label: '遠端圖片與安全', hint: '圖片模式、安全清單' },
     { id: 'data', label: '資料', hint: '郵件庫、匯入、備份' }
   ]
@@ -157,6 +159,11 @@
   const DENSITY_OPTIONS: Array<{ mode: DensityMode; label: string; hint: string; icon: typeof Sun }> = [
     { mode: 'normal', label: '一般', hint: '目前的寬鬆間距', icon: Rows2 },
     { mode: 'compact', label: '緊湊', hint: '比照 Outlook，間距更密', icon: Rows3 }
+  ]
+
+  const DISPLAY_MODE_OPTIONS: Array<{ mode: DisplayMode; label: string; hint: string; icon: typeof Sun }> = [
+    { mode: 'thread', label: '會話', hint: '同串郵件合併成一列（預設）', icon: MessagesSquare },
+    { mode: 'single', label: '逐封', hint: '每封郵件獨立一列，計數以封數計', icon: Mail }
   ]
 
   const READER_VIEW_OPTIONS: Array<{ view: ReaderView; label: string; hint: string; icon: typeof Sun }> = [
@@ -1569,6 +1576,29 @@
                   <span>{option.hint}</span>
                 </span>
                 {#if densityState.mode === option.mode}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
+          <p class="card-note">顯示方式（立即套用並記在本機，其他分頁同步）：</p>
+          <div class="theme-row" role="radiogroup" aria-label="顯示方式">
+            {#each DISPLAY_MODE_OPTIONS as option (option.mode)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={displayModeState.mode === option.mode}
+                role="radio"
+                aria-checked={displayModeState.mode === option.mode}
+                onclick={() => setDisplayMode(option.mode)}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if displayModeState.mode === option.mode}
                   <CheckCircle2 size={16} class="theme-choice-check" />
                 {/if}
               </button>

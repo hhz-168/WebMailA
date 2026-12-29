@@ -84,6 +84,7 @@
   import { isImeComposing } from './lib/ime'
   import { modalTrap } from './lib/modal'
   import { deriveSyncUi } from './lib/syncUi'
+  import { displayModeState, unitCount } from './lib/displayMode.svelte'
 
   interface ComposeState {
     key: number
@@ -245,7 +246,8 @@
 
   const accountName = $derived(boot?.account.name ?? '')
   const accountEmail = $derived(boot?.account.email ?? '')
-  const resetKey = $derived(`${activeFolder}|${activeLabel ?? ''}|${debouncedQuery}|${viewFilter}|${categoryFilter}|${sort}`)
+  const displayMode = $derived(displayModeState.mode)
+  const resetKey = $derived(`${activeFolder}|${activeLabel ?? ''}|${debouncedQuery}|${viewFilter}|${categoryFilter}|${sort}|${displayMode}`)
 
   // One selection model everywhere (file-manager style): the selection
   // set is the target; the opened thread is only the fallback when the
@@ -259,7 +261,7 @@
     }
     return []
   })
-  const targetCaps = $derived(targetCapabilities(targetSummaries))
+  const targetCaps = $derived(targetCapabilities(targetSummaries, displayMode))
   const labelStates = $derived.by(() => {
     const out: Record<string, ReturnType<typeof labelState>> = {}
     for (const label of boot?.labels ?? []) out[label.id] = labelState(targetSummaries, label.id)
@@ -292,7 +294,7 @@
     { keys: '單擊', label: '單選並開啟' },
     { keys: `${MOD_KEY}+點`, label: '加選／取消選取（不開啟）' },
     { keys: 'Shift+點', label: '從錨點連續選取（保留先前選取）' },
-    { keys: `${MOD_KEY}+A`, label: '全選已載入的對話' },
+    { keys: `${MOD_KEY}+A`, label: displayMode === 'single' ? '全選已載入的郵件' : '全選已載入的對話' },
     { keys: '/', label: '搜尋郵件' }
   ])
 
@@ -314,6 +316,18 @@
     if (resetKey !== lastResetKey) {
       lastResetKey = resetKey
       clearChecked()
+    }
+  })
+
+  // Switching display mode changes what a row id means (thread id vs
+  // email id): the opened reader and selection from the other mode
+  // must not carry over. The list itself reloads via resetKey.
+  let lastDisplayMode = displayModeState.mode
+  $effect(() => {
+    if (displayMode !== lastDisplayMode) {
+      lastDisplayMode = displayMode
+      clearChecked()
+      closeReader()
     }
   })
 
@@ -339,6 +353,7 @@
     void viewFilter
     void categoryFilter
     void sort
+    void displayMode
     if (!boot) return
     void loadThreads(false)
   })
@@ -410,7 +425,7 @@
         await reloadThreadDetail(openedId)
       } else {
         try {
-          const detail = await api.getThread(openedId)
+          const detail = await api.getThread(openedId, displayMode)
           if (selectedThreadId !== openedId) return
           // Moved out of the folder being browsed (e.g. archived or
           // trashed in the other tab): close instead of showing a
@@ -497,14 +512,14 @@
    *  their own kind. Own mail (sent to self) is not news. */
   async function noteNewMail(added: number) {
     try {
-      const page = await api.listThreadPage({ folder: 'inbox', sort: 'newest', limit: Math.min(Math.max(added, 1), 10) })
+      const page = await api.listThreadPage({ folder: 'inbox', sort: 'newest', mode: displayMode, limit: Math.min(Math.max(added, 1), 10) })
       const me = accountEmail.toLowerCase()
       const fresh = page.threads.filter((t) => t.unread && t.from.email.toLowerCase() !== me)
       const shown = fresh.slice(0, 5)
       for (const thread of shown) {
         let invite: { summary: string } | null = null
         try {
-          const detail = await api.getThread(thread.id)
+          const detail = await api.getThread(thread.id, displayMode)
           const msg = detail.messages.find(
             (m) => m.calendar && !m.calendar.superseded && m.calendar.method.toUpperCase() === 'REQUEST'
           )
@@ -570,8 +585,11 @@
       const folder = notification.folder ?? 'inbox'
       if (activeFolder !== folder || activeLabel || searchQuery) selectFolder(folder)
       try {
-        const page = await api.listThreadPage({ folder, sort: 'newest', limit: 100 })
-        const summary = page.threads.find((t) => t.id === notification.threadId)
+        const page = await api.listThreadPage({ folder, sort: 'newest', mode: displayMode, limit: 100 })
+        const targetId = notification.threadId
+        const summary = page.threads.find(
+          (t) => t.id === targetId || t.threadId === targetId || t.emailIds.includes(targetId)
+        )
         if (summary) {
           selectThread(summary)
           return
@@ -690,7 +708,8 @@
       q: debouncedQuery,
       view: viewFilter,
       sort,
-      category: categoryFilter
+      category: categoryFilter,
+      mode: displayMode
     }
   }
 
@@ -850,7 +869,7 @@
     const seq = ++detailSeq
     if (showLoading) threadLoading = true
     try {
-      const detail = await api.getThread(threadId)
+      const detail = await api.getThread(threadId, displayMode)
       if (seq !== detailSeq || selectedThreadId !== threadId) return
       threadDetail = detail
     } catch {
@@ -865,7 +884,7 @@
     const seq = ++detailSeq
     threadLoading = true
     try {
-      const detail = await api.getThread(threadId)
+      const detail = await api.getThread(threadId, displayMode)
       if (seq === detailSeq && selectedThreadId === threadId) {
         threadDetail = detail
         threadLoading = false
@@ -873,7 +892,7 @@
       return detail
     } catch (err) {
       if (seq === detailSeq) threadLoading = false
-      pushToast('無法載入對話', 'error', (err as Error).message)
+      pushToast(displayMode === 'single' ? '無法載入郵件' : '無法載入對話', 'error', (err as Error).message)
       return null
     }
   }
@@ -892,7 +911,7 @@
 
   async function loadThreadAndMaybeRead(thread: ThreadSummary, seq: number) {
     try {
-      const detail = await api.getThread(thread.id)
+      const detail = await api.getThread(thread.id, displayMode)
       if (seq !== detailSeq || selectedThreadId !== thread.id) return
       threadDetail = detail
       threadLoading = false
@@ -915,7 +934,7 @@
     } catch (err) {
       if (seq !== detailSeq) return
       threadLoading = false
-      pushToast('無法開啟對話', 'error', (err as Error).message)
+      pushToast(displayMode === 'single' ? '無法開啟郵件' : '無法開啟對話', 'error', (err as Error).message)
       closeReader()
     }
   }
@@ -1038,7 +1057,7 @@
     const missing = size - range.length
     if (missing > 0) {
       pushToast(
-        `範圍中有 ${missing} 個對話尚未載入，只選取已載入的 ${range.length} 個（先前選取保留）`,
+        `範圍中有 ${unitCount(displayMode, missing)}尚未載入，只選取已載入的 ${unitCount(displayMode, range.length)}（先前選取保留）`,
         'info',
         '捲動載入更多後可再 Shift 點選補齊'
       )
@@ -1170,43 +1189,43 @@
     const n = Math.max(1, count)
     switch (action) {
       case 'archive':
-        pushToast(`已封存 ${n} 個對話`, 'success', '郵件已移至「封存」，Markdown 檔仍在郵件庫中', undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(`已封存 ${unitCount(displayMode, n)}`, 'success', '郵件已移至「封存」，Markdown 檔仍在郵件庫中', undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'trash':
-        pushToast(`已將 ${n} 個對話移至垃圾桶`, 'success', '需要時可以從垃圾桶還原', undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(`已將 ${unitCount(displayMode, n)}移至垃圾桶`, 'success', '需要時可以從垃圾桶還原', undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'delete':
-        pushToast(`已永久刪除 ${n} 個對話`, 'success', '相關 Markdown 檔已從郵件庫移除')
+        pushToast(`已永久刪除 ${unitCount(displayMode, n)}`, 'success', '相關 Markdown 檔已從郵件庫移除')
         break
       case 'junk':
-        pushToast(`已將 ${n} 個對話移至垃圾郵件`, 'info', undefined, undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(`已將 ${unitCount(displayMode, n)}移至垃圾郵件`, 'info', undefined, undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'inbox':
-        pushToast(`已將 ${n} 個對話移至收件匣`, 'success')
+        pushToast(`已將 ${unitCount(displayMode, n)}移至收件匣`, 'success')
         break
       case 'markRead':
-        pushToast(`已將 ${n} 個對話標示為已讀`, 'info')
+        pushToast(`已將 ${unitCount(displayMode, n)}標示為已讀`, 'info')
         break
       case 'markUnread':
-        pushToast(`已將 ${n} 個對話標示為未讀`, 'info')
+        pushToast(`已將 ${unitCount(displayMode, n)}標示為未讀`, 'info')
         break
       case 'star':
-        pushToast(`已為 ${n} 個對話加上星號`, 'info')
+        pushToast(`已為 ${unitCount(displayMode, n)}加上星號`, 'info')
         break
       case 'unstar':
-        pushToast(`已移除 ${n} 個對話的星號`, 'info')
+        pushToast(`已移除 ${unitCount(displayMode, n)}的星號`, 'info')
         break
       case 'important':
-        pushToast(`已將 ${n} 個對話標示為重要`, 'info')
+        pushToast(`已將 ${unitCount(displayMode, n)}標示為重要`, 'info')
         break
       case 'unimportant':
-        pushToast(`已取消 ${n} 個對話的重要標記`, 'info')
+        pushToast(`已取消 ${unitCount(displayMode, n)}的重要標記`, 'info')
         break
       case 'addLabel':
-        if (label) pushToast(`已加上標籤「${labelName(label)}」`, 'success', `${n} 個對話已更新`)
+        if (label) pushToast(`已加上標籤「${labelName(label)}」`, 'success', `${unitCount(displayMode, n)}已更新`)
         break
       case 'removeLabel':
-        if (label) pushToast(`已移除標籤「${labelName(label)}」`, 'info', `${n} 個對話已更新`)
+        if (label) pushToast(`已移除標籤「${labelName(label)}」`, 'info', `${unitCount(displayMode, n)}已更新`)
         break
       default:
         break
@@ -1330,7 +1349,7 @@
         firstError || '請到垃圾桶／封存手動移回'
       )
     } else {
-      pushToast(`已復原 ${count} 個對話`, 'success', '郵件已移回原位置')
+      pushToast(`已復原 ${unitCount(displayMode, count)}`, 'success', '郵件已移回原位置')
     }
   }
 
@@ -1342,7 +1361,7 @@
     opts?: { consumeSelection?: boolean; toast?: boolean }
   ) {
     if (ids.length === 0) {
-      pushToast('先點選一封郵件，或選取要處理的對話', 'info')
+      pushToast(displayMode === 'single' ? '先點選或選取要處理的郵件' : '先點選一封郵件，或選取要處理的對話', 'info')
       return
     }
     if (bulkBusy) {
@@ -1365,7 +1384,7 @@
       // Stale selection: some threads have no known email ids. Sending
       // the thread ids instead would update nothing yet look successful.
       pushToast(
-        '選取的對話資料已過期，無法確認要處理的郵件',
+        displayMode === 'single' ? '選取的郵件資料已過期，無法確認要處理的郵件' : '選取的對話資料已過期，無法確認要處理的郵件',
         'error',
         '請重新整理清單後再選取一次'
       )
@@ -1387,7 +1406,7 @@
         .map((id) => pool.find((t) => t.id === id))
         .filter((t): t is ThreadSummary => Boolean(t))
       if (targets.length === ids.length) {
-        const caps = targetCapabilities(targets)
+        const caps = targetCapabilities(targets, displayMode)
         const blocked =
           action === 'archive' && !caps.canArchive
             ? caps.archiveReason
@@ -1408,7 +1427,7 @@
       }
     }
     if (shouldConfirmBulk(action, count)) {
-      const ok = await confirmDialog({ title: '批次操作確認', message: bulkConfirmMessage(action, count), confirmLabel: '繼續' })
+      const ok = await confirmDialog({ title: '批次操作確認', message: bulkConfirmMessage(action, count, displayMode), confirmLabel: '繼續' })
       if (!ok) {
         drainQueuedToggles()
         return
@@ -1416,8 +1435,8 @@
     }
     if (action === 'delete') {
       const ok = await confirmDialog({
-        title: '永久刪除對話',
-        message: `確定要永久刪除這 ${count} 個對話嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`,
+        title: displayMode === 'single' ? '永久刪除郵件' : '永久刪除對話',
+        message: `確定要永久刪除這 ${unitCount(displayMode, count)}嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`,
         confirmLabel: '永久刪除',
         danger: true
       })
@@ -1588,7 +1607,7 @@
   async function handleDeleteLabel(label: LabelInfo): Promise<boolean> {
     const ok = await confirmDialog({
       title: '刪除標籤',
-      message: `刪除標籤「${label.name}」？將從 ${label.total} 個對話移除這個標記，郵件本身不會被刪除。`,
+      message: `刪除標籤「${label.name}」？將從 ${unitCount(displayMode, displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total)}移除這個標記，郵件本身不會被刪除。`,
       confirmLabel: '刪除標籤',
       danger: true
     })
@@ -1602,7 +1621,7 @@
         `已刪除標籤「${label.name}」`,
         'info',
         result.syncError ??
-          `已從 ${result.affectedThreads} 個對話移除標記，郵件未刪除`
+          `已從 ${unitCount(displayMode, displayMode === 'single' ? result.affectedEmails : result.affectedThreads)}移除標記，郵件未刪除`
       )
       return true
     } catch (err) {
@@ -1700,7 +1719,7 @@
     const { emailIds, unresolvedIds } = resolveEmailIds(threadIds, summaries)
     if (unresolvedIds.length > 0 || emailIds.length === 0) {
       pushToast(
-        '選取的對話資料已過期，無法確認要搬移的郵件',
+        displayMode === 'single' ? '選取的郵件資料已過期，無法確認要搬移的郵件' : '選取的對話資料已過期，無法確認要搬移的郵件',
         'error',
         '請重新整理清單後再選取一次'
       )
@@ -1796,7 +1815,7 @@
     summaries: ThreadSummary[]
   ) {
     if (threadIds.length === 0) {
-      pushToast('先點選一封郵件，或選取要搬移的對話', 'info')
+      pushToast(displayMode === 'single' ? '先點選或選取要搬移的郵件' : '先點選一封郵件，或選取要搬移的對話', 'info')
       return
     }
     moveMenu = { anchor, point, threadIds, summaries }
@@ -1984,7 +2003,7 @@
     const count = inSelection ? selectedIds.length : 1
     const qa = threadQuickActions(summaryFolders(thread))
     const items: ContextMenuItem[] = [
-      { id: 'move-to', label: count > 1 ? `移動 ${count} 個對話到資料夾…` : '移動到資料夾…' }
+      { id: 'move-to', label: count > 1 ? `移動 ${unitCount(displayMode, count)}到資料夾…` : '移動到資料夾…' }
     ]
     if (qa.archiveAction) {
       items.push({ id: qa.archiveAction, label: qa.archiveLabel, separatorBefore: true })
@@ -2098,7 +2117,7 @@
 
   async function markAllRead() {
     if (totalThreads === 0) {
-      pushToast('目前沒有可標示的對話', 'info')
+      pushToast(displayMode === 'single' ? '目前沒有可標示的郵件' : '目前沒有可標示的對話', 'info')
       return
     }
     if (bulkBusy) return
@@ -2141,7 +2160,7 @@
         run: () => { settingsOpen = true }
       })
     } else if (connection === 'online') {
-      pushToast('信箱已重新整理', 'info', '清單、統計與目前對話都是最新狀態')
+      pushToast('信箱已重新整理', 'info', displayMode === 'single' ? '清單、統計與目前郵件都是最新狀態' : '清單、統計與目前對話都是最新狀態')
     } else {
       pushToast('無法連線到 WebMailA 後端', 'error', listError)
     }
@@ -2449,7 +2468,7 @@
   }
 
   function noTargetToast() {
-    pushToast('先點選一封郵件，或選取要處理的對話', 'info')
+    pushToast(displayMode === 'single' ? '先點選或選取要處理的郵件' : '先點選一封郵件，或選取要處理的對話', 'info')
   }
 
   function archiveSelected() {
@@ -2478,7 +2497,7 @@
         consumeSelection: actionTargets.mode === 'checked'
       })
     } else {
-      pushToast('選取的對話來自不同資料夾，不能一起刪除；請分開處理', 'info')
+      pushToast(displayMode === 'single' ? '選取的郵件來自不同資料夾，不能一起刪除；請分開處理' : '選取的對話來自不同資料夾，不能一起刪除；請分開處理', 'info')
     }
   }
 
@@ -3000,7 +3019,7 @@
     <FolderTreeMenu
       folders={serverFolders}
       title={moveMenu.threadIds.length > 1
-        ? `移動 ${moveMenu.threadIds.length} 個對話到…`
+        ? `移動 ${unitCount(displayMode, moveMenu.threadIds.length)}到…`
         : '移動到資料夾…'}
       mode="move"
       currentLocalId={moveMenuCurrentLocalId}
@@ -3106,7 +3125,7 @@
             <span class="shortcut-head-icon"><Command size={16} strokeWidth={2.2} /></span>
             <div>
               <h2>鍵盤快捷鍵</h2>
-              <p>像 Hotmail 一樣快，但更順手。先按 J／K 選取對話，再直接用單鍵操作。</p>
+              <p>像 Hotmail 一樣快，但更順手。先按 J／K 選取{displayMode === 'single' ? '郵件' : '對話'}，再直接用單鍵操作。</p>
             </div>
           </div>
           <button type="button" class="shortcut-close" onclick={() => (shortcutsOpen = false)} aria-label="關閉快捷鍵說明">
