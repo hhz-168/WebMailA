@@ -27,6 +27,7 @@
   import { isImeComposing } from '@/lib/ime'
   import { pushToast } from '@/lib/toast.svelte'
   import { displayModeState, unitCount } from '@/lib/displayMode.svelte'
+  import { bulkButtonKey, type BulkProgressKind } from '@/lib/bulkProgress'
 
   interface Props {
     labels: LabelInfo[]
@@ -40,6 +41,8 @@
     capabilities: TargetCapabilities
     labelStates: Record<string, LabelState>
     busy?: boolean
+    /** In-flight bulk kind; its toolbar button spins with 處理中… */
+    busyKind?: BulkProgressKind | null
     refreshing?: boolean
     onBulk: (action: BulkAction, label?: string) => void
     /** Open the move-to-folder tree menu anchored at the button. */
@@ -61,6 +64,7 @@
     capabilities: caps,
     labelStates,
     busy = false,
+    busyKind = null,
     refreshing = false,
     onBulk,
     onMoveTo,
@@ -124,6 +128,7 @@
     }
   })
 
+  const busyKey = $derived(busy ? bulkButtonKey(busyKind) : null)
   const labelBlocked = $derived(reason(caps.canLabel, caps.labelReason))
   const moveBlocked = $derived(
     reason(
@@ -152,7 +157,10 @@
 
   /** Apply/remove a label but keep the menu open for multi-label tagging. */
   function toggleLabel(label: LabelInfo) {
-    if (busy) return
+    if (busy) {
+      pushToast(BUSY_REASON, 'info')
+      return
+    }
     const state = labelStates[label.id] ?? 'none'
     onBulk(state === 'all' ? 'removeLabel' : 'addLabel', label.id)
   }
@@ -190,12 +198,16 @@
   active = false
 )}
   {@const blocked = reason(enabled, why)}
+  {@const isBusyBtn = busyKey !== null && busyKey === bulkButtonKey(action)}
   <button
     type="button"
     class="cmd-btn"
     class:cmd-danger={danger}
     class:is-active={active}
+    class:is-busy={isBusyBtn}
     class:is-disabled={blocked !== null}
+    aria-busy={isBusyBtn || undefined}
+    data-busy={isBusyBtn || undefined}
     aria-disabled={blocked !== null}
     aria-pressed={active || undefined}
     onclick={() => {
@@ -204,7 +216,8 @@
     }}
     title={blocked ?? title}
   >
-    {#if action === 'archive'}<Archive size={16} />
+    {#if isBusyBtn}<RotateCw size={16} class="spinning" />
+    {:else if action === 'archive'}<Archive size={16} />
     {:else if action === 'inbox'}<RotateCcw size={16} />
     {:else if action === 'trash' || action === 'delete'}<Trash2 size={16} />
     {:else if action === 'junk'}<ShieldAlert size={16} />
@@ -213,7 +226,7 @@
     {:else if action === 'star' || action === 'unstar'}<Star size={16} fill={active ? 'currentColor' : 'none'} />
     {:else if action === 'important' || action === 'unimportant'}<Flag size={16} fill={active ? 'currentColor' : 'none'} />
     {/if}
-    <span class="action-text">{label}</span>
+    <span class="action-text">{isBusyBtn ? '處理中…' : label}</span>
   </button>
 {/snippet}
 
@@ -287,8 +300,11 @@
     <button
       type="button"
       class="cmd-btn"
+      class:is-busy={busyKey === 'move'}
       class:is-disabled={moveBlocked !== null}
       aria-disabled={moveBlocked !== null}
+      aria-busy={busyKey === 'move' || undefined}
+      data-busy={busyKey === 'move' || undefined}
       aria-haspopup="menu"
       onclick={(e) => {
         if (moveBlocked) pushToast(moveBlocked, 'info')
@@ -296,9 +312,9 @@
       }}
       title={moveBlocked ?? '移動到其他資料夾'}
     >
-      <FolderInput size={16} />
-      <span class="action-text">移動到</span>
-      <ChevronDown size={13} class="chev" />
+      {#if busyKey === 'move'}<RotateCw size={16} class="spinning" />{:else}<FolderInput size={16} />{/if}
+      <span class="action-text">{busyKey === 'move' ? '處理中…' : '移動到'}</span>
+      {#if busyKey !== 'move'}<ChevronDown size={13} class="chev" />{/if}
     </button>
     <div class="label-menu" bind:this={labelMenuEl}>
       <button
@@ -306,16 +322,19 @@
         class="cmd-btn"
         bind:this={labelBtnEl}
         class:menu-open={labelMenuOpen}
+        class:is-busy={busyKey === 'label'}
         class:is-disabled={labelBlocked !== null}
         aria-disabled={labelBlocked !== null}
+        aria-busy={busyKey === 'label' || undefined}
+        data-busy={busyKey === 'label' || undefined}
         onclick={toggleLabelMenu}
         aria-haspopup="menu"
         aria-expanded={labelMenuOpen}
         title={labelBlocked ?? '加上或移除標籤'}
       >
-        <Tag size={16} />
-        <span class="action-text">標籤</span>
-        <ChevronDown size={13} class="chev" />
+        {#if busyKey === 'label'}<RotateCw size={16} class="spinning" />{:else}<Tag size={16} />{/if}
+        <span class="action-text">{busyKey === 'label' ? '處理中…' : '標籤'}</span>
+        {#if busyKey !== 'label'}<ChevronDown size={13} class="chev" />{/if}
       </button>
       {#if labelMenuOpen}
         <div class="label-popover" role="menu" data-shortcut-shield bind:this={labelPopoverEl} use:popover={{ anchor: labelBtnEl }}>
@@ -356,7 +375,9 @@
                 <span class="label-swatch" style:background={safeLabelColor(label.color)}></span>
                 <span class="label-option-name">{label.name}</span>
                 <span class="label-option-count">{displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total}</span>
-                {#if state === 'all'}
+                {#if busyKey === 'label'}
+                  <RotateCw size={14} class="spinning label-check" />
+                {:else if state === 'all'}
                   <Check size={14} strokeWidth={2.6} class="label-check" />
                 {:else if state === 'some'}
                   <Minus size={14} strokeWidth={2.6} class="label-check" />
@@ -559,6 +580,15 @@
   .cmd-btn.is-disabled {
     opacity: 0.36;
     cursor: not-allowed;
+  }
+
+  /* The button running the bulk operation: spinner + 處理中… must stay
+     fully readable, unlike the other (merely disabled) buttons. */
+  .cmd-btn.is-busy {
+    opacity: 1;
+    cursor: wait;
+    color: var(--forest);
+    background: var(--forest-soft);
   }
 
   .cmd-btn.is-active {
@@ -812,6 +842,9 @@
   @container (max-width: 1020px) {
     .action-text {
       display: none;
+    }
+    .cmd-btn.is-busy .action-text {
+      display: inline;
     }
     .cmd-btn {
       padding: 0 9px;

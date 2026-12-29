@@ -85,6 +85,13 @@
   import { modalTrap } from './lib/modal'
   import { deriveSyncUi } from './lib/syncUi'
   import { displayModeState, unitCount } from './lib/displayMode.svelte'
+  import {
+    bulkActionVerb,
+    bulkProgressText,
+    shouldShowBulkStrip,
+    type BulkProgress,
+    type BulkProgressKind
+  } from './lib/bulkProgress'
 
   interface ComposeState {
     key: number
@@ -188,6 +195,36 @@
   let threadsLoading = $state(true)
   let refreshing = $state(false)
   let bulkBusy = $state(false)
+  // Visible progress for the in-flight bulk operation (delete / move /
+  // label / mark-all-read / undo …). bulkBusy alone only disabled the
+  // buttons, so a slow multi-message delete looked frozen. The strip
+  // and the toolbar spinner read this; it is set when the API call
+  // starts (after any confirm dialog) and cleared only after the API
+  // *and* refreshAll finish, so it never claims completion early.
+  // The backend has no progress API, so the wording shows elapsed
+  // seconds and an indeterminate bar, never a percentage.
+  let bulkProgress = $state<BulkProgress | null>(null)
+  let bulkNow = $state(Date.now())
+  let bulkTimer: ReturnType<typeof setInterval> | null = null
+
+  function startBulkProgress(kind: BulkProgressKind, count: number, detail?: string) {
+    bulkBusy = true
+    bulkNow = Date.now()
+    bulkProgress = { kind, count, startedAt: bulkNow, detail }
+    if (bulkTimer) clearInterval(bulkTimer)
+    // 250ms ticks drive both the anti-flash strip delay and the
+    // per-second elapsed counter.
+    bulkTimer = setInterval(() => (bulkNow = Date.now()), 250)
+  }
+
+  function endBulkProgress() {
+    if (bulkTimer) {
+      clearInterval(bulkTimer)
+      bulkTimer = null
+    }
+    bulkProgress = null
+    bulkBusy = false
+  }
   let selectedIds = $state<string[]>([])
   // Summaries for checked threads, kept alongside the ids so toolbar
   // capabilities stay correct even after the list pages are reloaded.
@@ -1311,7 +1348,7 @@
       pushToast('復原未完成', 'error', '上一項操作仍在處理中，請到垃圾桶／封存手動移回')
       return
     }
-    bulkBusy = true
+    startBulkProgress('undo', count)
     let restored = 0
     let failed = 0
     let firstError = ''
@@ -1337,19 +1374,21 @@
           firstError ||= (err as Error).message
         }
       }
+      await refreshAll({ closeIfMissing: false })
+      reconcileSelectionSummaries()
+      if (failed > 0) {
+        pushToast(
+          restored > 0
+            ? `只復原了 ${restored} 封，其餘 ${failed} 封未移回`
+            : `復原失敗，${failed} 封未移回`,
+          'error',
+          firstError || '請到垃圾桶／封存手動移回'
+        )
+      } else {
+        pushToast(`已復原 ${unitCount(displayMode, count)}`, 'success', '郵件已移回原位置')
+      }
     } finally {
-      bulkBusy = false
-    }
-    await refreshAll({ closeIfMissing: false })
-    reconcileSelectionSummaries()
-    if (failed > 0) {
-      pushToast(
-        restored > 0 ? `只復原了 ${restored} 封，其餘 ${failed} 封未移回` : '復原失敗，郵件未移回',
-        'error',
-        firstError || '請到垃圾桶／封存手動移回'
-      )
-    } else {
-      pushToast(`已復原 ${unitCount(displayMode, count)}`, 'success', '郵件已移回原位置')
+      endBulkProgress()
     }
   }
 
@@ -1474,7 +1513,7 @@
       groups.length > 0 && undoCovered >= emailIds.length
         ? () => undoMove(groups, count)
         : undefined
-    bulkBusy = true
+    startBulkProgress(action, count, label ? labelName(label) : undefined)
     try {
       const bulkResult = await api.bulk(emailIds, action, label)
       const localErrors = bulkResult.errors ?? []
@@ -1503,7 +1542,7 @@
           .join('；')
         pushToast(
           outcome === 'failed'
-            ? '操作未完成，郵件保留原位置'
+            ? `操作未完成，${emailIds.length} 封郵件保留原位置`
             : `只有 ${done}／${emailIds.length} 封完成，其餘保留原位置`,
           'error',
           detail || '請重新整理後再試一次',
@@ -1541,9 +1580,17 @@
         toastBulk(action, label, count, undo)
       }
     } catch (err) {
-      pushToast('操作失敗', 'error', (err as Error).message)
+      // Refresh before reporting so the list shows where the mail
+      // actually is; the count says how much was at stake.
+      await refreshAll({ closeIfMissing: false })
+      reconcileSelectionSummaries()
+      pushToast(
+        `${bulkActionVerb(action)}失敗（共 ${unitCount(displayMode, count)}）`,
+        'error',
+        (err as Error).message
+      )
     } finally {
-      bulkBusy = false
+      endBulkProgress()
       drainQueuedToggles()
     }
   }
@@ -1612,6 +1659,15 @@
       danger: true
     })
     if (!ok) return false
+    if (bulkBusy) {
+      pushToast('上一項操作處理中，請稍候', 'info')
+      return false
+    }
+    startBulkProgress(
+      'deleteLabel',
+      displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total,
+      label.name
+    )
     try {
       const result = await api.deleteLabel(label.id)
       if (boot) boot = { ...boot, labels: boot.labels.filter((l) => l.id !== label.id) }
@@ -1625,8 +1681,14 @@
       )
       return true
     } catch (err) {
-      pushToast('刪除標籤失敗', 'error', (err as Error).message)
+      pushToast(
+        `刪除標籤「${label.name}」失敗（影響 ${unitCount(displayMode, displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total)}）`,
+        'error',
+        (err as Error).message
+      )
       return false
+    } finally {
+      endBulkProgress()
     }
   }
 
@@ -1737,7 +1799,7 @@
     const neighbour = removesOpened
       ? nextThreadCandidate(threads, selectedThreadId, threadIds)
       : null
-    bulkBusy = true
+    startBulkProgress('move', threadIds.length, targetLabel)
     try {
       const result = await api.moveToFolder(emailIds, targetPath, targetLocalId)
       const errors = [...(result.errors ?? []), ...(result.syncErrors ?? [])]
@@ -1758,7 +1820,7 @@
         const partialCovered = partialGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
         pushToast(
           outcome === 'failed'
-            ? '搬移未完成，郵件保留原位置'
+            ? `搬移未完成，${emailIds.length} 封郵件保留原位置`
             : `只有 ${Math.min(result.updated, emailIds.length)}／${emailIds.length} 封已搬移，其餘保留原位置`,
           'error',
           [
@@ -1802,9 +1864,15 @@
       )
       void loadServerFolders()
     } catch (err) {
-      pushToast('搬移失敗，郵件保留原位置', 'error', (err as Error).message)
+      await refreshAll({ closeIfMissing: false })
+      reconcileSelectionSummaries()
+      pushToast(
+        `搬移失敗，${unitCount(displayMode, threadIds.length)}保留原位置`,
+        'error',
+        (err as Error).message
+      )
     } finally {
-      bulkBusy = false
+      endBulkProgress()
     }
   }
 
@@ -2120,8 +2188,11 @@
       pushToast(displayMode === 'single' ? '目前沒有可標示的郵件' : '目前沒有可標示的對話', 'info')
       return
     }
-    if (bulkBusy) return
-    bulkBusy = true
+    if (bulkBusy) {
+      pushToast('上一項操作處理中，請稍候', 'info')
+      return
+    }
+    startBulkProgress('markAllRead', totalThreads)
     try {
       // Server-side over the whole filtered set, not just loaded pages.
       const result = await api.bulkQuery(currentParams(), 'markRead')
@@ -2131,7 +2202,7 @@
         pushToast(
           result.updated > 0
             ? `已將 ${result.updated} 封標示為已讀，但有 ${errors.length} 封失敗`
-            : '全部標示已讀失敗',
+            : `全部標示已讀失敗，${errors.length} 封未完成`,
           'error',
           errors[0]
         )
@@ -2142,9 +2213,14 @@
         )
       }
     } catch (err) {
-      pushToast('操作失敗', 'error', (err as Error).message)
+      await refreshAll({ closeIfMissing: false })
+      pushToast(
+        `全部標示已讀失敗（共 ${unitCount(displayMode, totalThreads)}）`,
+        'error',
+        (err as Error).message
+      )
     } finally {
-      bulkBusy = false
+      endBulkProgress()
     }
   }
 
@@ -2809,6 +2885,7 @@
           capabilities={targetCaps}
           {labelStates}
           busy={bulkBusy}
+          busyKind={bulkProgress?.kind ?? null}
           {refreshing}
           onBulk={handleBulkFromBar}
           onMoveTo={handleMoveFromBar}
@@ -2820,6 +2897,22 @@
           }}
           onRefresh={() => void manualRefresh()}
         />
+
+        {#if bulkProgress && shouldShowBulkStrip(bulkProgress, bulkNow)}
+          <div
+            class="bulk-progress-strip"
+            role="status"
+            aria-live="polite"
+            aria-busy="true"
+            data-testid="bulk-progress"
+          >
+            <RotateCw size={15} class="spinning" />
+            <span class="bulk-progress-text">
+              {bulkProgressText(bulkProgress, displayMode, bulkNow)}
+            </span>
+            <div class="bulk-progress-track" aria-hidden="true"><span></span></div>
+          </div>
+        {/if}
 
         {#if boot.vaultHealth && boot.vaultHealth.warnings.length > 0 && !vaultWarningsDismissed}
           <div class="offline-strip vault-strip" role="alert">
@@ -3356,6 +3449,61 @@
 
   .offline-strip button:hover {
     filter: brightness(1.08);
+  }
+
+  /* In-flight bulk operation: spinner + wording + indeterminate bar.
+     No percentage — the backend reports no progress. */
+  .bulk-progress-strip {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 16px;
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--forest);
+    background: var(--forest-soft);
+    border-bottom: 1px solid rgba(var(--forest-rgb), 0.18);
+    animation: fade-in 0.16s var(--ease);
+  }
+
+  .bulk-progress-strip :global(svg) {
+    flex: none;
+  }
+
+  .bulk-progress-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bulk-progress-track {
+    flex: 1;
+    min-width: 60px;
+    max-width: 240px;
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(var(--forest-rgb), 0.16);
+  }
+
+  .bulk-progress-track span {
+    display: block;
+    width: 42%;
+    height: 100%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, var(--forest), var(--ember));
+    animation: boot-slide 1.25s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bulk-progress-track span {
+      animation: none;
+      width: 100%;
+      opacity: 0.55;
+    }
   }
 
   .workspace {
