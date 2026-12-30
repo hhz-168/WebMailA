@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WebMailA — 把每封郵件存成 Markdown 的郵件客戶端</title>
-<meta name="description" content="WebMailA: a fast, self-hosted mail client that stores every message as Markdown. IMAP sync, Hotmail OAuth2, search highlighting, tags, themes.">
+<meta name="description" content="WebMailA: a fast, self-hosted mail client that stores every message as Markdown. IMAP sync, Hotmail OAuth2, search highlighting, tags, themes, 12 UI languages.">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
 <style>
   :root{--paper:#f6f2ea;--card:#fffdf8;--ink:#22302a;--muted:#5d6f66;--forest:#1e5b48;--forest2:#123a2f;--ember:#f26b3a;--line:#e3dccb}
@@ -55,7 +55,7 @@
   </div>
 </header>
 <main>
-  <img class="hero-shot" src="assets/main.png" alt="WebMailA main window">
+  <img class="hero-shot" data-shot="main" src="assets/main.png" alt="WebMailA main window">
   <p class="caption"><span data-lang="zh">三欄工作台：資料夾樹、虛擬清單、Outlook 式閱讀器。截圖為內建示範假資料。</span><span data-lang="en">Three-pane workspace: folder tree, virtualized list, Outlook-style reader. Screenshot uses built-in demo data.</span></p>
 
   <h2><span data-lang="zh">為什麼用 WebMailA</span><span data-lang="en">Why WebMailA</span></h2>
@@ -67,14 +67,16 @@
     <div class="card"><div class="ic">🔍</div><h3><span data-lang="zh">搜尋看得見命中</span><span data-lang="en">Search that shows hits</span></h3><p><span data-lang="zh">運算子搜尋、每封命中次數分計、內文高亮＋上一處/下一處導覽，HTML 與 Markdown 都支援。</span><span data-lang="en">Operator search, per-message match counts, in-body highlighting with prev/next navigation in HTML and Markdown views.</span></p></div>
     <div class="card"><div class="ic">🏷️</div><h3><span data-lang="zh">標籤跟著走</span><span data-lang="en">Tags that travel</span></h3><p><span data-lang="zh">自訂標籤＋顏色，伺服器支援時以 IMAP keyword 同步；會話/逐封顯示一鍵切換。</span><span data-lang="en">Custom colored tags synced as IMAP keywords where supported; conversation or single-message view in one switch.</span></p></div>
     <div class="card"><div class="ic">🎨</div><h3><span data-lang="zh">8 種主題、多大都快</span><span data-lang="en">8 themes, fast at any size</span></h3><p><span data-lang="zh">虛擬清單只渲染可視列、鍵盤流、指令面板、一般/緊湊密度、通知中心、遠端圖片預設封鎖。</span><span data-lang="en">Virtualized list, keyboard-first, command palette, density options, notification center, remote images blocked by default.</span></p></div>
+    <div class="card"><div class="ic">🌐</div><h3><span data-lang="zh">12 種介面語言</span><span data-lang="en">12 UI languages</span></h3><p><span data-lang="zh">繁體中文、简体中文、English、日本語、한국어、ไทย、Tiếng Việt、Deutsch、Français、Español、Italiano、Bahasa Indonesia。預設跟隨瀏覽器語言，設定 → 外觀與閱讀即時切換、記在本機。</span><span data-lang="en">Traditional &amp; Simplified Chinese, English, Japanese, Korean, Thai, Vietnamese, German, French, Spanish, Italian and Indonesian. Follows your browser by default; switch instantly in Settings → Appearance &amp; reading.</span></p></div>
+    <div class="card"><div class="ic">🧭</div><h3><span data-lang="zh">icon 語意色</span><span data-lang="en">Semantic icon colors</span></h3><p><span data-lang="zh">工具列與側欄 icon 依動作上色：回覆紫、封存綠、刪除紅、垃圾郵件橘、星號金，淺色/深色主題都一眼可辨。</span><span data-lang="en">Toolbar and sidebar icons are color-coded by action — reply purple, archive green, delete red, junk orange, star gold — in both light and dark themes.</span></p></div>
   </div>
 
   <h2><span data-lang="zh">搜尋高亮</span><span data-lang="en">Search highlighting</span></h2>
-  <img class="shot" src="assets/search-highlight.png" alt="Search highlighting">
+  <img class="shot" data-shot="search-highlight" src="assets/search-highlight.png" alt="Search highlighting">
   <h2><span data-lang="zh">主題與設定</span><span data-lang="en">Themes &amp; settings</span></h2>
-  <img class="shot" src="assets/settings-themes.png" alt="Settings and themes">
+  <img class="shot" data-shot="settings-themes" src="assets/settings-themes.png" alt="Settings and themes">
   <h2><span data-lang="zh">逐封模式</span><span data-lang="en">Single-message mode</span></h2>
-  <img class="shot" src="assets/single-mode.png" alt="Single-message mode">
+  <img class="shot" data-shot="single-mode" src="assets/single-mode.png" alt="Single-message mode">
 
   <h2 id="quickstart"><span data-lang="zh">快速開始</span><span data-lang="en">Quick start</span></h2>
   <pre>docker build -t webmaila:local .
@@ -89,6 +91,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -v webmaila-data:/data webmaila:local
 function setLang(l){document.body.className=l;document.documentElement.lang=l==='zh'?'zh-Hant':'en';
   document.getElementById('btn-zh').setAttribute('aria-pressed',l==='zh');
   document.getElementById('btn-en').setAttribute('aria-pressed',l==='en');
+  document.querySelectorAll('img[data-shot]').forEach(function(img){img.src='assets/'+img.dataset.shot+(l==='en'?'-en':'')+'.png'});
   try{localStorage.setItem('webmaila-site-lang',l)}catch(e){}}
 try{var s=localStorage.getItem('webmaila-site-lang');if(s)setLang(s);else if(!navigator.language.startsWith('zh'))setLang('en')}catch(e){}
 </script>

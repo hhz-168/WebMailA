@@ -36,6 +36,8 @@
 - **Outlook 式閱讀器**：緊湊標頭、附件 chip 在內文上方、遠端圖片預設封鎖＋信任寄件人、加密 PDF 密碼預覽、行事曆邀請卡＋RSVP、SPF/DKIM/DMARC 徽章。
 - **OnlyOffice 線上編輯（選配）**：透過獨立的 [onlyoffice-lite](https://github.com/hhz-168/onlyoffice-lite) 服務在瀏覽器編輯 Office 附件，存檔寫回郵件庫原檔。
 - **多大都快**：虛擬清單/格狀（DOM 只有可視列）、鍵盤流、指令面板、8 種主題＋跟隨系統、一般/緊湊密度、通知中心。
+- **12 種介面語言**：繁體中文、简体中文、English、日本語、한국어、ไทย、Tiếng Việt、Deutsch、Français、Español、Italiano、Bahasa Indonesia。預設跟隨瀏覽器語言，設定 → 外觀與閱讀可即時切換（記在本機、其他分頁同步）；字典依語言 lazy load，首載只帶目前語言。
+- **工具列/側欄 icon 語意色**：icon 依動作上色——回覆紫、封存綠、刪除紅、垃圾郵件橘、星號金……淺色/深色主題各有對應色盤，動作一眼可辨。
 
 <img src="docs/assets/search-highlight.png" width="900" alt="搜尋命中次數與內文高亮">
 

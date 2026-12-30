@@ -13,7 +13,7 @@
 ![Svelte](https://img.shields.io/badge/frontend-Svelte%205-red)
 ![Platforms](https://img.shields.io/badge/runs-Docker%20%7C%20Windows%20%7C%20Linux-blue)
 
-<img src="docs/assets/main.png" width="900" alt="WebMailA main window with demo mail">
+<img src="docs/assets/main-en.png" width="900" alt="WebMailA main window with demo mail">
 
 <sub>Screenshots use built-in demo data — no real mailbox.</sub>
 
@@ -36,12 +36,14 @@ On top of that vault sits a modern three-pane client (Svelte 5 + Rust/Axum) that
 - **Outlook-style reader** — compact header, attachment chips above the body, remote images blocked by default with per-sender trust, encrypted-PDF password preview, calendar invite cards with RSVP, SPF/DKIM/DMARC badges.
 - **OnlyOffice editing (optional)** — open and edit Office attachments in the browser via a separate [onlyoffice-lite](https://github.com/hhz-168/onlyoffice-lite) service; edits write back to the vault file.
 - **Fast at any size** — virtualized list/grid (only visible rows in the DOM), keyboard-first navigation, command palette, 8 themes + follow-system, comfortable/compact density, notification center.
+- **12 UI languages** — 繁體中文、简体中文、English、日本語、한국어、ไทย、Tiếng Việt、Deutsch、Français、Español、Italiano、Bahasa Indonesia. Follows your browser language by default; switch instantly in Settings → Appearance & reading (saved on this device, synced across tabs). Dictionaries lazy-load per language, so the first load only carries the active one.
+- **Semantic icon colors** — toolbar and sidebar icons are color-coded by meaning (reply purple, archive green, delete red, junk orange, star gold…) with matching palettes for light and dark themes, so actions are recognizable at a glance.
 
-<img src="docs/assets/search-highlight.png" width="900" alt="Search match counts and in-body highlighting">
+<img src="docs/assets/search-highlight-en.png" width="900" alt="Search match counts and in-body highlighting">
 
-<img src="docs/assets/settings-themes.png" width="900" alt="Settings with themes and display options">
+<img src="docs/assets/settings-themes-en.png" width="900" alt="Settings with themes and display options">
 
-<img src="docs/assets/single-mode.png" width="900" alt="Single-message list mode">
+<img src="docs/assets/single-mode-en.png" width="900" alt="Single-message list mode">
 
 ## Quick start
 
