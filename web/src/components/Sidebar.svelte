@@ -130,6 +130,20 @@
       const single = displayModeState.mode === 'single'
       const unread = (single ? info?.emailUnread : info?.unread) ?? info?.unread ?? 0
       const total = (single ? info?.emailTotal : info?.total) ?? info?.total ?? 0
+      if (id === 'junk') {
+        // Outlook shows the total count on Junk (not unread): junk is
+        // triaged by volume, and most of it is never opened, so an
+        // unread badge would just keep growing. Tooltip still shows
+        // both numbers. Drafts likewise shows total (below).
+        return {
+          id,
+          label: folderLabel(id),
+          icon: FOLDER_ICONS[id],
+          hint: t('{unread} 封未讀 · 共 {total} 封', { unread, total }),
+          count: total,
+          countKind: total > 0 ? 'total' : 'none'
+        }
+      }
       if (id === 'drafts') {
         return {
           id,
