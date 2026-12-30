@@ -28,7 +28,7 @@ On top of that vault sits a modern three-pane client (Svelte 5 + Rust/Axum) that
 ## Highlights
 
 - **Markdown-native vault** — every message is a `.md` file; the original HTML is kept alongside for faithful display, Markdown is the search/AI data layer. Attachments are plain files.
-- **Real IMAP sync** — multi-folder sync with folder tree, IMAP IDLE push (new mail in ~1s) plus polling fallback, incremental UID sync, per-folder limits with older-mail backfill. Sync is pull-only: it never deletes or uploads server mail on its own.
+- **Real IMAP sync** — multi-folder sync with folder tree, IMAP IDLE push (new mail in ~1s) plus a configurable polling fallback (30s–10min, default 2min), incremental UID sync, per-folder limits with older-mail backfill. Sync is pull-only: it never deletes or uploads server mail on its own.
 - **Hotmail / Outlook.com OAuth2** — built-in authorization code + PKCE flow for Microsoft personal accounts (password login no longer works there). See [docs/microsoft-oauth.md](docs/microsoft-oauth.md). Presets for Gmail, Yahoo, iCloud, QQ, 163/126, 263 and more, with honest notes on app passwords / authorization codes.
 - **Conversation or single-message view** — Gmail-style threaded conversations, or switch to one row per message.
 - **Search that shows its work** — operators (`from:`, `subject:`, `tag:`, `is:unread`, `has:attachment`…), per-message match counts split by subject/sender/body, in-body highlighting with previous/next navigation in both HTML and Markdown views.

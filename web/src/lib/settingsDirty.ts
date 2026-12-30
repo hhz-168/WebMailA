@@ -23,7 +23,7 @@ export const SETTINGS_CATEGORY_FIELDS = {
     'smtpPort',
     'smtpSecurity'
   ],
-  sync: ['imapFolder', 'imapFolders', 'syncLimit', 'autoSync'],
+  sync: ['imapFolder', 'imapFolders', 'syncLimit', 'autoSync', 'pollIntervalSeconds'],
   appearance: [],
   security: ['remoteImagesMode', 'safeImageSenders'],
   data: []

@@ -10,7 +10,8 @@
 //! - At most [`MAX_IDLE_FOLDERS`] folders get an IDLE connection (INBOX
 //!   first, then the checked order — Gmail allows ~15 simultaneous
 //!   connections per account, other clients included, so 5 is a safe cap).
-//!   Remaining checked folders are polled every [`POLL_INTERVAL`].
+//!   Remaining checked folders are polled at the user-configured poll
+//!   interval (settings, default 120s).
 //! - Syncs share one mutex through [`SyncCoordinator`]: manual sync waits
 //!   its turn, watcher-triggered syncs skip and retry on the next wake-up
 //!   if a sync is already running.
@@ -20,12 +21,17 @@
 //! - Connection failures retry with exponential backoff (5s → 5min cap);
 //!   backoff resets only after an IDLE wait actually succeeds.
 //!   Servers without IDLE degrade to polling on the poll cadence.
-//! - IDLE folders also get a periodic catch-up sync every
-//!   [`IDLE_FALLBACK_INTERVAL`]: some servers (notably Outlook.com)
+//! - IDLE folders also get a periodic catch-up sync at the same
+//!   configured poll interval: some servers (notably Outlook.com)
 //!   do not reliably push EXISTS to IDLE sessions for non-INBOX
 //!   folders — mail classified into Junk server-side may never
 //!   notify — so IDLE alone can leave a folder stale until a manual
 //!   sync. The fallback bounds that delay to one poll interval.
+//! - The poll interval is deliberately NOT part of the watch key:
+//!   changing it must not tear down IDLE connections. The poll loop,
+//!   the no-IDLE degrade loop and the IDLE fallback check re-read it
+//!   from settings as they wait, so a saved change applies at once
+//!   (shortening wakes a waiting poll early; lengthening defers it).
 
 use crate::mailio::{connect_imap, sync_folders, sync_mailbox, SyncReport};
 use crate::model::{folder_names_equal, ServerFolderDef};
@@ -46,16 +52,59 @@ const BACKOFF_START: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// Simultaneous IDLE connections cap (see module docs).
 pub const MAX_IDLE_FOLDERS: usize = 5;
-/// Poll cadence for checked folders beyond the IDLE cap.
-pub const POLL_INTERVAL: Duration = Duration::from_secs(120);
-/// Periodic catch-up sync for IDLE folders (see module docs): IDLE
-/// notifications are not guaranteed for every folder/server, so an
-/// IDLE folder still syncs at least this often.
-pub const IDLE_FALLBACK_INTERVAL: Duration = POLL_INTERVAL;
 
-/// Whether an IDLE folder's fallback catch-up sync is due.
-fn idle_fallback_due(since_last_sync: Duration) -> bool {
-    since_last_sync >= IDLE_FALLBACK_INTERVAL
+/// Whether an IDLE folder's fallback catch-up sync is due at the
+/// currently configured poll interval.
+fn idle_fallback_due(since_last_sync: Duration, poll_interval: Duration) -> bool {
+    since_last_sync >= poll_interval
+}
+
+/// Effective wait before the next poll. A cadence wait follows the
+/// *current* configured interval (so saving a new interval applies
+/// mid-wait), never dropping below `floor` (a server rate-limit
+/// retry hint). A non-cadence wait (sync-lock retry) is fixed.
+fn effective_poll_delay(
+    base: Duration,
+    floor: Duration,
+    cadence: bool,
+    current_interval: Duration,
+) -> Duration {
+    if cadence {
+        current_interval.max(floor)
+    } else {
+        base
+    }
+}
+
+/// Sleep until the next poll is due, re-reading the configured
+/// interval every second for cadence waits. Returns false when the
+/// epoch changed (watchers respawned) and the caller must exit.
+fn sleep_until_poll_due(
+    coordinator: &SyncCoordinator,
+    store: &Store,
+    epoch: u64,
+    base: Duration,
+    floor: Duration,
+    cadence: bool,
+) -> bool {
+    let mut slept = Duration::ZERO;
+    loop {
+        if coordinator.epoch() != epoch {
+            return false;
+        }
+        let current = if cadence {
+            store.settings().poll_interval()
+        } else {
+            Duration::ZERO
+        };
+        let effective = effective_poll_delay(base, floor, cadence, current);
+        if slept >= effective {
+            return true;
+        }
+        let step = (effective - slept).min(Duration::from_secs(1));
+        std::thread::sleep(step);
+        slept += step;
+    }
 }
 /// Short retry when a poll could not get the sync lock (another sync
 /// was running): retry soon instead of waiting a whole poll interval,
@@ -220,6 +269,11 @@ pub struct SyncStatus {
     pub label_sync_supported: Option<bool>,
     /// Local flag changes still queued for server write-back.
     pub pending_flag_ops: usize,
+    /// Currently configured poll interval (seconds): the cadence the
+    /// poll loop and IDLE fallback are actually using. Filled from
+    /// settings by the server layer; default until then.
+    #[serde(rename = "pollIntervalSeconds")]
+    pub poll_interval_secs: u32,
     pub last_error: Option<String>,
     pub folders: Vec<FolderSyncStatus>,
 }
@@ -237,6 +291,7 @@ impl Default for SyncStatus {
             total_changed: 0,
             label_sync_supported: None,
             pending_flag_ops: 0,
+            poll_interval_secs: crate::settings::DEFAULT_POLL_INTERVAL_SECS,
             last_error: None,
             folders: Vec::new(),
         }
@@ -568,6 +623,8 @@ impl SyncCoordinator {
 }
 
 /// The subset of settings that decides where/how watchers connect.
+/// The poll interval is excluded on purpose: loops re-read it live,
+/// so changing it never respawns watchers or drops IDLE sessions.
 #[derive(Clone, PartialEq, Eq)]
 struct WatchKey {
     auto_sync: bool,
@@ -616,6 +673,15 @@ impl From<&AccountSettings> for WatchKey {
             sync_limit: s.sync_limit,
         }
     }
+}
+
+/// Whether a settings save changes anything watchers connect with.
+/// The settings API uses this to decide whether to bump the watcher
+/// generation: poll-interval / display-name / remote-image saves must
+/// not tear down IDLE connections (the loops re-read those live),
+/// while host/credential/folder changes reconnect immediately.
+pub fn watch_relevant_change(before: &AccountSettings, after: &AccountSettings) -> bool {
+    WatchKey::from(before) != WatchKey::from(after)
 }
 
 /// True when the settings a watcher session started with are still the
@@ -719,17 +785,20 @@ fn split_watch_folders(folders: &[String]) -> (Vec<String>, Vec<String>) {
 fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], epoch: u64) {
     // Catch up once, then on the poll cadence. When another sync holds
     // the lock, retry after a short delay instead of a full interval.
+    // Cadence waits re-read the configured interval while sleeping, so
+    // saving a new interval applies without respawning this thread.
     let mut delay = Duration::ZERO;
+    let mut delay_floor = Duration::ZERO;
+    let mut delay_is_cadence = false;
     loop {
-        let mut slept = Duration::ZERO;
-        while slept < delay {
-            if coordinator.epoch() != epoch {
-                return;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-            slept += Duration::from_secs(1);
-        }
-        if coordinator.epoch() != epoch {
+        if !sleep_until_poll_due(
+            coordinator,
+            store,
+            epoch,
+            delay,
+            delay_floor,
+            delay_is_cadence,
+        ) {
             return;
         }
         let settings = store.settings();
@@ -747,27 +816,32 @@ fn poll_loop(coordinator: &SyncCoordinator, store: &Store, folders: &[String], e
         for folder in folders {
             coordinator.set_folder_state(folder, "polling");
         }
-        delay = match coordinator.try_run_sync_folders(store, &settings, folders) {
-            Some(Ok(report)) => {
-                for folder in folders {
-                    coordinator.set_folder_state(folder, "polling");
+        (delay, delay_floor, delay_is_cadence) =
+            match coordinator.try_run_sync_folders(store, &settings, folders) {
+                Some(Ok(report)) => {
+                    for folder in folders {
+                        coordinator.set_folder_state(folder, "polling");
+                    }
+                    // A LIMIT hint inside the report errors stretches the
+                    // next poll past the server's retry window (the hint
+                    // stays as a floor even if the interval is shortened
+                    // mid-wait).
+                    match report_rate_limit(&report) {
+                        Some((_, hint)) => {
+                            (hint.max(settings.poll_interval()), hint, true)
+                        }
+                        None => (settings.poll_interval(), Duration::ZERO, true),
+                    }
                 }
-                // A LIMIT hint inside the report errors stretches the
-                // next poll past the server's retry window.
-                match report_rate_limit(&report) {
-                    Some((_, hint)) => hint.max(POLL_INTERVAL),
-                    None => POLL_INTERVAL,
+                Some(Err(message)) => {
+                    coordinator.record_error(folders.first().map(|s| s.as_str()), &message);
+                    for folder in folders {
+                        coordinator.set_folder_state(folder, "backoff");
+                    }
+                    (settings.poll_interval(), Duration::ZERO, true)
                 }
-            }
-            Some(Err(message)) => {
-                coordinator.record_error(folders.first().map(|s| s.as_str()), &message);
-                for folder in folders {
-                    coordinator.set_folder_state(folder, "backoff");
-                }
-                POLL_INTERVAL
-            }
-            None => POLL_LOCK_RETRY,
-        };
+                None => (POLL_LOCK_RETRY, Duration::ZERO, false),
+            };
     }
 }
 
@@ -899,21 +973,20 @@ fn run_idle_session(
     if !idle_supported {
         let _ = session.logout();
         coordinator.set_folder_state(folder, "polling");
-        let mut delay = if pending_sync {
-            POLL_LOCK_RETRY
+        let (mut delay, mut delay_floor, mut delay_is_cadence) = if pending_sync {
+            (POLL_LOCK_RETRY, Duration::ZERO, false)
         } else {
-            POLL_INTERVAL
+            (settings.poll_interval(), Duration::ZERO, true)
         };
         loop {
-            let mut slept = Duration::ZERO;
-            while slept < delay {
-                if coordinator.epoch() != epoch {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_secs(1));
-                slept += Duration::from_secs(1);
-            }
-            if coordinator.epoch() != epoch {
+            if !sleep_until_poll_due(
+                coordinator,
+                store,
+                epoch,
+                delay,
+                delay_floor,
+                delay_is_cadence,
+            ) {
                 return Ok(());
             }
             let settings = store.settings();
@@ -925,17 +998,20 @@ fn run_idle_session(
             {
                 return Ok(());
             }
-            delay = match coordinator.try_run_sync_folders(store, &settings, &folders) {
-                Some(Ok(report)) => {
-                    coordinator.set_folder_state(folder, "polling");
-                    match report_rate_limit(&report) {
-                        Some((_, hint)) => hint.max(POLL_INTERVAL),
-                        None => POLL_INTERVAL,
+            (delay, delay_floor, delay_is_cadence) =
+                match coordinator.try_run_sync_folders(store, &settings, &folders) {
+                    Some(Ok(report)) => {
+                        coordinator.set_folder_state(folder, "polling");
+                        match report_rate_limit(&report) {
+                            Some((_, hint)) => {
+                                (hint.max(settings.poll_interval()), hint, true)
+                            }
+                            None => (settings.poll_interval(), Duration::ZERO, true),
+                        }
                     }
-                }
-                Some(Err(message)) => return Err(message),
-                None => POLL_LOCK_RETRY,
-            };
+                    Some(Err(message)) => return Err(message),
+                    None => (POLL_LOCK_RETRY, Duration::ZERO, false),
+                };
         }
     }
 
@@ -1027,7 +1103,7 @@ fn run_idle_session(
                 // Fallback catch-up: servers that never push EXISTS
                 // for this folder (Outlook Junk classification) would
                 // otherwise leave it stale until a manual sync.
-                if idle_fallback_due(last_sync_at.elapsed()) {
+                if idle_fallback_due(last_sync_at.elapsed(), store.settings().poll_interval()) {
                     if !settings_still_current(settings, store) {
                         let _ = session.logout();
                         return Ok(());
@@ -1081,15 +1157,54 @@ mod tests {
     }
 
     #[test]
-    fn idle_fallback_due_after_poll_interval() {
-        assert!(!idle_fallback_due(Duration::from_secs(0)));
-        assert!(!idle_fallback_due(
-            IDLE_FALLBACK_INTERVAL - Duration::from_secs(1)
-        ));
-        assert!(idle_fallback_due(IDLE_FALLBACK_INTERVAL));
-        assert!(idle_fallback_due(IDLE_FALLBACK_INTERVAL * 2));
-        // Same cadence as poll folders: bounded, not a sync storm.
-        assert_eq!(IDLE_FALLBACK_INTERVAL, POLL_INTERVAL);
+    fn idle_fallback_due_after_configured_poll_interval() {
+        for secs in [30, 120, 600] {
+            let interval = Duration::from_secs(secs);
+            assert!(!idle_fallback_due(Duration::ZERO, interval));
+            assert!(!idle_fallback_due(interval - Duration::from_secs(1), interval));
+            assert!(idle_fallback_due(interval, interval));
+            assert!(idle_fallback_due(interval * 2, interval));
+        }
+        // Shortening the setting makes a long-idle folder due at once;
+        // lengthening defers it (the check re-reads settings each wake).
+        let elapsed = Duration::from_secs(90);
+        assert!(idle_fallback_due(elapsed, Duration::from_secs(30)));
+        assert!(!idle_fallback_due(elapsed, Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn poll_delay_follows_current_interval_with_rate_limit_floor() {
+        let base = Duration::from_secs(120);
+        // Cadence wait tracks the newly saved interval both ways.
+        assert_eq!(
+            effective_poll_delay(base, Duration::ZERO, true, Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            effective_poll_delay(base, Duration::ZERO, true, Duration::from_secs(600)),
+            Duration::from_secs(600)
+        );
+        // A rate-limit hint is a floor: shortening the interval must
+        // not poll inside the server's retry window.
+        assert_eq!(
+            effective_poll_delay(
+                Duration::from_secs(300),
+                Duration::from_secs(300),
+                true,
+                Duration::from_secs(30)
+            ),
+            Duration::from_secs(300)
+        );
+        // Lock-retry waits are fixed regardless of the setting.
+        assert_eq!(
+            effective_poll_delay(
+                POLL_LOCK_RETRY,
+                Duration::ZERO,
+                false,
+                Duration::from_secs(600)
+            ),
+            POLL_LOCK_RETRY
+        );
     }
 
     #[test]
@@ -1226,6 +1341,17 @@ mod tests {
         let mut changed = base.clone();
         changed.name = "New Name".to_string();
         assert_eq!(base_key, WatchKey::from(&changed));
+        assert!(!watch_relevant_change(&base, &changed));
+
+        // Poll-interval changes apply live in the loops; they must
+        // not respawn watchers either.
+        let mut changed = base.clone();
+        changed.poll_interval_secs = 30;
+        assert_eq!(base_key, WatchKey::from(&changed));
+        assert!(!watch_relevant_change(&base, &changed));
+        let mut changed = base.clone();
+        changed.imap_host = "imap.other.example".to_string();
+        assert!(watch_relevant_change(&base, &changed));
     }
 
     #[test]

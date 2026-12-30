@@ -591,6 +591,13 @@ fn enriched_sync_status(state: &AppState) -> webmail_core::idle::SyncStatus {
     let mut status = state.sync.status();
     status.label_sync_supported = state.store.label_sync_supported();
     status.pending_flag_ops = state.store.pending_flag_op_count();
+    status.poll_interval_secs = state
+        .store
+        .settings()
+        .poll_interval()
+        .as_secs()
+        .try_into()
+        .unwrap_or(webmail_core::settings::DEFAULT_POLL_INTERVAL_SECS);
     status
 }
 
@@ -1356,8 +1363,12 @@ async fn update_settings(State(state): State<AppState>, ApiJson(req): ApiJson<Se
                 // the cached token must not resurrect it later.
                 webmail_core::oauth::forget_tokens(&before);
             }
-            // Let the IDLE watcher reconnect with the new settings right away.
-            state.sync.notify_settings_changed();
+            // Reconnect watchers right away only when connection-
+            // relevant settings changed. Poll interval / name /
+            // remote-image saves apply live and must not drop IDLE.
+            if webmail_core::idle::watch_relevant_change(&before, &state.store.settings()) {
+                state.sync.notify_settings_changed();
+            }
             Json(settings).into_response()
         }
         Err(err) => store_error_response(err),

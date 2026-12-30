@@ -8,6 +8,27 @@ pub const DEFAULT_SMTP_PORT: u16 = 465;
 pub const DEFAULT_IMAP_FOLDER: &str = "INBOX";
 pub const DEFAULT_SYNC_LIMIT: u32 = 100;
 pub const MAX_SYNC_LIMIT: u32 = 1000;
+/// Poll cadence for checked folders beyond the IDLE cap, and for the
+/// IDLE folders' periodic fallback catch-up sync. User-selectable in
+/// settings (sync category); 120s preserves the historical behaviour
+/// for settings files written before the option existed.
+pub const DEFAULT_POLL_INTERVAL_SECS: u32 = 120;
+pub const POLL_INTERVAL_OPTIONS_SECS: [u32; 5] = [30, 60, 120, 300, 600];
+
+pub fn is_valid_poll_interval_secs(value: u32) -> bool {
+    POLL_INTERVAL_OPTIONS_SECS.contains(&value)
+}
+
+/// Stored/hand-edited values outside the option list fall back to the
+/// default instead of polling at an untested cadence (e.g. 1s hammering
+/// the server, or hours of staleness).
+pub fn normalize_poll_interval_secs(value: u32) -> u32 {
+    if is_valid_poll_interval_secs(value) {
+        value
+    } else {
+        DEFAULT_POLL_INTERVAL_SECS
+    }
+}
 /// Sync-checklist caps: an unbounded `imap_folders` made every
 /// sync_folders()/supervisor tick quadratic and could spawn unbounded
 /// watcher work. 200 folders is far beyond real mailboxes.
@@ -137,6 +158,14 @@ pub struct AccountSettings {
     /// Watch the IMAP folder with IDLE and sync automatically on new mail.
     #[serde(default = "default_auto_sync")]
     pub auto_sync: bool,
+    /// Seconds between polls of folders beyond the IDLE cap (and
+    /// between IDLE fallback catch-up syncs). One of
+    /// [`POLL_INTERVAL_OPTIONS_SECS`]; absent in old settings files.
+    #[serde(
+        default = "default_poll_interval_secs",
+        rename = "pollIntervalSeconds"
+    )]
+    pub poll_interval_secs: u32,
     /// block | always (see REMOTE_IMAGES_*).
     #[serde(default = "default_remote_images_mode")]
     pub remote_images_mode: String,
@@ -161,6 +190,7 @@ pub struct AccountSettings {
 pub const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "name", "email", "username", "password", "imapHost", "imapPort",
     "imapSecurity", "imapFolder", "imapFolders", "syncLimit", "autoSync",
+    "pollIntervalSeconds",
     "smtpHost", "smtpPort", "smtpSecurity", "authMode", "microsoftClientId",
     "remoteImagesMode", "safeImageSenders",
     "microsoftRefreshToken", "microsoftAccessToken",
@@ -209,6 +239,7 @@ impl Default for AccountSettings {
             imap_folders: Vec::new(),
             sync_limit: DEFAULT_SYNC_LIMIT,
             auto_sync: true,
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             remote_images_mode: default_remote_images_mode(),
             safe_image_senders: Vec::new(),
             smtp_host: String::new(),
@@ -220,6 +251,14 @@ impl Default for AccountSettings {
 }
 
 impl AccountSettings {
+    /// Effective poll cadence; normalized even for a hand-built or
+    /// not-yet-normalized settings value.
+    pub fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(normalize_poll_interval_secs(
+            self.poll_interval_secs,
+        )))
+    }
+
     pub fn imap_configured(&self) -> bool {
         !self.imap_host.trim().is_empty() && !self.login_username().is_empty()
     }
@@ -394,6 +433,7 @@ impl AccountSettings {
             self.sync_limit = DEFAULT_SYNC_LIMIT;
         }
         self.sync_limit = self.sync_limit.min(MAX_SYNC_LIMIT);
+        self.poll_interval_secs = normalize_poll_interval_secs(self.poll_interval_secs);
         self.remote_images_mode = if self.remote_images_mode.trim() == REMOTE_IMAGES_ALWAYS {
             REMOTE_IMAGES_ALWAYS.to_string()
         } else {
@@ -445,6 +485,9 @@ impl AccountSettings {
         }
         if self.name.chars().count() > MAX_DISPLAY_NAME_CHARS {
             return Err(format!("顯示名稱太長（最多 {MAX_DISPLAY_NAME_CHARS} 個字）"));
+        }
+        if !is_valid_poll_interval_secs(self.poll_interval_secs) {
+            return Err("輪詢間隔無效".to_string());
         }
         if !matches!(
             self.remote_images_mode.as_str(),
@@ -506,6 +549,18 @@ impl AccountSettings {
         if let Some(limit) = update.sync_limit {
             if limit == 0 || limit > MAX_SYNC_LIMIT {
                 return Err(format!("同步封數上限必須介於 1 與 {MAX_SYNC_LIMIT} 之間"));
+            }
+        }
+        if let Some(secs) = update.poll_interval_secs {
+            if !is_valid_poll_interval_secs(secs) {
+                return Err(format!(
+                    "輪詢間隔必須是 {} 秒其中之一",
+                    POLL_INTERVAL_OPTIONS_SECS
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ));
             }
         }
         for (host, label) in [(&update.imap_host, "IMAP"), (&update.smtp_host, "SMTP")] {
@@ -609,6 +664,9 @@ impl AccountSettings {
         if let Some(v) = update.auto_sync {
             next.auto_sync = v;
         }
+        if let Some(v) = update.poll_interval_secs {
+            next.poll_interval_secs = v;
+        }
         if let Some(v) = &update.smtp_host {
             next.smtp_host = v.clone();
         }
@@ -665,6 +723,10 @@ impl AccountSettings {
 
 fn default_auto_sync() -> bool {
     true
+}
+
+fn default_poll_interval_secs() -> u32 {
+    DEFAULT_POLL_INTERVAL_SECS
 }
 
 fn default_remote_images_mode() -> String {
@@ -777,6 +839,9 @@ pub struct PublicSettings {
     pub imap_folders: Vec<String>,
     pub sync_limit: u32,
     pub auto_sync: bool,
+    /// One of POLL_INTERVAL_OPTIONS_SECS.
+    #[serde(rename = "pollIntervalSeconds")]
+    pub poll_interval_secs: u32,
     /// block | always
     pub remote_images_mode: String,
     pub safe_image_senders: Vec<String>,
@@ -817,6 +882,7 @@ impl From<&AccountSettings> for PublicSettings {
             imap_folders: s.sync_folders(),
             sync_limit: s.sync_limit,
             auto_sync: s.auto_sync,
+            poll_interval_secs: normalize_poll_interval_secs(s.poll_interval_secs),
             remote_images_mode: s.remote_images_mode.clone(),
             safe_image_senders: s.safe_image_senders.clone(),
             smtp_host: s.smtp_host.clone(),
@@ -860,6 +926,9 @@ pub struct SettingsUpdate {
     pub imap_folders: Option<Vec<String>>,
     pub sync_limit: Option<u32>,
     pub auto_sync: Option<bool>,
+    /// One of POLL_INTERVAL_OPTIONS_SECS; absent keeps stored value.
+    #[serde(rename = "pollIntervalSeconds")]
+    pub poll_interval_secs: Option<u32>,
     pub smtp_host: Option<String>,
     pub smtp_port: Option<u16>,
     pub smtp_security: Option<String>,
@@ -889,6 +958,7 @@ mod tests {
             imap_folders: vec!["INBOX".into(), "專案".into()],
             sync_limit: 250,
             auto_sync: false,
+            poll_interval_secs: 300,
             remote_images_mode: "block".into(),
             safe_image_senders: vec!["bank@example.com".into()],
             smtp_host: "smtp.example.com".into(),
@@ -1065,6 +1135,52 @@ mod tests {
             assert!(stored().apply_update(&update).is_err(), "{json}");
         }
         assert!(serde_json::from_str::<SettingsUpdate>(r#"{"imapHostt":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn poll_interval_defaults_options_and_validation() {
+        // Old settings files (no field) keep the historical 120s.
+        let old: AccountSettings =
+            serde_json::from_str(r#"{"email":"ming@example.com"}"#).unwrap();
+        assert_eq!(old.poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS);
+        assert_eq!(old.poll_interval(), std::time::Duration::from_secs(120));
+        // Every offered option round-trips through an update + public view.
+        for secs in POLL_INTERVAL_OPTIONS_SECS {
+            let update: SettingsUpdate =
+                serde_json::from_str(&format!(r#"{{"pollIntervalSeconds":{secs}}}"#)).unwrap();
+            let next = stored().apply_update(&update).unwrap();
+            assert_eq!(next.poll_interval_secs, secs);
+            let public = serde_json::to_value(PublicSettings::from(&next)).unwrap();
+            assert_eq!(public["pollIntervalSeconds"], secs);
+            assert!(next.validate().is_ok());
+        }
+        // Absent field keeps the stored value (partial update).
+        let update: SettingsUpdate = serde_json::from_str(r#"{"syncLimit":50}"#).unwrap();
+        assert_eq!(stored().apply_update(&update).unwrap().poll_interval_secs, 300);
+        // Off-list values are an error on update, never silently stored:
+        // 1s would hammer the server, 99999 would look like sync is dead.
+        for json in [
+            r#"{"pollIntervalSeconds":0}"#,
+            r#"{"pollIntervalSeconds":1}"#,
+            r#"{"pollIntervalSeconds":45}"#,
+            r#"{"pollIntervalSeconds":99999}"#,
+        ] {
+            let update: SettingsUpdate = serde_json::from_str(json).unwrap();
+            assert!(stored().apply_update(&update).is_err(), "{json}");
+        }
+        // A hand-edited stored value normalizes back to the default.
+        let mut bad = stored();
+        bad.poll_interval_secs = 45;
+        assert_eq!(
+            bad.clone().normalized().poll_interval_secs,
+            DEFAULT_POLL_INTERVAL_SECS
+        );
+        assert!(bad.validate().is_err());
+        // Persisted form uses the API key name and is a known key (not
+        // preserved-as-unknown in `extra`).
+        let stored_json = serde_json::to_value(stored()).unwrap();
+        assert_eq!(stored_json["pollIntervalSeconds"], 300);
+        assert!(KNOWN_SETTINGS_KEYS.contains(&"pollIntervalSeconds"));
     }
 
     #[test]

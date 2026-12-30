@@ -272,6 +272,8 @@ export interface SettingsPublic {
   imapFolders: string[]
   syncLimit: number
   autoSync: boolean
+  /** Poll cadence seconds for folders beyond the IDLE cap (30/60/120/300/600). */
+  pollIntervalSeconds: number
   /** block | always */
   remoteImagesMode: string
   safeImageSenders: string[]
@@ -305,6 +307,8 @@ export interface SettingsUpdate {
   imapFolders: string[]
   syncLimit: number
   autoSync: boolean
+  /** Poll cadence seconds for folders beyond the IDLE cap (30/60/120/300/600). */
+  pollIntervalSeconds: number
   /** block | always */
   remoteImagesMode: string
   safeImageSenders: string[]
@@ -352,6 +356,8 @@ export interface SyncStatus {
   labelSyncSupported?: boolean | null
   /** Local flag changes queued for server write-back. */
   pendingFlagOps?: number
+  /** Poll interval the watchers are currently using, in seconds. */
+  pollIntervalSeconds?: number
   lastError: string | null
   folders: FolderSyncStatus[]
 }

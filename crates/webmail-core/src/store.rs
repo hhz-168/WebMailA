@@ -1,5 +1,5 @@
 use crate::keywords::{decode_label_keyword, encode_label_keyword, thunderbird_keyword_for_name, thunderbird_label};
-use crate::mailio::{backfill_auth_from_raw, IncomingMessage};
+use crate::mailio::{backfill_auth_from_raw, guess_special_use, IncomingMessage};
 use crate::markdown::{make_snippet, render_email_markdown};
 use crate::model::*;
 use crate::office::{self, EditorSession, OfficeError, OnlyOfficeConfig, RefClaims};
@@ -645,6 +645,31 @@ fn local_id_for_server_folder(defs: &[ServerFolderDef], server_folder: &str) -> 
         return def.local_id.clone();
     }
     local_folder_id(server_folder, None)
+}
+
+/// Junk/trash view a server folder belongs to, when server-side
+/// deletion there should be followed by deleting the local copy
+/// (Ken's compromise: junk/trash follow the server, every other
+/// folder keeps the local copy flagged `remote_deleted`).
+///
+/// Discovered defs are authoritative: a name-guessed folder that lost
+/// the special-use conflict (demoted to a custom view) must not
+/// follow-delete just because its leaf is called "Junk". The name
+/// guess is only a fallback when the folder was never discovered.
+fn follow_delete_view(defs: &[ServerFolderDef], server_folder: &str) -> Option<String> {
+    if let Some(def) = defs.iter().find(|d| folder_names_equal(&d.name, server_folder)) {
+        if matches!(def.local_id.as_str(), "junk" | "trash") {
+            return Some(def.local_id.clone());
+        }
+        return match def.special_use.as_deref() {
+            Some(role @ ("junk" | "trash")) => Some(role.to_string()),
+            _ => None,
+        };
+    }
+    match guess_special_use(server_folder, None) {
+        Some(role @ ("junk" | "trash")) => Some(role.to_string()),
+        _ => None,
+    }
 }
 
 /// Local view ids of every recorded server location of a message.
@@ -5918,10 +5943,18 @@ impl Store {
 
     /// Reconcile one synced folder against the UIDs currently on the server:
     /// locations whose UID vanished (moved away / expunged by another
-    /// client) are dropped. A message left with no locations at all is
-    /// flagged `remote_deleted` and KEPT locally (it may be the only copy);
-    /// if it still lives in another synced folder, the local view follows
-    /// it there. Returns how many records changed.
+    /// client) are dropped; only that location is removed, so a message
+    /// still living in another synced folder keeps its local copy and the
+    /// view follows it there.
+    ///
+    /// A message left with no locations at all follows the folder it
+    /// vanished from: junk/trash deletions are followed locally (the
+    /// local copy and its files are removed — junk/trash is where mail
+    /// goes to be deleted), while every other folder keeps the local
+    /// copy flagged `remote_deleted` (it may be the only copy).
+    /// Already-flagged junk/trash mail with no locations left (flagged
+    /// before follow-delete existed) is likewise removed when its
+    /// folder next reconciles. Returns how many records changed.
     pub fn reconcile_folder(
         &self,
         server_folder: &str,
@@ -5930,13 +5963,27 @@ impl Store {
     ) -> Result<usize, StoreError> {
         let mut state = self.state.write().unwrap();
         let defs = state.server_folders.clone();
+        let follow_view = follow_delete_view(&defs, server_folder);
         let mut changed = 0usize;
+        let mut removed: Vec<Email> = Vec::new();
         for email in state.emails.iter_mut() {
             let had_location = email
                 .imap_locations
                 .iter()
                 .any(|loc| folder_names_equal(&loc.folder, server_folder));
             if !had_location {
+                // Flagged before follow-delete existed: no locations
+                // remain to drop, but a junk/trash copy the server no
+                // longer has should still disappear on reconcile.
+                if let Some(view) = &follow_view {
+                    if email.remote_deleted
+                        && email.imap_locations.is_empty()
+                        && &email.folder == view
+                    {
+                        removed.push(email.clone());
+                        changed += 1;
+                    }
+                }
                 continue;
             }
             let before = email.imap_locations.len();
@@ -5989,6 +6036,12 @@ impl Store {
                 }
             }
             if email.imap_locations.is_empty() {
+                if follow_view.is_some() {
+                    // Last location was junk/trash and it vanished
+                    // server-side: follow the deletion locally.
+                    removed.push(email.clone());
+                    continue;
+                }
                 // Gone from the server (or moved to an unsynced folder).
                 // Conservative: keep the local copy, flag it.
                 email.remote_deleted = true;
@@ -6006,8 +6059,22 @@ impl Store {
             }
             self.write_md(email)?;
         }
+        if !removed.is_empty() {
+            let removed_ids: Vec<String> = removed.iter().map(|e| e.id.clone()).collect();
+            state.emails.retain(|e| !removed_ids.contains(&e.id));
+            // Queued flag write-backs for gone mail must not replay.
+            state
+                .pending_flag_ops
+                .retain(|op| !removed_ids.contains(&op.email_id));
+        }
         if changed > 0 {
+            // Persist first, delete files after (see remove_emails):
+            // a crash in between leaves orphan files, never an index
+            // pointing at a body that is already gone.
             self.persist_locked(&state)?;
+            for email in &removed {
+                self.remove_email_files(email);
+            }
         }
         Ok(changed)
     }
@@ -9383,6 +9450,91 @@ mod tests {
         assert_eq!(email.folder, "inbox");
     }
 
+
+    #[test]
+    fn junk_and_trash_follow_server_delete_other_folders_keep_local_copy() {
+        let (dir, store) = test_store();
+        let def = |name: &str, local_id: &str, special: Option<&str>| ServerFolderDef {
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            special_use: special.map(str::to_string),
+            special_use_from_attributes: special.is_some(),
+            local_id: local_id.into(),
+            selectable: true,
+        };
+        store
+            .save_server_folders(vec![
+                def("INBOX", "inbox", None),
+                def("Junk Email", "junk", Some("junk")),
+                def("Deleted Items", "trash", Some("trash")),
+                // Name-guessed loser demoted to a custom view: leaf is
+                // "Junk" but it is NOT the junk folder.
+                def("專案/Junk", "imap:專案/Junk", None),
+            ])
+            .unwrap();
+        let msg = |key: &str, folder: &str, local: &str, uid: u32| {
+            let mut m = incoming(folder, local, uid);
+            m.dedupe_key = key.into();
+            m.message_id = Some(key.into());
+            m
+        };
+        let empty: HashSet<u32> = HashSet::new();
+
+        // Junk only: server-side delete removes the local copy + file.
+        store.import_incoming(vec![msg("junk-1@example.com", "Junk Email", "junk", 10)]).unwrap();
+        let junk_id = format!("m-{}", short_hash("junk-1@example.com"));
+        let junk_md = dir.path().join("vault/mail/junk").join(format!("{junk_id}.md"));
+        assert!(junk_md.exists(), "junk .md written before reconcile");
+        assert_eq!(store.reconcile_folder("Junk Email", &empty, Some(7)).unwrap(), 1);
+        assert!(store.email_by_id(&junk_id).is_err(), "junk local copy must follow server delete");
+        assert!(!junk_md.exists(), "junk .md removed with the local copy");
+
+        // Deleted + INBOX locations: dropping Deleted keeps the copy
+        // (only that location goes); then INBOX vanishing keeps it
+        // flagged remote_deleted instead of deleting.
+        store.import_incoming(vec![msg("multi-del@example.com", "INBOX", "inbox", 20)]).unwrap();
+        store.import_incoming(vec![msg("multi-del@example.com", "Deleted Items", "trash", 21)]).unwrap();
+        let multi_id = format!("m-{}", short_hash("multi-del@example.com"));
+        assert_eq!(store.email_by_id(&multi_id).unwrap().imap_locations.len(), 2);
+        store.reconcile_folder("Deleted Items", &empty, Some(7)).unwrap();
+        let email = store.email_by_id(&multi_id).unwrap();
+        assert_eq!(email.imap_locations.len(), 1, "only the Deleted location is removed");
+        assert_eq!(email.imap_locations[0].folder, "INBOX");
+        assert!(!email.remote_deleted);
+        store.reconcile_folder("INBOX", &empty, Some(7)).unwrap();
+        let email = store.email_by_id(&multi_id).unwrap();
+        assert!(email.imap_locations.is_empty());
+        assert!(email.remote_deleted, "INBOX disappearance keeps local copy with warning flag");
+
+        // Trash only: follows the server delete like junk.
+        store.import_incoming(vec![msg("trash-1@example.com", "Deleted Items", "trash", 30)]).unwrap();
+        let trash_id = format!("m-{}", short_hash("trash-1@example.com"));
+        store.reconcile_folder("Deleted Items", &empty, Some(7)).unwrap();
+        assert!(store.email_by_id(&trash_id).is_err(), "trash local copy must follow server delete");
+
+        // Already flagged junk with no locations (flagged before
+        // follow-delete existed): next junk reconcile removes it.
+        store.import_incoming(vec![msg("junk-old@example.com", "Junk Email", "junk", 40)]).unwrap();
+        let old_id = format!("m-{}", short_hash("junk-old@example.com"));
+        {
+            let mut state = store.state.write().unwrap();
+            let email = state.emails.iter_mut().find(|e| e.id == old_id).unwrap();
+            email.imap_locations.clear();
+            email.imap_uid = None;
+            email.imap_folder = None;
+            email.remote_deleted = true;
+        }
+        assert_eq!(store.reconcile_folder("Junk Email", &empty, Some(7)).unwrap(), 1);
+        assert!(store.email_by_id(&old_id).is_err(), "stale flagged junk copy removed on reconcile");
+
+        // Demoted custom "專案/Junk" is not the junk folder: kept + flagged.
+        store.import_incoming(vec![msg("custom-junk@example.com", "專案/Junk", "imap:專案/Junk", 50)]).unwrap();
+        let custom_id = format!("m-{}", short_hash("custom-junk@example.com"));
+        store.reconcile_folder("專案/Junk", &empty, Some(7)).unwrap();
+        let email = store.email_by_id(&custom_id).unwrap();
+        assert!(email.remote_deleted, "custom folder keeps local copy");
+    }
 
     #[test]
     fn self_sent_rewritten_message_id_merges_and_shows_in_inbox() {

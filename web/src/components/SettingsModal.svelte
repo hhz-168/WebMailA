@@ -34,6 +34,11 @@
   import { folderPathsEqual } from '@/lib/folderOps'
   import { saveWarning } from '@/lib/settingsGuard'
   import { changedSettingsFields } from '@/lib/settingsDirty'
+  import {
+    normalizePollIntervalSeconds,
+    POLL_INTERVAL_OPTIONS_SECONDS,
+    pollIntervalLabelKey
+  } from '@/lib/pollInterval'
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { setThemeMode, themeState, THEME_CATALOG, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
@@ -213,6 +218,13 @@
     }
   }
 
+  const POLL_INTERVAL_OPTIONS = $derived(
+    POLL_INTERVAL_OPTIONS_SECONDS.map((value) => ({
+      value,
+      label: t(pollIntervalLabelKey(value))
+    }))
+  )
+
   const SECURITY_OPTIONS = $derived([
     { value: 'tls', label: t('SSL/TLS（隱式加密）') },
     { value: 'starttls', label: t('STARTTLS（連線後升級）') },
@@ -382,6 +394,7 @@
     imapFolders: [],
     syncLimit: 100,
     autoSync: true,
+    pollIntervalSeconds: 120,
     remoteImagesMode: 'block',
     safeImageSenders: [],
     smtpHost: '',
@@ -557,6 +570,7 @@
       imapFolders: s.imapFolders ?? [],
       syncLimit: Number(s.syncLimit) || 100,
       autoSync: s.autoSync !== false,
+      pollIntervalSeconds: normalizePollIntervalSeconds(s.pollIntervalSeconds),
       remoteImagesMode: s.remoteImagesMode === 'always' ? 'always' : 'block',
       safeImageSenders: [...(s.safeImageSenders ?? [])],
       smtpHost: s.smtpHost ?? '',
@@ -607,6 +621,7 @@
       imapFolders: [...form.imapFolders],
       syncLimit: Math.min(1000, Math.max(1, Number(form.syncLimit) || 100)),
       autoSync: form.autoSync,
+      pollIntervalSeconds: normalizePollIntervalSeconds(form.pollIntervalSeconds),
       remoteImagesMode: form.remoteImagesMode,
       safeImageSenders: [...form.safeImageSenders],
       smtpHost: form.smtpHost.trim(),
@@ -1446,7 +1461,19 @@
                 <span class="toggle-text">{form.autoSync ? t('開啟：新信到達自動同步') : t('關閉：只在手動同步時收信')}</span>
               </span>
             </label>
+            <label class="field">
+              <span class="label">{t('輪詢間隔')}</span>
+              <select bind:value={form.pollIntervalSeconds} onchange={markDirty}>
+                {#each POLL_INTERVAL_OPTIONS as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
           </div>
+          <p class="card-note">
+            <Inbox size={13} />
+            {t('超過 5 個的同步資料夾、以及即時推播資料夾的定期補同步，都依此間隔檢查新信；儲存後立即套用，不需重啟。間隔越短越即時，但連線與耗電越多。')}
+          </p>
           <div class="folder-picker">
             <div class="folder-picker-head">
               <span class="label">{t('同步資料夾（可複選）')}</span>
@@ -1533,7 +1560,7 @@
                 {/each}
               </ul>
               <p class="folder-note">
-                {t('已勾選 {n} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。封存/刪除/垃圾郵件會同步移動伺服器上的郵件。', { n: form.imapFolders.length })}
+                {t('已勾選 {n} 個資料夾；前 5 個即時推播（IDLE），其餘依輪詢間隔（{interval}）檢查。勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。封存/刪除/垃圾郵件會同步移動伺服器上的郵件。', { n: form.imapFolders.length, interval: t(pollIntervalLabelKey(form.pollIntervalSeconds)) })}
                 {#if labelSyncText}<br />{labelSyncText}{/if}
               </p>
             {/if}

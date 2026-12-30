@@ -28,7 +28,7 @@
 ## 亮點
 
 - **Markdown 原生郵件庫**：每封郵件一個 `.md` 檔；原始 HTML 並存作顯示層，Markdown 是搜尋/AI 資料層；附件是真實檔案。
-- **真正的 IMAP 同步**：多資料夾同步＋階層樹、IMAP IDLE 推播（新信約 1 秒入庫）＋輪詢備援、UID 增量同步、每夾上限＋往舊補抓。同步是單向拉取，不會自己刪或上傳伺服器郵件。
+- **真正的 IMAP 同步**：多資料夾同步＋階層樹、IMAP IDLE 推播（新信約 1 秒入庫）＋可設定輪詢間隔的備援（30 秒–10 分鐘，預設 2 分鐘）、UID 增量同步、每夾上限＋往舊補抓。同步是單向拉取，不會自己刪或上傳伺服器郵件。
 - **Hotmail / Outlook.com OAuth2**：內建 authorization code + PKCE 流程（個人帳號已停用密碼登入），見 [docs/microsoft-oauth.md](docs/microsoft-oauth.md)。Gmail、Yahoo、iCloud、QQ、163/126、263 等 preset，應用程式密碼/授權碼要求在介面明示。
 - **會話 / 逐封切換**：Gmail 式對話合併，或切成每封一列。
 - **搜尋看得見命中**：運算子（`from:`、`subject:`、`tag:`、`is:unread`、`has:attachment`…）、每封命中次數（主旨/寄件人/內文分計）、內文高亮＋上一處/下一處導覽，HTML 與 Markdown 檢視都支援。

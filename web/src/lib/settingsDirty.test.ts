@@ -18,6 +18,7 @@ const base = {
   imapFolders: ['INBOX'],
   syncLimit: 100,
   autoSync: true,
+  pollIntervalSeconds: 120,
   remoteImagesMode: 'block',
   safeImageSenders: []
 }
@@ -39,10 +40,15 @@ describe('settingsDirty', () => {
   it('groups changed backend fields by category', () => {
     const changed = changedSettingsFields(
       baseline,
-      current({ name: 'Ken2', syncLimit: 500, imapFolders: ['INBOX', 'Archive'] })
+      current({
+        name: 'Ken2',
+        syncLimit: 500,
+        imapFolders: ['INBOX', 'Archive'],
+        pollIntervalSeconds: 30
+      })
     )
     expect(changed.account).toEqual(['name'])
-    expect(changed.sync).toEqual(['imapFolders', 'syncLimit'])
+    expect(changed.sync).toEqual(['imapFolders', 'syncLimit', 'pollIntervalSeconds'])
     expect(changed.appearance).toEqual([])
     expect(changed.data).toEqual([])
   })
