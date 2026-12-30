@@ -627,8 +627,8 @@
         if (refreshing) pushToast(t('重新整理中…'), 'info')
         else onRefresh()
       }}
-      title={refreshing ? t('重新整理中…') : t('重新整理')}
-      aria-label={t('重新整理')}
+      title={refreshing ? t('正在同步收信…') : t('立即同步收信')}
+      aria-label={t('立即同步收信')}
     >
       <RotateCw size={15} class={refreshing ? 'spinning' : ''} />
     </button>

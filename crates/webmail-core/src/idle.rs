@@ -20,6 +20,12 @@
 //! - Connection failures retry with exponential backoff (5s → 5min cap);
 //!   backoff resets only after an IDLE wait actually succeeds.
 //!   Servers without IDLE degrade to polling on the poll cadence.
+//! - IDLE folders also get a periodic catch-up sync every
+//!   [`IDLE_FALLBACK_INTERVAL`]: some servers (notably Outlook.com)
+//!   do not reliably push EXISTS to IDLE sessions for non-INBOX
+//!   folders — mail classified into Junk server-side may never
+//!   notify — so IDLE alone can leave a folder stale until a manual
+//!   sync. The fallback bounds that delay to one poll interval.
 
 use crate::mailio::{connect_imap, sync_folders, sync_mailbox, SyncReport};
 use crate::model::{folder_names_equal, ServerFolderDef};
@@ -32,7 +38,7 @@ use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one IDLE wait blocks before waking to re-check epoch / pending.
 const IDLE_WAKE_INTERVAL: Duration = Duration::from_secs(5);
@@ -42,6 +48,15 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 pub const MAX_IDLE_FOLDERS: usize = 5;
 /// Poll cadence for checked folders beyond the IDLE cap.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(120);
+/// Periodic catch-up sync for IDLE folders (see module docs): IDLE
+/// notifications are not guaranteed for every folder/server, so an
+/// IDLE folder still syncs at least this often.
+pub const IDLE_FALLBACK_INTERVAL: Duration = POLL_INTERVAL;
+
+/// Whether an IDLE folder's fallback catch-up sync is due.
+fn idle_fallback_due(since_last_sync: Duration) -> bool {
+    since_last_sync >= IDLE_FALLBACK_INTERVAL
+}
 /// Short retry when a poll could not get the sync lock (another sync
 /// was running): retry soon instead of waiting a whole poll interval,
 /// so the first poll after startup is not delayed by minutes.
@@ -925,6 +940,7 @@ fn run_idle_session(
     }
 
     coordinator.set_folder_state(folder, "idle");
+    let mut last_sync_at = Instant::now();
     loop {
         if coordinator.epoch() != epoch {
             let _ = session.logout();
@@ -942,6 +958,7 @@ fn run_idle_session(
                         return Err(message);
                     }
                     pending_sync = false;
+                    last_sync_at = Instant::now();
                     coordinator.set_folder_state(folder, "idle");
                 }
                 Some(Err(message)) => {
@@ -995,6 +1012,7 @@ fn run_idle_session(
                             let _ = session.logout();
                             return Err(message);
                         }
+                        last_sync_at = Instant::now();
                         coordinator.set_folder_state(folder, "idle");
                     }
                     Some(Err(message)) => {
@@ -1006,6 +1024,33 @@ fn run_idle_session(
             }
             WaitOutcome::TimedOut => {
                 coordinator.set_folder_state(folder, "idle");
+                // Fallback catch-up: servers that never push EXISTS
+                // for this folder (Outlook Junk classification) would
+                // otherwise leave it stale until a manual sync.
+                if idle_fallback_due(last_sync_at.elapsed()) {
+                    if !settings_still_current(settings, store) {
+                        let _ = session.logout();
+                        return Ok(());
+                    }
+                    match coordinator.try_run_sync_folders(store, settings, &folders) {
+                        Some(Ok(report)) => {
+                            if let Some((message, _)) = report_rate_limit(&report) {
+                                let _ = session.logout();
+                                return Err(message);
+                            }
+                            last_sync_at = Instant::now();
+                            coordinator.set_folder_state(folder, "idle");
+                        }
+                        Some(Err(message)) => {
+                            let _ = session.logout();
+                            return Err(message);
+                        }
+                        // Another sync holds the lock; retry next wake
+                        // via the pending path instead of waiting a
+                        // whole fallback interval.
+                        None => pending_sync = true,
+                    }
+                }
             }
         }
     }
@@ -1033,6 +1078,18 @@ mod tests {
             backoff = next_backoff(backoff);
         }
         assert_eq!(seen, vec![5, 10, 20, 40, 80, 160, 300, 300]);
+    }
+
+    #[test]
+    fn idle_fallback_due_after_poll_interval() {
+        assert!(!idle_fallback_due(Duration::from_secs(0)));
+        assert!(!idle_fallback_due(
+            IDLE_FALLBACK_INTERVAL - Duration::from_secs(1)
+        ));
+        assert!(idle_fallback_due(IDLE_FALLBACK_INTERVAL));
+        assert!(idle_fallback_due(IDLE_FALLBACK_INTERVAL * 2));
+        // Same cadence as poll folders: bounded, not a sync storm.
+        assert_eq!(IDLE_FALLBACK_INTERVAL, POLL_INTERVAL);
     }
 
     #[test]

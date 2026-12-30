@@ -83,7 +83,7 @@
   import { subscribeMutations, type MutationKind } from './lib/crossTab'
   import { isImeComposing } from './lib/ime'
   import { modalTrap } from './lib/modal'
-  import { deriveSyncUi } from './lib/syncUi'
+  import { deriveSyncUi, SYNC_WAIT_TIMEOUT_MS, syncTimeoutMessage } from './lib/syncUi'
   import { displayModeState, unitCount } from './lib/displayMode.svelte'
   import { t, translateServerError } from './lib/i18n.svelte'
   import {
@@ -2268,19 +2268,62 @@
 
   async function manualRefresh() {
     if (refreshing) return
-    await refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })
-    if (connection === 'online' && syncUi.kind === 'error') {
-      // The list refreshed from the local vault, but IMAP sync is
-      // still failing: say so and offer the recovery path instead of
-      // claiming everything is up to date.
-      pushToast(t('本機清單已重新整理，但伺服器同步仍失敗'), 'error', translateServerError(syncUi.detail), undefined, {
-        label: t('開啟帳號設定'),
-        run: () => { settingsOpen = true }
-      })
-    } else if (connection === 'online') {
-      pushToast(t('信箱已重新整理'), 'info', displayMode === 'single' ? t('清單、統計與目前郵件都是最新狀態') : t('清單、統計與目前對話都是最新狀態'))
-    } else {
-      pushToast(t('無法連線到 WebMailA 後端'), 'error', translateServerError(listError))
+    // The refresh button must actually fetch mail: same POST /api/sync
+    // path as the settings "立即同步收信" button. It used to only
+    // reload the local vault list, so new server mail never appeared
+    // until the user went to settings and synced there.
+    if (!boot?.app.imapConfigured) {
+      await refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })
+      if (connection === 'online') {
+        pushToast(t('信箱已重新整理'), 'info', displayMode === 'single' ? t('清單、統計與目前郵件都是最新狀態') : t('清單、統計與目前對話都是最新狀態'))
+      } else {
+        pushToast(t('無法連線到 WebMailA 後端'), 'error', translateServerError(listError))
+      }
+      return
+    }
+    refreshing = true
+    const controller = new AbortController()
+    let timedOut = false
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, SYNC_WAIT_TIMEOUT_MS)
+    try {
+      const report = await api.sync(controller.signal)
+      await refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })
+      if (report.errors && report.errors.length > 0) {
+        pushToast(t('本機清單已重新整理，但伺服器同步仍失敗'), 'error', translateServerError(report.errors[0]), undefined, {
+          label: t('開啟帳號設定'),
+          run: () => { settingsOpen = true }
+        })
+      } else {
+        const addedText =
+          (report.added > 0 ? t('新增 {n} 封郵件', { n: report.added }) : t('沒有新郵件')) +
+          (report.backfilled ? t('，補抓舊信 {n} 封', { n: report.backfilled }) : '')
+        pushToast(
+          t('同步完成：{added}', { added: addedText }),
+          'success',
+          t('{folders} 個資料夾共 {total} 封，檢查 {fetched} 封，略過 {skipped} 封已存在郵件', {
+            folders: report.folders?.length ?? 1,
+            total: report.totalInMailbox,
+            fetched: report.fetched,
+            skipped: report.skipped
+          })
+        )
+      }
+    } catch (err) {
+      await refreshAll({ closeIfMissing: false, reloadDetail: Boolean(selectedThreadId) })
+      if (timedOut) {
+        pushToast(t('同步等待逾時'), 'info', t(syncTimeoutMessage(Math.round(SYNC_WAIT_TIMEOUT_MS / 1000))))
+      } else {
+        pushToast(t('同步郵件失敗'), 'error', translateServerError((err as Error).message), undefined, {
+          label: t('開啟帳號設定'),
+          run: () => { settingsOpen = true }
+        })
+      }
+    } finally {
+      clearTimeout(timeoutTimer)
+      refreshing = false
     }
   }
 
