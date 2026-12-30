@@ -1151,7 +1151,7 @@
 
   .list-header {
     flex: none;
-    padding: 13px 16px 10px 14px;
+    padding: 8px 16px 7px 14px;
     background: linear-gradient(180deg, rgba(var(--surface-rgb), 0.96), rgba(var(--surface-rgb), 0.9));
     border-bottom: 1px solid var(--line);
   }
@@ -1257,7 +1257,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-top: 8px;
+    margin-top: 6px;
     min-width: 0;
   }
 
@@ -2455,7 +2455,7 @@
       display: none;
     }
     .list-header {
-      padding: 12px 12px 9px 10px;
+      padding: 8px 12px 7px 10px;
     }
     .list-title {
       font-size: 22px;
@@ -2576,13 +2576,13 @@
 
   /* ---------- Compact density (Outlook-like) ---------- */
   :global(html[data-density='compact']) .list-header {
-    padding: 8px 14px 6px 12px;
+    padding: 6px 14px 5px 12px;
   }
   :global(html[data-density='compact']) .list-title {
     font-size: 19px;
   }
   :global(html[data-density='compact']) .header-row-filters {
-    margin-top: 5px;
+    margin-top: 4px;
   }
   :global(html[data-density='compact']) .mail-row {
     left: 8px;

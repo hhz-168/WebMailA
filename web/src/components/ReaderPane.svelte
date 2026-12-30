@@ -1514,12 +1514,16 @@
       linear-gradient(180deg, var(--surface) 0%, var(--paper) 100%);
   }
 
+  /* Breadcrumb row: folder/thread text only (not clickable; the back
+     button appears only at <=860px), so keep it as tight as the 12px
+     text allows instead of a full toolbar height. Narrow widths get
+     taller rows below to fit the back button's touch target. */
   .reader-bar {
     flex: none;
     display: flex;
     align-items: center;
     gap: 10px;
-    height: 52px;
+    height: 28px;
     padding: 0 16px 0 14px;
     background: rgba(var(--surface-rgb), 0.86);
     backdrop-filter: blur(16px);
@@ -1540,6 +1544,7 @@
     overflow: hidden;
     font-size: 12px;
     font-weight: 650;
+    line-height: 1.25;
     color: var(--muted);
     white-space: nowrap;
   }
@@ -1592,7 +1597,7 @@
 
   .reader-inner,
   .raw-inner {
-    --reader-pad-y: 16px;
+    --reader-pad-y: 10px;
     --reader-pad-x: 34px;
     max-width: 840px;
     margin: 0 auto;
@@ -1621,8 +1626,8 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 6px 8px;
-    padding-bottom: 10px;
+    gap: 4px 8px;
+    padding-bottom: 7px;
     border-bottom: 1px solid var(--line);
   }
 
@@ -1704,8 +1709,8 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 6px 10px;
-    margin-top: 10px;
-    padding: 7px 10px;
+    margin-top: 7px;
+    padding: 5px 9px;
     border-radius: 11px;
     font-size: 12px;
     font-weight: 650;
@@ -1758,7 +1763,7 @@
 
   /* ---------- Messages ---------- */
   .messages {
-    padding-top: 12px;
+    padding-top: 9px;
   }
 
   .message-card + .message-card {
@@ -2244,7 +2249,7 @@
   }
 
   .raw-card {
-    margin-top: 12px;
+    margin-top: 8px;
     border-radius: 18px;
     overflow: hidden;
     background: linear-gradient(165deg, var(--code-1) 0%, var(--code-2) 100%);
@@ -2677,7 +2682,7 @@
   @media (max-width: 1180px) {
     .reader-inner,
     .raw-inner {
-      --reader-pad-y: 24px;
+      --reader-pad-y: 12px;
       --reader-pad-x: 24px;
     }
   }
@@ -2686,16 +2691,22 @@
     .reader-back {
       display: inline-flex;
     }
+    /* Back button (34px icon-btn) is the touch target here. */
+    .reader-bar {
+      height: 38px;
+    }
   }
 
   @media (max-width: 620px) {
     .reader-inner,
     .raw-inner {
-      --reader-pad-y: 20px;
+      --reader-pad-y: 8px;
       --reader-pad-x: 16px;
       padding-bottom: 22px;
     }
     .reader-bar {
+      /* Back button is 30px at this width; 34px row keeps it tappable. */
+      height: 34px;
       padding: 0 10px;
       gap: 6px;
     }
@@ -2750,7 +2761,7 @@
        count + 上一處/下一處 fit without wrapping or overflow. */
     .search-hit-bar {
       gap: 4px 7px;
-      padding: 6px 8px;
+      padding: 5px 8px;
     }
     .search-hit-breakdown {
       display: none;
@@ -3169,20 +3180,39 @@
   }
 
   /* ---------- Compact density (Outlook-like) ---------- */
+  :global(html[data-density='compact']) .reader-bar {
+    height: 24px;
+  }
+  /* Compact must not squeeze the narrow back-button touch target:
+     the density rules sit after the media queries, so restate them. */
+  @media (max-width: 860px) {
+    :global(html[data-density='compact']) .reader-bar {
+      height: 38px;
+    }
+  }
+  @media (max-width: 620px) {
+    :global(html[data-density='compact']) .reader-bar {
+      height: 34px;
+    }
+  }
   :global(html[data-density='compact']) .reader-inner,
   :global(html[data-density='compact']) .raw-inner {
-    --reader-pad-y: 10px;
+    --reader-pad-y: 7px;
     --reader-pad-x: 26px;
     padding-bottom: 20px;
   }
   :global(html[data-density='compact']) .subject-block {
-    padding-bottom: 7px;
+    padding-bottom: 5px;
+  }
+  :global(html[data-density='compact']) .search-hit-bar {
+    margin-top: 5px;
+    padding: 4px 8px;
   }
   :global(html[data-density='compact']) .thread-subject {
     font-size: 17px;
   }
   :global(html[data-density='compact']) .messages {
-    padding-top: 8px;
+    padding-top: 6px;
   }
   :global(html[data-density='compact']) .message-card + .message-card {
     margin-top: 10px;
