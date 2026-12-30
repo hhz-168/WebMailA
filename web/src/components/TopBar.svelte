@@ -121,6 +121,7 @@
 </script>
 
 <header class="topbar">
+  <div class="topbar-inner">
   <div class="topbar-left">
     <button
       class="icon-btn topbar-menu"
@@ -309,20 +310,32 @@
       </span>
     </button>
   </div>
+  </div>
 </header>
 
 <style>
   .topbar {
     position: relative;
     z-index: 30;
-    display: flex;
-    align-items: center;
-    gap: 18px;
-    height: var(--topbar-h);
-    padding: 0 20px 0 18px;
+    /* Container queries below key off the bar's own width, not the
+       viewport: the sidebar eats ~262px, so a 1440px window gives the
+       bar only ~1150px and viewport breakpoints left the search input
+       squeezed to 0px wide. The flex row lives in .topbar-inner so the
+       narrow tier can also restyle the row itself (wrap search to its
+       own line), which a container cannot do to itself. Popovers are
+       portalled to <body>, so layout containment breaks nothing. */
+    container-type: inline-size;
     background: rgba(var(--surface-rgb), 0.9);
     backdrop-filter: blur(18px) saturate(1.1);
     border-bottom: 1px solid var(--line);
+  }
+
+  .topbar-inner {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    min-height: var(--topbar-h);
+    padding: 0 20px 0 18px;
   }
 
   .topbar-left {
@@ -351,6 +364,7 @@
   }
 
   .brand-name {
+    white-space: nowrap;
     font-family: var(--font-display);
     font-size: 21px;
     font-weight: 640;
@@ -366,6 +380,7 @@
   }
 
   .brand-sub {
+    white-space: nowrap;
     margin-top: 4px;
     font-size: 10.5px;
     font-weight: 650;
@@ -529,6 +544,7 @@
 
   .status-pill {
     display: inline-flex;
+    flex: none;
     align-items: center;
     gap: 6px;
     height: 28px;
@@ -703,10 +719,15 @@
   .account-text {
     display: flex;
     flex-direction: column;
+    min-width: 0;
     line-height: 1.2;
   }
 
   .account-name {
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 12.5px;
     font-weight: 750;
     color: var(--ink);
@@ -721,11 +742,21 @@
     white-space: nowrap;
   }
 
-  @media (max-width: 1280px) {
-    .brand-sub {
+  /* Compaction ladder (container = bar width; default 256px sidebar:
+     1440px window -> ~1148px, 1280 -> ~988px, 1024 -> ~732px, 390
+     phone -> ~362px). Informational chrome drops first so the search
+     input always keeps a usable width at every width, not just the
+     breakpoints (a 1536px window previously dipped to a 98px input). */
+  /* Operator hint chips need a near-max-width search box; below that
+     they squeeze the input until the keyword is invisible. */
+  @container (max-width: 1600px) {
+    .search-hint {
       display: none;
     }
-    .status-pill:not(.office-pill):not(.mail-pill) {
+  }
+
+  @container (max-width: 1340px) {
+    .office-pill {
       display: none;
     }
     .account-text {
@@ -736,33 +767,58 @@
     }
   }
 
-  /* The operator hint chips squeeze the input until its placeholder is
-     invisible and the box no longer reads as a search field. */
-  @media (max-width: 1560px) {
-    .search-hint {
+  @container (max-width: 1020px) {
+    .mail-pill {
       display: none;
     }
-  }
-
-  @media (max-width: 1040px) {
-    .topbar {
-      gap: 12px;
-      padding: 0 14px;
+    .brand-sub {
+      display: none;
     }
     .topbar-left {
       min-width: 0;
     }
+  }
+
+  @container (max-width: 980px) {
     .brand-text {
       display: none;
     }
-    .office-pill {
+    /* Ctrl K still opens the palette; the button is a luxury here. */
+    .search-palette {
+      display: none;
+    }
+    .topbar-inner {
+      gap: 12px;
+      padding: 0 14px;
+    }
+  }
+
+  /* The healthy sync pill is informational; error/offline/syncing
+     states stay visible (and clickable) at every width. */
+  @container (max-width: 760px) {
+    .sync-pill:not(.offline):not(.sync-error):not(.syncing) {
       display: none;
     }
   }
 
-  @media (max-width: 980px) {
-    .topbar-menu {
-      display: inline-flex;
+  /* Phone widths: search gets its own full-width row instead of being
+     crushed between brand and account. */
+  @container (max-width: 640px) {
+    .topbar-inner {
+      flex-wrap: wrap;
+      min-height: 0;
+      padding: 10px 14px;
+      row-gap: 10px;
+    }
+    .topbar-right {
+      margin-left: auto;
+    }
+    .search-shell {
+      order: 3;
+      flex: 1 1 100%;
+    }
+    .search-box {
+      max-width: none;
     }
   }
 
@@ -771,23 +827,12 @@
       padding-left: 8px;
       gap: 6px;
     }
-    .account-text {
-      display: none;
-    }
-    .mail-pill {
-      display: none;
-    }
-    .search-palette {
-      display: none;
-    }
-    .topbar {
-      height: 60px;
-    }
   }
 
   /* ---------- Compact density (Outlook-like) ---------- */
-  :global(html[data-density='compact']) .topbar {
-    padding: 0 14px 0 12px;
+  :global(html[data-density='compact']) .topbar-inner {
+    padding-left: 12px;
+    padding-right: 14px;
   }
   :global(html[data-density='compact']) .search-box {
     height: 36px;
