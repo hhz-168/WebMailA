@@ -33,6 +33,7 @@
   import { modalTrap } from '@/lib/modal'
   import { folderPathsEqual } from '@/lib/folderOps'
   import { saveWarning } from '@/lib/settingsGuard'
+  import { changedSettingsFields } from '@/lib/settingsDirty'
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { setThemeMode, themeState, THEME_CATALOG, type ThemeMode } from '@/lib/theme.svelte'
   import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
@@ -98,26 +99,11 @@
     }
   }
 
-  /** Fields per category, for the dirty dot on the nav. */
-  const CATEGORY_FIELDS: Record<SettingsCategory, string[]> = {
-    account: ['name', 'email', 'username', 'password', 'authMode', 'microsoftClientId', 'imapHost', 'imapPort', 'imapSecurity', 'smtpHost', 'smtpPort', 'smtpSecurity'],
-    sync: ['imapFolder', 'imapFolders', 'syncLimit', 'autoSync'],
-    appearance: [],
-    security: ['remoteImagesMode', 'safeImageSenders'],
-    data: []
-  }
+  // Only backend-persisted fields can be dirty. Appearance settings
+  // (language/theme/density/display/reader) live in localStorage and
+  // apply instantly, so they never light a dot or enable Save.
   function categoryDirty(id: SettingsCategory): boolean {
-    if (id === 'security' && newSafeSender.trim()) return true
-    if (!baselineJson) return false
-    try {
-      const base = JSON.parse(baselineJson) as Record<string, unknown>
-      const now = JSON.parse(formJson()) as Record<string, unknown>
-      return CATEGORY_FIELDS[id].some(
-        (field) => JSON.stringify(base[field]) !== JSON.stringify(now[field])
-      )
-    } catch {
-      return false
-    }
+    return changedFields[id].length > 0
   }
 
   // Theme picker: every catalog theme plus 跟隨系統 (resolves to the
@@ -282,8 +268,20 @@
   function formJson(): string {
     return JSON.stringify({ ...form, password: form.password ? '•' : '' })
   }
-  const isDirty = $derived(
-    (baselineJson !== '' && formJson() !== baselineJson) || newSafeSender.trim() !== ''
+  const changedFields = $derived(
+    changedSettingsFields(baselineJson, formJson(), newSafeSender)
+  )
+  const unsavedCount = $derived(
+    Object.values(changedFields).reduce((sum, fields) => sum + fields.length, 0)
+  )
+  const isDirty = $derived(unsavedCount > 0)
+  // Footer buttons follow the category they belong to: testing the
+  // connection is an account action, syncing is a sync/account
+  // action. While one is running it stays visible on every category
+  // so its progress/result feedback is never hidden by a tab switch.
+  const showTestButton = $derived(activeCategory === 'account' || testing)
+  const showSyncButton = $derived(
+    activeCategory === 'account' || activeCategory === 'sync' || syncing
   )
 
   const SPECIAL_LABELS = $derived<Record<string, string>>({
@@ -966,8 +964,9 @@
     if (isDirty) {
       const ok = await confirmDialog({
         title: t('捨棄未儲存的變更'),
-        message: t('設定有未儲存的變更，確定要關閉並捨棄嗎？'),
+        message: t('設定有 {n} 項未儲存的變更，確定要關閉並捨棄嗎？', { n: unsavedCount }),
         confirmLabel: t('捨棄變更'),
+        cancelLabel: t('繼續編輯'),
         danger: true
       })
       if (!ok) return
@@ -1068,7 +1067,7 @@
           </button>
         {/each}
         {#if isDirty}
-          <p class="nav-dirty-note">{t('有未儲存變更，儲存會一次套用所有分類。')}</p>
+          <p class="nav-dirty-note">{t('有 {n} 項未儲存變更，儲存會一次套用所有分類。', { n: unsavedCount })}</p>
         {/if}
       </nav>
     <div
@@ -1556,11 +1555,11 @@
           <div class="card-head">
             <span class="card-icon forest"><Palette size={16} /></span>
             <div>
-              <h3>{t('外觀與閱讀')}</h3>
+              <h3>{t('外觀與閱讀')}<span class="instant-tag">{t('即時生效')}</span></h3>
               <p>{t('語言與主題立即套用並記在本機；頂欄的圖示也能快速切換主題。')}</p>
             </div>
           </div>
-          <p class="card-note language-note">{t('語言 / Language（立即套用並記在本機，其他分頁同步）：')}</p>
+          <p class="card-note language-note">{t('語言 / Language（立即套用並記在本機，其他分頁同步）：')}<span class="instant-tag">{t('即時生效')}</span></p>
           <div class="theme-row language-row" role="radiogroup" aria-label="語言 / Language">
             {#each LANGUAGE_OPTIONS as option (option.mode)}
               {@const Icon = option.icon}
@@ -1584,6 +1583,7 @@
               </button>
             {/each}
           </div>
+          <p class="card-note">{t('外觀主題')}<span class="instant-tag">{t('即時生效')}</span></p>
           <div class="theme-grid" role="radiogroup" aria-label={t('外觀主題')}>
             {#each THEME_OPTIONS as option (option.mode)}
               <button
@@ -1623,7 +1623,7 @@
           {#if themeState.mode === 'system'}
             <p class="card-note">{t('目前系統為{mode}模式，介面隨之顯示{theme}。', { mode: t(themeState.scheme === 'dark' ? '深色' : '淺色'), theme: t(themeState.scheme === 'dark' ? '深綠夜' : '暖紙淺色') })}</p>
           {/if}
-          <p class="card-note">{t('介面密度（立即套用並記在本機，其他分頁同步）：')}</p>
+          <p class="card-note">{t('介面密度（立即套用並記在本機，其他分頁同步）：')}<span class="instant-tag">{t('即時生效')}</span></p>
           <div class="theme-row" role="radiogroup" aria-label={t('介面密度')}>
             {#each DENSITY_OPTIONS as option (option.mode)}
               {@const Icon = option.icon}
@@ -1646,7 +1646,7 @@
               </button>
             {/each}
           </div>
-          <p class="card-note">{t('顯示方式（立即套用並記在本機，其他分頁同步）：')}</p>
+          <p class="card-note">{t('顯示方式（立即套用並記在本機，其他分頁同步）：')}<span class="instant-tag">{t('即時生效')}</span></p>
           <div class="theme-row" role="radiogroup" aria-label={t('顯示方式')}>
             {#each DISPLAY_MODE_OPTIONS as option (option.mode)}
               {@const Icon = option.icon}
@@ -1669,7 +1669,7 @@
               </button>
             {/each}
           </div>
-          <p class="card-note">{t('郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：')}</p>
+          <p class="card-note">{t('郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：')}<span class="instant-tag">{t('即時生效')}</span></p>
           <div class="theme-row" role="radiogroup" aria-label={t('郵件內文預設檢視')}>
             {#each READER_VIEW_OPTIONS as option (option.view)}
               {@const Icon = option.icon}
@@ -1904,7 +1904,11 @@
       {#if footerDisabledReason}
         <p id="settings-foot-reason" class="sr-only" role="status">{footerDisabledReason}</p>
       {/if}
+      {#if !isDirty}
+        <p id="settings-save-reason" class="sr-only" role="status">{t('沒有未儲存變更；即時生效的設定不需儲存')}</p>
+      {/if}
       <div class="foot-left">
+        {#if showSyncButton}
         <button
           type="button"
           class="btn btn-ember"
@@ -1921,6 +1925,8 @@
             {t('立即同步收信')}
           {/if}
         </button>
+        {/if}
+        {#if showTestButton}
         <button
           type="button"
           class="btn btn-outline"
@@ -1937,6 +1943,10 @@
             {t('測試連線')}
           {/if}
         </button>
+        {/if}
+        {#if activeCategory === 'appearance' || activeCategory === 'data'}
+          <p class="foot-instant-note">{t('此分類的變更即時生效，不需儲存')}</p>
+        {/if}
       </div>
       <div class="foot-right">
         <button type="button" class="btn btn-soft" onclick={requestClose} disabled={busy}>{t('關閉')}</button>
@@ -1944,16 +1954,16 @@
           type="button"
           class="btn btn-primary"
           onclick={() => void handleSave()}
-          disabled={loading || busy || microsoftWaiting || Boolean(loadError) || microsoft365Blocked}
-          title={footerDisabledReason || t('儲存帳號設定')}
-          aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
+          disabled={loading || busy || microsoftWaiting || Boolean(loadError) || microsoft365Blocked || !isDirty}
+          title={!isDirty ? t('沒有未儲存變更；即時生效的設定不需儲存') : footerDisabledReason || t('儲存帳號設定')}
+          aria-describedby={!isDirty ? 'settings-save-reason' : footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if saving}
             <RotateCw size={15} class="spinning" />
             {t('儲存中…')}
           {:else}
             <Save size={15} />
-            {t('儲存設定')}
+            {isDirty ? t('儲存設定（{n} 項未存）', { n: unsavedCount }) : t('儲存設定')}
           {/if}
         </button>
       </div>
@@ -2784,6 +2794,28 @@
     background: rgba(var(--rose-rgb), 0.1);
     border: 1px solid rgba(var(--rose-rgb), 0.2);
     vertical-align: 1px;
+  }
+
+  .instant-tag {
+    display: inline-block;
+    line-height: 1.4;
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--forest);
+    background: rgba(var(--forest-rgb, 30, 91, 72), 0.1);
+    border: 1px solid rgba(var(--forest-rgb, 30, 91, 72), 0.25);
+    vertical-align: 1px;
+    white-space: nowrap;
+  }
+
+  .foot-instant-note {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted, inherit);
   }
 
   .settings-foot {

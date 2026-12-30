@@ -92,14 +92,12 @@ export const enSettings: Record<string, string> = {
   '正在等待瀏覽器完成 Microsoft 登入。關閉設定不會取消瀏覽器那邊的授權，但這裡會停止等待；完成登入後重新開啟設定即可看到連結狀態。確定關閉？': 'Waiting for Microsoft sign-in to finish in the browser. Closing Settings will not cancel the authorization there, but this page will stop waiting; reopen Settings after signing in to see the connection status. Close anyway?',
   '關閉設定': 'Close Settings',
   '捨棄未儲存的變更': 'Discard unsaved changes',
-  '設定有未儲存的變更，確定要關閉並捨棄嗎？': 'You have unsaved changes. Close and discard them?',
   '捨棄變更': 'Discard changes',
   '帳號與 IMAP/SMTP 設定': 'Account and IMAP/SMTP settings',
   '帳號與郵件伺服器': 'Account & mail server',
   'IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼與授權只存在本機': 'IMAP mail as Markdown · Real SMTP sending · Passwords and tokens stay on this device',
   '設定分類': 'Settings categories',
   '有未儲存變更': 'Unsaved changes',
-  '有未儲存變更，儲存會一次套用所有分類。': 'Unsaved changes — saving applies all categories at once.',
   '正在載入帳號設定…': 'Loading account settings…',
   '無法載入設定': 'Could not load settings',
   'IMAP 收信': 'IMAP incoming',
@@ -243,5 +241,11 @@ export const enSettings: Record<string, string> = {
   '測試連線': 'Test connection',
   '儲存中…': 'Saving…',
   '儲存設定': 'Save settings',
-  '儲存帳號設定': 'Save account settings'
+  '儲存帳號設定': 'Save account settings',
+  '即時生效': 'Applies instantly',
+  '儲存設定（{n} 項未存）': 'Save settings ({n} unsaved)',
+  '沒有未儲存變更；即時生效的設定不需儲存': 'No unsaved changes; settings that apply instantly do not need saving',
+  '此分類的變更即時生效，不需儲存': 'Changes in this category apply instantly and do not need saving',
+  '設定有 {n} 項未儲存的變更，確定要關閉並捨棄嗎？': 'You have {n} unsaved changes. Close and discard them?',
+  '有 {n} 項未儲存變更，儲存會一次套用所有分類。': '{n} unsaved changes; saving applies every category at once.'
 }
