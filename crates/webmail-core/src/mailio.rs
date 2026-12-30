@@ -21,7 +21,7 @@ use mail_parser::{AddressList, MessageParser, PartKind};
 use pulldown_cmark::{html, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const IMAP_TIMEOUT_NOTE: &str = "請確認伺服器位址、連接埠、加密方式與帳號密碼（部分信箱需要「應用程式密碼」）";
 
@@ -2193,6 +2193,11 @@ pub struct ServerMoveItem {
     /// folder (wire name).
     pub target: String,
     pub target_folder: Option<String>,
+    /// Local view id the user is acting FROM, when known. The copy
+    /// in that view is the one that moves; copies in other folders
+    /// (self-sent mail also in Sent) stay put. `None` falls back to
+    /// the primary folder's copy.
+    pub source_folder: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2201,6 +2206,9 @@ pub struct ServerMoveOutcome {
     pub target: String,
     /// Source server folder the message was moved from.
     pub source_folder: String,
+    /// Local view the user acted from (effective source view), so
+    /// the local mirror knows which copy's view was consumed.
+    pub source_view: String,
     /// New location after the move (None for delete, or when the new UID
     /// could not be determined yet).
     pub new_location: Option<ImapLocation>,
@@ -2478,6 +2486,45 @@ enum MovePlan {
     Move,
 }
 
+/// Local view id one recorded location belongs to: discovered
+/// defs first, else the conventional-name guess, so source
+/// selection works before the first folder discovery too.
+fn location_view(loc_folder: &str, defs: &[ServerFolderDef]) -> String {
+    if let Some(def) = defs
+        .iter()
+        .find(|d| folder_names_equal(&d.name, loc_folder))
+    {
+        return def.local_id.clone();
+    }
+    local_folder_id(loc_folder, guess_special_use(loc_folder, None))
+}
+
+/// Which recorded copy a move/delete operates on: the copy in the
+/// view the user is acting from when the message lives there,
+/// else the primary folder's copy, else the first location.
+/// Choosing by primary alone was the self-sent delete bug: acting
+/// from the inbox moved the Sent copy to Deleted and left the
+/// INBOX copy behind.
+fn choose_source_location(
+    email: &Email,
+    defs: &[ServerFolderDef],
+    source_folder: Option<&str>,
+) -> Option<ImapLocation> {
+    let in_view = |view: &str| {
+        email
+            .imap_locations
+            .iter()
+            .find(|loc| location_view(&loc.folder, defs) == view)
+            .cloned()
+    };
+    source_folder
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(in_view)
+        .or_else(|| in_view(&email.folder))
+        .or_else(|| email.imap_locations.first().cloned())
+}
+
 fn plan_move(email: &Email, source: &ImapLocation, target_folder: &str) -> MovePlan {
     if folder_names_equal(&source.folder, target_folder) {
         return MovePlan::AlreadyThere(source.clone());
@@ -2516,23 +2563,19 @@ pub fn apply_server_moves(
     let mut outcomes = Vec::new();
     for item in items {
         let email = &item.email;
-        // Source: prefer the location matching the current local view.
-        let source = email
-            .imap_locations
-            .iter()
-            .find(|loc| {
-                defs.iter()
-                    .find(|d| folder_names_equal(&d.name, &loc.folder))
-                    .map(|d| d.local_id == email.folder)
-                    .unwrap_or(false)
-            })
-            .or_else(|| email.imap_locations.first())
-            .cloned();
+        // Source: the copy in the view the user is acting from
+        // (falling back to the primary folder's copy). Other copies
+        // of the same message stay where they are.
+        let source = choose_source_location(email, &defs, item.source_folder.as_deref());
         let Some(source) = source else {
             outcomes.push(ServerMoveOutcome {
                 email_id: email.id.clone(),
                 target: item.target.clone(),
                 source_folder: String::new(),
+                source_view: item
+                    .source_folder
+                    .clone()
+                    .unwrap_or_else(|| email.folder.clone()),
                 new_location: None,
                 target_max_uid_before: None,
                 error: Some("這封郵件沒有伺服器位置記錄".to_string()),
@@ -2594,6 +2637,10 @@ pub fn apply_server_moves(
                 email_id: email.id.clone(),
                 target: item.target.clone(),
                 source_folder: source.folder.clone(),
+                source_view: item
+                    .source_folder
+                    .clone()
+                    .unwrap_or_else(|| email.folder.clone()),
                 new_location,
                 target_max_uid_before,
                 error: None,
@@ -2602,6 +2649,10 @@ pub fn apply_server_moves(
                 email_id: email.id.clone(),
                 target: item.target.clone(),
                 source_folder: source.folder.clone(),
+                source_view: item
+                    .source_folder
+                    .clone()
+                    .unwrap_or_else(|| email.folder.clone()),
                 new_location: None,
                 target_max_uid_before: None,
                 error: Some(message),
@@ -4296,6 +4347,10 @@ fn build_smtp_message(
     let mut builder = Message::builder()
         .from(Mailbox::new(from_name, from_address))
         .subject(email.subject.clone());
+    // Stamp the Date from the prepared email so the server
+    // auto-saved Sent copy carries the same timestamp as the local
+    // Sent copy (dedup of a rewritten Message-ID compares them).
+    builder = builder.date(SystemTime::from(email.date));
 
     // Message-IDs come from untrusted mail (In-Reply-To); only emit
     // them when they are a single whitespace/control-free token.
@@ -5437,6 +5492,60 @@ JVBERi0xLjQ=\r\n\
             plan_move(&email, &loc("INBOX", 10), "inbox"),
             MovePlan::AlreadyThere(_)
         ));
+    }
+
+    #[test]
+    fn choose_source_location_follows_acted_from_view() {
+        // Self-sent mail: primary "sent", locations Sent + INBOX.
+        // Deleting from the inbox must pick the INBOX copy (the old
+        // primary-only choice moved Sent -> Deleted and left the
+        // INBOX copy visible); deleting from Sent picks Sent.
+        let loc = |folder: &str, uid: u32| ImapLocation {
+            folder: folder.into(),
+            uid: Some(uid),
+            uid_validity: Some(7),
+        };
+        let email = Email {
+            id: "m-self".into(), thread_id: "t-self".into(), folder: "sent".into(),
+            from: Contact::new("Me", "me@example.com"), from_all: vec![], reply_to: vec![],
+            to: vec![Contact::new("Me", "me@example.com")], cc: vec![], bcc: vec![],
+            subject: "self".into(), snippet: String::new(), date: Utc::now(),
+            date_suspect: false, read: true, starred: false, important: false,
+            labels: vec![], attachments: vec![], category: "primary".into(),
+            cover: None, message_id: Some("self@example.com".into()),
+            imap_uid: Some(20), uid_validity: Some(7),
+            imap_folder: Some("Sent".into()),
+            imap_locations: vec![loc("Sent", 20), loc("INBOX", 30)],
+            account_key: None, remote_deleted: false, raw_sha256: None,
+            raw_size: None, calendar: None, auth: None, body_md: "hi".into(),
+            has_html: false, body_loaded: true,
+        };
+        // No defs cached: conventional-name guessing still resolves.
+        let from_inbox = choose_source_location(&email, &[], Some("inbox")).unwrap();
+        assert_eq!((from_inbox.folder.as_str(), from_inbox.uid), ("INBOX", Some(30)));
+        let from_sent = choose_source_location(&email, &[], Some("sent")).unwrap();
+        assert_eq!((from_sent.folder.as_str(), from_sent.uid), ("Sent", Some(20)));
+        // No source view / view the mail does not live in: primary.
+        for source in [None, Some("archive"), Some("starred")] {
+            let chosen = choose_source_location(&email, &[], source).unwrap();
+            assert_eq!(chosen.folder, "Sent", "source {source:?} falls back to primary");
+        }
+        // Outlook-style names via discovered defs (Deleted = trash).
+        let def = |name: &str, local_id: &str| ServerFolderDef {
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            special_use: None,
+            special_use_from_attributes: false,
+            local_id: local_id.into(),
+            selectable: true,
+        };
+        let defs = vec![def("INBOX", "inbox"), def("Sent", "sent"), def("Deleted", "trash")];
+        let mut deleted = email.clone();
+        deleted.folder = "sent".into();
+        deleted.imap_locations = vec![loc("Sent", 20), loc("Deleted", 40)];
+        let from_trash = choose_source_location(&deleted, &defs, Some("trash")).unwrap();
+        assert_eq!((from_trash.folder.as_str(), from_trash.uid), ("Deleted", Some(40)));
     }
 
     #[test]

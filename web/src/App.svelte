@@ -782,6 +782,22 @@
     void loadBootstrap()
   }
 
+  /**
+   * The plain folder view being acted from, for move/delete
+   * source selection: only that copy moves when a message lives
+   * in several folders (self-sent mail in Sent + INBOX deleted
+   * from the inbox must not move its Sent copy). Cross-folder
+   * views (label/search/all/starred) have no single source copy,
+   * so they send none and the backend uses the primary folder.
+   * Search inside trash/junk stays scoped to that folder.
+   */
+  function actionSourceFolder(): string | undefined {
+    if (activeLabel) return undefined
+    if (debouncedQuery && activeFolder !== 'trash' && activeFolder !== 'junk') return undefined
+    if (activeFolder === 'all' || activeFolder === 'starred') return undefined
+    return activeFolder
+  }
+
   function currentParams() {
     // A search spans every visible folder; only explicit Trash/Junk views stay scoped.
     const folder =
@@ -1404,10 +1420,10 @@
         try {
           const result =
             group.folder === 'inbox'
-              ? await api.bulk(group.emailIds, 'inbox')
+              ? await api.bulk(group.emailIds, 'inbox', undefined, group.fromFolder)
               : group.folder.startsWith('imap:')
-                ? await api.moveToFolder(group.emailIds, group.folder.slice(5), group.folder)
-                : await api.moveToFolder(group.emailIds, null, group.folder)
+                ? await api.moveToFolder(group.emailIds, group.folder.slice(5), group.folder, group.fromFolder)
+                : await api.moveToFolder(group.emailIds, null, group.folder, group.fromFolder)
           restored += result.updated
           const errors = result.errors ?? []
           if (errors.length > 0) {
@@ -1554,7 +1570,7 @@
       ...baseSummaries,
       ...threads.filter((t): t is ThreadSummary => t !== null)
     ]
-    const groups = isUndoableBulk(action) ? undoGroups(ids, undoPool) : []
+    const groups = isUndoableBulk(action) ? undoGroups(ids, undoPool, action) : []
     const undoCovered = groups.reduce((sum, g) => sum + g.emailIds.length, 0)
     const undo =
       groups.length > 0 && undoCovered >= emailIds.length
@@ -1562,7 +1578,7 @@
         : undefined
     startBulkProgress(action, count, label ? labelName(label) : undefined)
     try {
-      const bulkResult = await api.bulk(emailIds, action, label)
+      const bulkResult = await api.bulk(emailIds, action, label, actionSourceFolder())
       const localErrors = bulkResult.errors ?? []
       const syncErrors = bulkResult.syncErrors ?? []
       const outcome = bulkOutcome(
@@ -1848,7 +1864,7 @@
       : null
     startBulkProgress('move', threadIds.length, targetLabel)
     try {
-      const result = await api.moveToFolder(emailIds, targetPath, targetLocalId)
+      const result = await api.moveToFolder(emailIds, targetPath, targetLocalId, actionSourceFolder())
       const errors = [...(result.errors ?? []), ...(result.syncErrors ?? [])]
       // Moving into trash legitimately skips mail already there.
       const outcome = bulkOutcome(
@@ -1863,7 +1879,7 @@
         // zero/partial move must not look like everything moved.
         await refreshAll({ closeIfMissing: false })
         reconcileSelectionSummaries()
-        const partialGroups = undoGroups(threadIds, summaries)
+        const partialGroups = undoGroups(threadIds, summaries, targetLocalId ?? undefined)
         const partialCovered = partialGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
         pushToast(
           outcome === 'failed'
@@ -1894,7 +1910,7 @@
           selectThread(neighbour)
         } else closeReader()
       }
-      const moveGroups = undoGroups(threadIds, summaries)
+      const moveGroups = undoGroups(threadIds, summaries, targetLocalId ?? undefined)
       const moveCovered = moveGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
       pushToast(
         t('已將 {n} 封郵件移至「{folder}」', { n: result.updated, folder: targetLabel }),

@@ -517,6 +517,12 @@ describe('undo groups', () => {
       { folder: 'imap:專案', emailIds: ['e3'] }
     ])
   })
+  it('records the folder undo must act from', () => {
+    const summaries = [thread({ id: 'a', latestFolder: 'inbox', emailIds: ['e1'] })]
+    expect(undoGroups(['a'], summaries, 'trash')).toEqual([
+      { folder: 'inbox', fromFolder: 'trash', emailIds: ['e1'] }
+    ])
+  })
   it('omits unknown threads so caller can refuse partial undo', () => {
     expect(undoGroups(['missing'], [])).toEqual([])
   })

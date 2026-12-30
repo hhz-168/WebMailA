@@ -514,21 +514,30 @@ export const api = {
   async moveToFolder(
     ids: string[],
     targetPath: string | null,
-    targetLocalId: string | null
+    targetLocalId: string | null,
+    sourceFolder?: string
   ): Promise<BulkResult> {
     return trBulkResult(
       await request<BulkResult>('/api/emails/move-to-folder', {
         method: 'POST',
-        body: JSON.stringify({ ids, targetPath, targetLocalId })
+        // sourceFolder: the view being acted from, so only that
+        // copy moves when a message lives in several folders
+        // (self-sent mail in Sent + INBOX).
+        body: JSON.stringify({ ids, targetPath, targetLocalId, sourceFolder: sourceFolder ?? null })
       })
     )
   },
 
-  async bulk(ids: string[], action: BulkAction, label?: string): Promise<BulkResult> {
+  async bulk(
+    ids: string[],
+    action: BulkAction,
+    label?: string,
+    sourceFolder?: string
+  ): Promise<BulkResult> {
     return trBulkResult(
       await request<BulkResult>('/api/emails/bulk', {
         method: 'POST',
-        body: JSON.stringify({ ids, action, label: label ?? null })
+        body: JSON.stringify({ ids, action, label: label ?? null, sourceFolder: sourceFolder ?? null })
       })
     )
   },

@@ -565,8 +565,16 @@ export function isUndoableBulk(action: BulkAction): boolean {
 }
 
 export interface UndoGroup {
-  /** Origin folder local id (latestFolder before the move). */
+  /** Origin folder local id (the view folder before the move). */
   folder: string
+  /**
+   * Folder the move put the mail INTO (archive/trash/junk or the
+   * move target). Undo acts from there: without it the backend
+   * would move the primary-folder copy instead of the copy that
+   * was just moved (self-sent mail deleted from the inbox would
+   * undo by moving its Sent copy).
+   */
+  fromFolder?: string
   emailIds: string[]
 }
 
@@ -579,7 +587,8 @@ export interface UndoGroup {
  */
 export function undoGroups(
   threadIds: string[],
-  summaries: ThreadSummary[]
+  summaries: ThreadSummary[],
+  fromFolder?: string
 ): UndoGroup[] {
   const byId = new Map(summaries.map((t) => [t.id, t]))
   const groups = new Map<string, string[]>()
@@ -598,5 +607,9 @@ export function undoGroups(
       groups.set(folder, list)
     })
   }
-  return [...groups.entries()].map(([folder, emailIds]) => ({ folder, emailIds }))
+  return [...groups.entries()].map(([folder, emailIds]) => ({
+    folder,
+    ...(fromFolder ? { fromFolder } : {}),
+    emailIds
+  }))
 }

@@ -906,6 +906,30 @@ fn location_matches_view(
     ) == view
 }
 
+/// The view a move/delete operates on for one message: the
+/// caller-supplied source view when this message actually lives
+/// there, otherwise its primary folder. Self-sent mail (Sent +
+/// INBOX locations, primary "sent") deleted from the inbox must
+/// move only its INBOX copy; deciding by primary alone moved the
+/// Sent copy to Deleted and left the INBOX copy behind.
+fn effective_source_view(
+    email: &webmail_core::model::Email,
+    source_folder: Option<&str>,
+    defs: &[webmail_core::model::ServerFolderDef],
+) -> String {
+    if let Some(source) = source_folder.map(str::trim).filter(|v| !v.is_empty()) {
+        if email.folder == source
+            || email
+                .imap_locations
+                .iter()
+                .any(|loc| location_matches_view(&loc.folder, source, defs))
+        {
+            return source.to_string();
+        }
+    }
+    email.folder.clone()
+}
+
 /// Run server moves for `ids` under the exclusive sync lock.
 ///
 /// Everything that could have changed while waiting for the lock is
@@ -921,6 +945,7 @@ async fn execute_server_moves(
     target: String,
     target_folder: Option<String>,
     delete_semantics: bool,
+    source_folder: Option<String>,
 ) -> Result<ServerMoveBatch, String> {
     let store = state.store.clone();
     let coordinator = state.sync.clone();
@@ -958,11 +983,16 @@ async fn execute_server_moves(
                     batch.errors.push(foreign_account_error(&email));
                     continue;
                 }
+                let source_view =
+                    effective_source_view(&email, source_folder.as_deref(), &defs);
                 // Delete outside trash/junk/drafts means "move to trash"
-                // (same semantics as the local bulk action).
+                // (same semantics as the local bulk action), judged by
+                // the view being acted from: permanent delete from the
+                // Deleted view removes every location even when the
+                // primary folder is still "sent".
                 let item_target = if delete_semantics
                     && target == "delete"
-                    && !matches!(email.folder.as_str(), "trash" | "junk" | "drafts")
+                    && !matches!(source_view.as_str(), "trash" | "junk" | "drafts")
                 {
                     "trash".to_string()
                 } else {
@@ -977,7 +1007,7 @@ async fn execute_server_moves(
                 // creating a duplicate in the target. Counting it as
                 // moved here was a fake success.
                 let already = item_target != "delete"
-                    && email.folder == item_target
+                    && source_view == item_target
                     && email
                         .imap_locations
                         .iter()
@@ -990,6 +1020,7 @@ async fn execute_server_moves(
                     email,
                     target: item_target,
                     target_folder: target_folder.clone(),
+                    source_folder: Some(source_view),
                 });
             }
             if !items.is_empty() {
@@ -1037,6 +1068,7 @@ fn apply_move_outcomes(
                 &outcome.target,
                 &outcome.source_folder,
                 outcome.new_location,
+                Some(&outcome.source_view),
             ) {
                 Ok(()) => {
                     result.updated += 1;
@@ -1095,6 +1127,7 @@ async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>)
             ids: allowed_ids,
             action: req.action.clone(),
             label: req.label.clone(),
+            source_folder: req.source_folder.clone(),
         };
         return match run_store_blocking(&state, move |store| store.bulk(bulk_req)).await {
             Ok(mut result) => {
@@ -1143,6 +1176,7 @@ async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>)
             target.to_string(),
             None,
             target == "delete",
+            req.source_folder.clone(),
         )
         .await
         {
@@ -1157,6 +1191,7 @@ async fn bulk(State(state): State<AppState>, ApiJson(req): ApiJson<BulkRequest>)
             ids: local_ids,
             action: req.action.clone(),
             label: req.label.clone(),
+            source_folder: req.source_folder.clone(),
         };
         match run_store_blocking(&state, move |store| store.bulk(bulk_req)).await {
             Ok(local) => {
@@ -2096,7 +2131,7 @@ async fn move_to_folder(
     // the source-view copy. The batch helper re-checks this on fresh
     // state inside the lock for mail that moves while waiting.
     let (already, synced): (Vec<_>, Vec<_>) = synced.into_iter().partition(|e| {
-        e.folder == target_local_id
+        effective_source_view(e, req.source_folder.as_deref(), &defs) == target_local_id
             && e.imap_locations
                 .iter()
                 .any(|loc| location_matches_view(&loc.folder, &target_local_id, &defs))
@@ -2119,6 +2154,7 @@ async fn move_to_folder(
                     ids,
                     action: action.to_string(),
                     label: None,
+                    source_folder: req.source_folder.clone(),
                 };
                 match run_store_blocking(&state, move |store| store.bulk(bulk_req)).await {
                     Ok(local_result) => result.updated += local_result.updated,
@@ -2171,6 +2207,7 @@ async fn move_to_folder(
             target_local_id.clone(),
             target_def.as_ref().map(|d| d.name.clone()),
             false,
+            req.source_folder.clone(),
         )
         .await
         {
@@ -4134,6 +4171,7 @@ mod tests {
             "inbox".to_string(),
             None,
             false,
+            None,
         )
         .await
         .err()

@@ -1092,6 +1092,12 @@ pub struct MoveToFolderRequest {
     pub target_path: Option<String>,
     #[serde(default)]
     pub target_local_id: Option<String>,
+    /// Local view id the user is acting FROM, when the move came
+    /// from a plain folder view. Only the copy in that view moves;
+    /// copies in other folders (self-sent mail also in Sent) stay.
+    /// `None` falls back to each message's primary folder.
+    #[serde(default)]
+    pub source_folder: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

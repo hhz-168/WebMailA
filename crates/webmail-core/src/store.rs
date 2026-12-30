@@ -220,13 +220,23 @@ pub struct BulkQueryRequest {
     pub action: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BulkRequest {
     pub ids: Vec<String>,
     pub action: String,
     #[serde(default)]
     pub label: Option<String>,
+    /// Local view id the user is acting FROM (e.g. "inbox" while
+    /// browsing the inbox), when the action came from a plain folder
+    /// view. One message can live in several server folders at once
+    /// (mail sent to oneself is in Sent AND INBOX): a move/delete
+    /// must only move the copy in the view being acted from, never
+    /// the primary-folder copy the user is not looking at. `None`
+    /// (search/label/starred views, API callers) falls back to the
+    /// message's primary folder.
+    #[serde(default)]
+    pub source_folder: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -490,6 +500,20 @@ fn link_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Content probe for recognising the server auto-saved twin of a
+/// locally finalized Sent message when the server rewrote the
+/// Message-ID (see `Store::local_sent_copy_matches`).
+struct SentCopyProbe<'a> {
+    from_email: &'a str,
+    to: &'a [Contact],
+    cc: &'a [Contact],
+    subject: &'a str,
+    date: DateTime<Utc>,
+    snippet: &'a str,
+    /// (name, size, mime)
+    attachments: Vec<(String, u64, String)>,
+}
+
 /// One queued flag write-back for a single message. Flags are wire names:
 /// `\\Seen`, `\\Flagged`, or keywords (`$WMA1-...`, `$label1`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -621,6 +645,130 @@ fn local_id_for_server_folder(defs: &[ServerFolderDef], server_folder: &str) -> 
         return def.local_id.clone();
     }
     local_folder_id(server_folder, None)
+}
+
+/// Local view ids of every recorded server location of a message.
+fn location_views(email: &Email, defs: &[ServerFolderDef]) -> Vec<String> {
+    let mut views: Vec<String> = Vec::new();
+    for loc in &email.imap_locations {
+        let view = local_id_for_server_folder(defs, &loc.folder);
+        if !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    views
+}
+
+/// The view a move/delete action operates on for one message: the
+/// caller-supplied source view when this message actually lives
+/// there, otherwise its primary folder (thread actions span
+/// messages that are not all in the browsed view; those keep the
+/// historical primary-folder behaviour).
+fn effective_source_view(
+    email: &Email,
+    source_folder: Option<&str>,
+    defs: &[ServerFolderDef],
+) -> String {
+    if let Some(source) = source_folder.map(str::trim).filter(|v| !v.is_empty()) {
+        if email.folder == source || location_views(email, defs).iter().any(|v| v == source) {
+            return source.to_string();
+        }
+    }
+    email.folder.clone()
+}
+
+/// Primary local folder after one location was moved to `target`.
+/// The primary must represent a view the message still lives in:
+/// deleting the INBOX copy of self-sent mail (locations Sent +
+/// Deleted afterwards) keeps primary "sent" instead of flipping to
+/// "trash", which would hide the surviving Sent copy from
+/// starred/label views and offer permanent delete for it. Only
+/// when no non-trash/junk location survives — or the target view
+/// has no recorded location yet to represent it (new UID unknown)
+/// — does the primary become the target.
+fn primary_after_move(
+    email: &Email,
+    target: &str,
+    defs: &[ServerFolderDef],
+    source_view: Option<&str>,
+) -> String {
+    let views = location_views(email, defs);
+    // A primary folder with no recorded location is a local-only
+    // copy view — the locally finalized Sent copy merged with the
+    // INBOX server copy on servers that do not auto-save Sent
+    // (locations [INBOX], primary "sent"). Moving the acted-from
+    // copy must not erase that view; only acting FROM it does.
+    let keep_local_primary = !matches!(email.folder.as_str(), "trash" | "junk" | "drafts")
+        && email.folder != target
+        && Some(email.folder.as_str()) != source_view
+        && !views.iter().any(|v| v == &email.folder);
+    if keep_local_primary {
+        return email.folder.clone();
+    }
+    if !matches!(target, "trash" | "junk") {
+        return target.to_string();
+    }
+    if !views.iter().any(|v| v == target) {
+        return target.to_string();
+    }
+    let surviving: Vec<&String> = views
+        .iter()
+        .filter(|v| !matches!(v.as_str(), "trash" | "junk"))
+        .collect();
+    if surviving.is_empty() {
+        target.to_string()
+    } else if surviving.iter().any(|v| *v == &email.folder) {
+        email.folder.clone()
+    } else {
+        surviving[0].clone()
+    }
+}
+
+/// Keep the legacy imap_uid/imap_folder mirror pointing at the
+/// primary folder's location (or the first surviving location),
+/// never at a copy that was just moved away.
+fn refresh_location_mirror(email: &mut Email, defs: &[ServerFolderDef]) {
+    let mirror = email
+        .imap_locations
+        .iter()
+        .find(|loc| local_id_for_server_folder(defs, &loc.folder) == email.folder)
+        .or_else(|| email.imap_locations.first())
+        .cloned();
+    match mirror {
+        Some(loc) => {
+            email.imap_uid = loc.uid;
+            email.uid_validity = loc.uid_validity;
+            email.imap_folder = Some(loc.folder);
+        }
+        None => {
+            email.imap_uid = None;
+            email.uid_validity = None;
+            email.imap_folder = None;
+        }
+    }
+}
+
+/// Server folder name for a standard local target view, from
+/// discovered defs when available (Outlook's trash is "Deleted",
+/// not "Trash"), else the conventional name. Used only to record
+/// a placeholder location for local-only moves; the next sync
+/// upserts the real UID for that folder.
+fn server_folder_name_for_view(defs: &[ServerFolderDef], view: &str) -> String {
+    if view == "inbox" {
+        return "INBOX".to_string();
+    }
+    if let Some(def) = defs.iter().find(|d| d.local_id == view) {
+        return def.name.clone();
+    }
+    match view {
+        "archive" => "Archive",
+        "trash" => "Trash",
+        "junk" => "Junk",
+        "sent" => "Sent",
+        "drafts" => "Drafts",
+        other => other.strip_prefix("imap:").unwrap_or(other),
+    }
+    .to_string()
 }
 
 fn preset_label_defs() -> Vec<LabelDef> {
@@ -1556,6 +1704,7 @@ impl Store {
             store.seed_initial()?;
             store.refresh_vault_health(0, false);
         }
+        store.heal_rewritten_sent_duplicates()?;
         // Staged compose uploads that were never sent/drafted would
         // otherwise accumulate forever. Only files older than 7 days
         // AND unreferenced by any mail (attachment id or inline
@@ -1710,6 +1859,189 @@ impl Store {
             );
         }
         result
+    }
+
+    /// Heal duplicates created before the rewritten-Message-ID
+    /// dedup existed: a locally finalized Sent copy plus its
+    /// server auto-saved twin (different Message-ID, locations in
+    /// Sent and possibly INBOX) sitting side by side in Sent, with
+    /// the INBOX location hidden behind the twin's Sent primary
+    /// folder. Merge the twin into the local copy (keeping the
+    /// original Markdown body, Bcc and thread; adopting the server
+    /// Message-ID, locations and raw hash), then remove the twin's
+    /// local record/files. Server mail is never touched.
+    /// Best-effort: a failure logs and leaves both copies as-is
+    /// rather than blocking startup.
+    fn heal_rewritten_sent_duplicates(&self) -> Result<(), StoreError> {
+        let account_email = self.settings.read().unwrap().email.clone();
+        if account_email.trim().is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.write().unwrap();
+        // Pair each local-only Sent copy with its closest synced
+        // twin; each twin is claimed once.
+        let mut used_server: HashSet<String> = HashSet::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for local in state.emails.iter().filter(|e| {
+            e.folder == "sent" && e.imap_locations.is_empty() && e.raw_sha256.is_none()
+        }) {
+            let best = state
+                .emails
+                .iter()
+                .filter(|server| {
+                    server.id != local.id
+                        && !server.imap_locations.is_empty()
+                        && !server.remote_deleted
+                        && !used_server.contains(&server.id)
+                })
+                .filter(|server| {
+                    let probe = Self::sent_copy_probe(
+                        &server.from.email,
+                        &server.to,
+                        &server.cc,
+                        &server.subject,
+                        server.date,
+                        &server.snippet,
+                        server
+                            .attachments
+                            .iter()
+                            .map(|a| (a.name.clone(), a.size, a.mime.clone()))
+                            .collect(),
+                    );
+                    Self::local_sent_copy_matches(local, &probe, &account_email, true)
+                })
+                .min_by_key(|server| (server.date - local.date).num_seconds().abs());
+            if let Some(server) = best {
+                used_server.insert(server.id.clone());
+                pairs.push((local.id.clone(), server.id.clone()));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let snapshot = state.clone();
+        let mut removed: Vec<Email> = Vec::new();
+        let result = (|| -> Result<(), StoreError> {
+            for (local_id, server_id) in &pairs {
+                let Some(server) = state.emails.iter().find(|e| &e.id == server_id).cloned()
+                else {
+                    continue;
+                };
+                let Some(local_snapshot) =
+                    state.emails.iter().find(|e| &e.id == local_id).cloned()
+                else {
+                    continue;
+                };
+                // Copy files the local copy lacks (extra .eml/.ics
+                // part, HTML sidecar) before removing the twin.
+                let mut extra_atts: Vec<Attachment> = Vec::new();
+                for att in &server.attachments {
+                    let present = local_snapshot
+                        .attachments
+                        .iter()
+                        .any(|a| a.name == att.name && a.size == att.size);
+                    if present {
+                        continue;
+                    }
+                    let src = self.attachment_path(&server, att);
+                    let dst = self.attachment_path(&local_snapshot, att);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&src, &dst)?;
+                    extra_atts.push(att.clone());
+                }
+                let server_html = self.html_path(&server.id);
+                let local_html = self.html_path(&local_snapshot.id);
+                if server_html.exists() && !local_html.exists() {
+                    if let Some(parent) = local_html.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&server_html, &local_html)?;
+                }
+                let local_thread = local_snapshot.thread_id.clone();
+                let server_thread = server.thread_id.clone();
+                let mut thread_changed: Vec<Email> = Vec::new();
+                for email in state.emails.iter_mut() {
+                    if email.id == *local_id {
+                        if server.message_id.is_some() {
+                            email.message_id = server.message_id.clone();
+                        }
+                        email.imap_locations = server.imap_locations.clone();
+                        email.imap_uid = server.imap_uid;
+                        email.uid_validity = server.uid_validity;
+                        email.imap_folder = server.imap_folder.clone();
+                        email.raw_sha256 = server.raw_sha256.clone();
+                        email.raw_size = server.raw_size;
+                        if email.account_key.is_none() {
+                            email.account_key = server.account_key.clone();
+                        }
+                        email.read = email.read && server.read;
+                        email.starred = email.starred || server.starred;
+                        email.important = email.important || server.important;
+                        for label in &server.labels {
+                            if !email.labels.contains(label) {
+                                email.labels.push(label.clone());
+                            }
+                        }
+                        if email.bcc.is_empty() {
+                            email.bcc = server.bcc.clone();
+                        }
+                        if email.reply_to.is_empty() {
+                            email.reply_to = server.reply_to.clone();
+                        }
+                        if email.from_all.len() < server.from_all.len() {
+                            email.from_all = server.from_all.clone();
+                        }
+                        if email.calendar.is_none() {
+                            email.calendar = server.calendar.clone();
+                        }
+                        if email.auth.is_none() {
+                            email.auth = server.auth.clone();
+                        }
+                        email.has_html = email.has_html || server.has_html || local_html.exists();
+                        email.attachments.extend(extra_atts.iter().cloned());
+                    } else if email.id != *server_id && email.thread_id == server_thread {
+                        // Replies that threaded onto the twin join
+                        // the surviving copy's conversation.
+                        email.thread_id = local_thread.clone();
+                        thread_changed.push(email.clone());
+                    }
+                }
+                for op in state.pending_flag_ops.iter_mut() {
+                    if &op.email_id == server_id {
+                        op.email_id = local_id.clone();
+                    }
+                }
+                state.emails.retain(|e| &e.id != server_id);
+                removed.push(server);
+                if let Some(local) = state.emails.iter().find(|e| &e.id == local_id).cloned() {
+                    self.write_md(&local)?;
+                }
+                for email in &thread_changed {
+                    self.write_md(email)?;
+                }
+            }
+            self.persist_locked(&state)
+        })();
+        match result {
+            Ok(()) => {
+                let count = removed.len();
+                drop(state);
+                for email in &removed {
+                    self.remove_email_files(email);
+                }
+                eprintln!(
+                    "[webmaila] 已合併 {count} 封伺服器改寫 Message-ID 造成的已寄出重複副本（伺服器郵件未動）"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                *state = snapshot;
+                eprintln!("[webmaila] 合併已寄出重複副本失敗，保留原狀：{err}");
+                Ok(())
+            }
+        }
     }
 
     fn label_info(state: &PersistedState, def: &LabelDef) -> LabelInfo {
@@ -2843,6 +3175,73 @@ impl Store {
         Ok(())
     }
 
+    /// Set the primary folder (refreshing the location mirror to
+    /// match) and rewrite the `.md` there, removing the old file.
+    fn set_primary_and_write(
+        &self,
+        email: &mut Email,
+        primary: &str,
+        defs: &[ServerFolderDef],
+    ) -> Result<(), StoreError> {
+        // Load the body from the OLD path before the folder changes.
+        self.load_body(email)?;
+        let old_path = self.md_path(email);
+        email.folder = primary.to_string();
+        refresh_location_mirror(email, defs);
+        self.write_md(email)?;
+        let new_path = self.md_path(email);
+        if old_path != new_path && old_path.exists() {
+            let _ = fs::remove_file(old_path);
+        }
+        strip_body(email);
+        Ok(())
+    }
+
+    /// Move ONE copy of a message to `target`: the copy in the view
+    /// the user is acting from (`source_folder`), leaving copies in
+    /// other server folders untouched. Self-sent mail deleted from
+    /// the inbox loses only its INBOX location and gains a Deleted
+    /// one; the Sent copy stays in Sent. Local-only mail (no server
+    /// locations) just changes its primary folder. Idempotent when
+    /// the source copy already lives in the target.
+    fn move_email_from_view(
+        &self,
+        email: &mut Email,
+        target: &str,
+        source_folder: Option<&str>,
+        defs: &[ServerFolderDef],
+    ) -> Result<(), StoreError> {
+        if email.imap_locations.is_empty() {
+            if email.folder != target {
+                self.move_email(email, target)?;
+            }
+            return Ok(());
+        }
+        let source_view = effective_source_view(email, source_folder, defs);
+        if source_view == target
+            && location_views(email, defs).iter().any(|v| v == target)
+        {
+            return Ok(());
+        }
+        // Drop only the source view's location (the first match;
+        // duplicate locations mapping to one view are reconciled by
+        // sync, and the server path likewise moves one copy).
+        if let Some(pos) = email
+            .imap_locations
+            .iter()
+            .position(|loc| local_id_for_server_folder(defs, &loc.folder) == source_view)
+        {
+            email.imap_locations.remove(pos);
+        }
+        if !location_views(email, defs).iter().any(|v| v == target) {
+            let folder = server_folder_name_for_view(defs, target);
+            upsert_location(email, &folder, None, None);
+        }
+        email.remote_deleted = false;
+        let primary = primary_after_move(email, target, defs, Some(&source_view));
+        self.set_primary_and_write(email, &primary, defs)
+    }
+
     // ------------------------------------------------------------------
     // Bootstrap & catalog
     // ------------------------------------------------------------------
@@ -2884,13 +3283,20 @@ impl Store {
                 )
             }
         }
-        let mut folder_counts: HashMap<&str, ThreadCounts> = HashMap::new();
+        let mut folder_counts: HashMap<String, ThreadCounts> = HashMap::new();
         let mut starred_counts = ThreadCounts::default();
         let mut label_counts: HashMap<&str, ThreadCounts> = HashMap::new();
         let mut contact_counts: HashMap<String, (usize, Contact)> = HashMap::new();
         for email in emails {
-            folder_counts.entry(email.folder.as_str()).or_default().add(email);
-            let visible = email.folder != "trash" && email.folder != "junk";
+            for view in email_view_folders(email, &state.server_folders) {
+                folder_counts.entry(view).or_default().add(email);
+            }
+            // Visible outside trash/junk when ANY copy lives outside
+            // them: self-sent mail whose INBOX copy was deleted still
+            // lives in Sent and keeps its star/labels there.
+            let visible = email_view_folders(email, &state.server_folders)
+                .iter()
+                .any(|v| v != "trash" && v != "junk");
             if visible {
                 if email.starred {
                     starred_counts.add(email);
@@ -3108,6 +3514,7 @@ impl Store {
         &self,
         emails: &[Email],
         defs: &[LabelDef],
+        server_defs: &[ServerFolderDef],
         folder: &str,
         label_filter: Option<&str>,
         category_filter: Option<&str>,
@@ -3132,7 +3539,7 @@ impl Store {
         {
             let cache = self.body_cache.read().unwrap();
             for (pos, email) in emails.iter().enumerate() {
-                if !email_prefilter_matches(email, defs, folder, label_filter, category_filter, view, search) {
+                if !email_prefilter_matches(email, defs, server_defs, folder, label_filter, category_filter, view, search) {
                     continue;
                 }
                 let remaining: Vec<String> = search
@@ -3333,7 +3740,7 @@ impl Store {
     /// Group matching messages by thread (or, in single-message mode,
     /// one group per message) and sort the groups. Only lightweight
     /// sort keys are computed here; full summaries are built per page slice.
-    fn sorted_groups<'a>(&self, emails: &'a [Email], defs: &[LabelDef], query: &ThreadQuery) -> Vec<ThreadGroup<'a>> {
+    fn sorted_groups<'a>(&self, emails: &'a [Email], defs: &[LabelDef], server_defs: &[ServerFolderDef], query: &ThreadQuery) -> Vec<ThreadGroup<'a>> {
         let single = query.single_mode();
         let folder = query.folder.as_deref().unwrap_or("inbox");
         let label_filter = query.label.as_deref().filter(|s| !s.is_empty());
@@ -3351,14 +3758,14 @@ impl Store {
         }
 
         let (body_hits, loaded_bodies) =
-            self.body_search_hits(emails, defs, folder, label_filter, category_filter, view, &search);
+            self.body_search_hits(emails, defs, server_defs, folder, label_filter, category_filter, view, &search);
         // Group key: the thread id in conversation mode, the message's
         // own id in single mode — every other rule (folder/label/view/
         // search matching, sort keys, cursor) is shared, so the two
         // modes can never disagree about which mail matches.
         let mut groups: HashMap<&str, Vec<(usize, &Email)>> = HashMap::with_capacity(emails.len());
         for (pos, email) in emails.iter().enumerate() {
-            if !email_matches_query(email, defs, folder, label_filter, category_filter, view, &search, body_hits.contains(&pos)) {
+            if !email_matches_query(email, defs, server_defs, folder, label_filter, category_filter, view, &search, body_hits.contains(&pos)) {
                 continue;
             }
             let group_id = if single { email.id.as_str() } else { email.thread_id.as_str() };
@@ -3429,7 +3836,14 @@ impl Store {
         out
     }
 
-    fn summarize(&self, group: &ThreadGroup, defs: &[LabelDef], own_lower: &str) -> ThreadSummary {
+    fn summarize(
+        &self,
+        group: &ThreadGroup,
+        defs: &[LabelDef],
+        server_defs: &[ServerFolderDef],
+        view_folder: Option<&str>,
+        own_lower: &str,
+    ) -> ThreadSummary {
         let matching = &group.matching;
         let display = group.display;
         let unread_count = matching.iter().filter(|e| !e.read).count();
@@ -3489,19 +3903,44 @@ impl Store {
         let mut email_ids: Vec<String> = matching.iter().map(|e| e.id.clone()).collect();
         email_ids.sort();
         email_ids.dedup();
-        let folder_by_id: std::collections::HashMap<&str, &str> =
-            matching.iter().map(|e| (e.id.as_str(), e.folder.as_str())).collect();
+        // Folder as seen from the browsed view: self-sent mail
+        // listed in the inbox reports "inbox" (not its Sent
+        // primary), so toolbar capabilities, quick actions and undo
+        // origins all describe the copy the user is looking at.
+        // Cross-folder views (all/starred/search/label) keep the
+        // primary folder.
+        let effective_folder = |email: &Email| -> String {
+            match view_folder {
+                Some(view)
+                    if !matches!(view, "all" | "starred")
+                        && folder_matches(email, server_defs, view) =>
+                {
+                    view.to_string()
+                }
+                _ => email.folder.clone(),
+            }
+        };
+        let folder_by_id: std::collections::HashMap<&str, String> = matching
+            .iter()
+            .map(|e| (e.id.as_str(), effective_folder(e)))
+            .collect();
         let email_folders: Vec<String> = email_ids
             .iter()
-            .map(|id| folder_by_id.get(id.as_str()).copied().unwrap_or("inbox").to_string())
+            .map(|id| {
+                folder_by_id
+                    .get(id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| "inbox".to_string())
+            })
             .collect();
+        let latest_folder = effective_folder(display);
         ThreadSummary {
             id: group.thread_id.to_string(),
             thread_id: display.thread_id.clone(),
             subject,
             latest_date: group.latest_date,
             latest_email_id: display.id.clone(),
-            latest_folder: display.folder.clone(),
+            latest_folder,
             from: display.from.clone(),
             to: display.to.clone(),
             participants,
@@ -3518,7 +3957,7 @@ impl Store {
             category: display.category.clone(),
             email_ids,
             email_folders,
-            draft: display.folder == "drafts",
+            draft: effective_folder(display) == "drafts",
             unread: group.unread,
             search_match_counts: group.search_match_counts,
         }
@@ -3529,9 +3968,17 @@ impl Store {
     pub fn list_threads(&self, query: &ThreadQuery) -> Vec<ThreadSummary> {
         let own_lower = self.own_email_lower();
         let state = self.state.read().unwrap();
-        self.sorted_groups(&state.emails, label_defs(&state), query)
+        self.sorted_groups(&state.emails, label_defs(&state), &state.server_folders, query)
             .iter()
-            .map(|g| self.summarize(g, label_defs(&state), &own_lower))
+            .map(|g| {
+                self.summarize(
+                    g,
+                    label_defs(&state),
+                    &state.server_folders,
+                    query.folder.as_deref(),
+                    &own_lower,
+                )
+            })
             .collect()
     }
 
@@ -3601,7 +4048,7 @@ impl Store {
                         .map(|(pos, email)| (email.id.as_str(), pos))
                         .collect();
                     let groups: Vec<CachedGroup> = self
-                        .sorted_groups(&state.emails, label_defs(&state), query)
+                        .sorted_groups(&state.emails, label_defs(&state), &state.server_folders, query)
                         .into_iter()
                         .map(|group| CachedGroup {
                             key: group.key.clone(),
@@ -3680,7 +4127,7 @@ impl Store {
                     key: cached.key.clone(),
                     search_match_counts: cached.search_match_counts,
                 };
-                self.summarize(&group, defs, &own_lower)
+                self.summarize(&group, defs, &state.server_folders, query.folder.as_deref(), &own_lower)
             })
             .collect();
         Ok(ThreadPage { threads: page, total, next_cursor, has_more })
@@ -3721,11 +4168,11 @@ impl Store {
         let (ids, foreign_count): (Vec<String>, usize) = {
             let state = self.state.read().unwrap();
             let (body_hits, _) =
-                self.body_search_hits(&state.emails, label_defs(&state), folder, label_filter, category_filter, view, &search);
+                self.body_search_hits(&state.emails, label_defs(&state), &state.server_folders, folder, label_filter, category_filter, view, &search);
             let mut ids = Vec::new();
             let mut foreign = 0usize;
             for (pos, email) in state.emails.iter().enumerate().filter(|(pos, e)| {
-                email_matches_query(e, label_defs(&state), folder, label_filter, category_filter, view, &search, body_hits.contains(pos))
+                email_matches_query(e, label_defs(&state), &state.server_folders, folder, label_filter, category_filter, view, &search, body_hits.contains(pos))
             }) {
                 let _ = pos;
                 if email.belongs_to_other_account(&current_key) {
@@ -3736,7 +4183,7 @@ impl Store {
             }
             (ids, foreign)
         };
-        let mut result = self.bulk(BulkRequest { ids, action: req.action, label: None })?;
+        let mut result = self.bulk(BulkRequest { ids, action: req.action, label: None, source_folder: query.folder.clone() })?;
         if foreign_count > 0 {
             result.errors.push(format!(
                 "有 {foreign_count} 封郵件未變更：此信屬於其他帳號（切換帳號前的郵件），未變更；切回原帳號後再操作"
@@ -4122,6 +4569,8 @@ impl Store {
             }
         }
         let label_known = label_def.is_some();
+        let server_defs = state.server_folders.clone();
+        let source_folder = req.source_folder.as_deref();
         // Ids that do not exist are reported (errors, `not_found:` prefix)
         // instead of silently vanishing from the result.
         let known_ids: HashSet<&str> = state.emails.iter().map(|e| e.id.as_str()).collect();
@@ -4230,37 +4679,37 @@ impl Store {
                     }
                 }
                 "archive" => {
-                    if email.folder != "archive" {
-                        self.move_email(email, "archive")?;
-                    }
+                    self.move_email_from_view(email, "archive", source_folder, &server_defs)?;
                     // Already-in-target is idempotent success, matching
                     // the server-move path; undo accounting relies on it.
                     updated += 1;
                 }
                 "trash" => {
-                    if email.folder != "trash" {
-                        self.move_email(email, "trash")?;
-                    }
+                    self.move_email_from_view(email, "trash", source_folder, &server_defs)?;
                     // Already-in-target is idempotent success, matching
                     // the server-move path; undo accounting relies on it.
                     updated += 1;
                 }
                 "junk" => {
-                    if email.folder != "junk" {
-                        self.move_email(email, "junk")?;
-                    }
+                    self.move_email_from_view(email, "junk", source_folder, &server_defs)?;
                     // Already-in-target is idempotent success, matching
                     // the server-move path; undo accounting relies on it.
                     updated += 1;
                 }
                 "inbox" | "restore" => {
-                    if email.folder != "inbox" {
-                        self.move_email(email, "inbox")?;
-                    }
+                    self.move_email_from_view(email, "inbox", source_folder, &server_defs)?;
                     updated += 1;
                 }
                 "delete" => {
-                    if matches!(email.folder.as_str(), "drafts" | "trash" | "junk") {
+                    // Permanent only from the trash/junk/drafts view
+                    // being acted from (or the primary folder when no
+                    // source view was given): self-sent mail deleted
+                    // from the inbox moves only its INBOX copy to
+                    // Deleted, and the same mail permanently deleted
+                    // from the Deleted view removes every location.
+                    let source_view =
+                        effective_source_view(email, source_folder, &server_defs);
+                    if matches!(source_view.as_str(), "drafts" | "trash" | "junk") {
                         // Files are removed only after the index persist
                         // below succeeds; deleting files first would lose
                         // mail if the persist then failed.
@@ -4268,7 +4717,7 @@ impl Store {
                         deleted.push(email.id.clone());
                         updated += 1;
                     } else {
-                        self.move_email(email, "trash")?;
+                        self.move_email_from_view(email, "trash", source_folder, &server_defs)?;
                         updated += 1;
                     }
                 }
@@ -5417,8 +5866,10 @@ impl Store {
         target_local_folder: &str,
         source_server_folder: &str,
         new_location: Option<ImapLocation>,
+        source_view: Option<&str>,
     ) -> Result<(), StoreError> {
         let mut state = self.state.write().unwrap();
+        let defs = state.server_folders.clone();
         let email = state
             .emails
             .iter_mut()
@@ -5428,13 +5879,14 @@ impl Store {
             .imap_locations
             .retain(|loc| !folder_names_equal(&loc.folder, source_server_folder));
         if let Some(loc) = new_location {
-            email.imap_uid = loc.uid;
-            email.uid_validity = loc.uid_validity;
-            email.imap_folder = Some(loc.folder.clone());
             upsert_location(email, &loc.folder.clone(), loc.uid, loc.uid_validity);
         }
         email.remote_deleted = false;
-        self.move_email(email, target_local_folder)?;
+        // Only the source copy moved: copies in other folders stay,
+        // and the primary folder follows the surviving copy when
+        // the target is trash/junk (see primary_after_move).
+        let primary = primary_after_move(email, target_local_folder, &defs, source_view);
+        self.set_primary_and_write(email, &primary, &defs)?;
         self.persist_locked(&state)?;
         Ok(())
     }
@@ -6040,6 +6492,125 @@ impl Store {
         })
     }
 
+
+    /// Probe describing a server copy that may be the auto-saved twin
+    /// of a locally finalized Sent message.
+    fn sent_copy_probe<'a>(
+        from_email: &'a str,
+        to: &'a [Contact],
+        cc: &'a [Contact],
+        subject: &'a str,
+        date: DateTime<Utc>,
+        snippet: &'a str,
+        attachments: Vec<(String, u64, String)>,
+    ) -> SentCopyProbe<'a> {
+        SentCopyProbe { from_email, to, cc, subject, date, snippet, attachments }
+    }
+
+    /// Some SMTP servers (Outlook.com / Microsoft 365) rewrite the
+    /// Message-ID on submission and auto-save the message to Sent, so
+    /// the synced Sent/INBOX copies never match the locally finalized
+    /// Sent copy by Message-ID and dedup kept both. Recognise that
+    /// twin by content instead: same sender (the account itself),
+    /// recipients, subject, snippet, attachment names+sizes, and a
+    /// Date within 15 minutes of the local send time (the server
+    /// Date is stamped seconds after prepare; the window only
+    /// absorbs auth/clock slack). Anything less exact stays a
+    /// separate message.
+    fn local_sent_copy_matches(
+        local: &Email,
+        probe: &SentCopyProbe,
+        account_email: &str,
+        require_local_only: bool,
+    ) -> bool {
+        if local.folder != "sent" || local.remote_deleted {
+            return false;
+        }
+        if require_local_only
+            && (!local.imap_locations.is_empty() || local.raw_sha256.is_some())
+        {
+            return false;
+        }
+        let account = account_email.trim();
+        if account.is_empty()
+            || !probe.from_email.eq_ignore_ascii_case(account)
+            || !local.from.email.eq_ignore_ascii_case(probe.from_email)
+        {
+            return false;
+        }
+        let subject_matches = local.subject == probe.subject
+            || (local.subject == "（無主旨）" && probe.subject.trim().is_empty());
+        if !subject_matches || local.snippet != probe.snippet {
+            return false;
+        }
+        if (local.date - probe.date).num_seconds().abs() > 15 * 60 {
+            return false;
+        }
+        let email_set = |contacts: &[Contact]| -> HashSet<String> {
+            contacts
+                .iter()
+                .map(|c| c.email.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect()
+        };
+        if email_set(&local.to) != email_set(probe.to)
+            || email_set(&local.cc) != email_set(probe.cc)
+        {
+            return false;
+        }
+        let mut local_atts: Vec<(String, u64)> = local
+            .attachments
+            .iter()
+            .map(|a| (a.name.clone(), a.size))
+            .collect();
+        local_atts.sort();
+        let mut probe_atts: Vec<(String, u64)> = probe
+            .attachments
+            .iter()
+            .map(|(name, size, _)| (name.clone(), *size))
+            .collect();
+        probe_atts.sort();
+        if local_atts == probe_atts {
+            return true;
+        }
+        // Forward-original adds the .eml and RSVP adds the .ics at
+        // SMTP time only; the local Sent copy never listed them.
+        // Allow exactly one such extra server-side part.
+        if probe_atts.len() == local_atts.len() + 1 {
+            if let Some(extra) = probe.attachments.iter().find(|(name, size, mime)| {
+                (mime.eq_ignore_ascii_case("message/rfc822")
+                    || mime.to_ascii_lowercase().starts_with("text/calendar")
+                    || name.to_ascii_lowercase().ends_with(".eml")
+                    || name.to_ascii_lowercase().ends_with(".ics"))
+                    && !local_atts.contains(&(name.clone(), *size))
+            }) {
+                let mut trimmed = probe_atts.clone();
+                if let Some(pos) = trimmed.iter().position(|a| a == &(extra.0.clone(), extra.1)) {
+                    trimmed.remove(pos);
+                    return trimmed == local_atts;
+                }
+            }
+        }
+        false
+    }
+
+    /// Closest-date local-only Sent copy matching `probe`, if any.
+    /// Two identical sends inside the window each claim one local
+    /// copy (the first merge records locations, so it no longer
+    /// qualifies), keeping the count right.
+    fn find_local_sent_copy(
+        emails: &[Email],
+        probe: &SentCopyProbe,
+        account_email: &str,
+    ) -> Option<usize> {
+        emails
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| Self::local_sent_copy_matches(e, probe, account_email, true))
+            .min_by_key(|(_, e)| (e.date - probe.date).num_seconds().abs())
+            .map(|(pos, _)| pos)
+    }
+
     /// Merge messages fetched from IMAP into the Markdown vault. Messages are deduplicated
     /// by Message-ID (or content hash) and grouped into threads by References / subject.
     pub fn import_incoming(&self, messages: Vec<IncomingMessage>) -> Result<ImportReport, StoreError> {
@@ -6080,21 +6651,70 @@ impl Store {
                 })
                 .map(|(pos, _)| pos)
                 .collect();
-            let merge_pos = candidates.iter().copied().find(|&pos| {
-                let existing = &state.emails[pos];
-                existing.id == split_id
-                    || msg.message_id.is_none()
-                    || match &existing.raw_sha256 {
-                        // Same raw bytes: same message in another folder.
-                        Some(hash) => {
-                            hash.eq_ignore_ascii_case(&msg.raw_sha256)
-                                || self.same_content_fingerprint(existing, &msg)
+            let probe_snippet = if msg.body_md.trim().is_empty() {
+                "（無內文）".to_string()
+            } else {
+                make_snippet(msg.body_md.trim())
+            };
+            let probe = Self::sent_copy_probe(
+                &msg.from.email,
+                &msg.to,
+                &msg.cc,
+                &msg.subject,
+                msg.date,
+                &probe_snippet,
+                msg.attachments
+                    .iter()
+                    .map(|a| (a.name.clone(), a.bytes.len() as u64, a.mime.clone()))
+                    .collect(),
+            );
+            // Our own Sent copy (local-only first) whose server twin
+            // this is: merge even though the Sent/INBOX raw bytes,
+            // converted body and exact Date differ from the local
+            // Markdown original — the strict fingerprint below
+            // would split the INBOX copy into a duplicate.
+            let twin_pos = [true, false].iter().find_map(|&local_only| {
+                candidates.iter().copied().find(|&pos| {
+                    Self::local_sent_copy_matches(
+                        &state.emails[pos],
+                        &probe,
+                        &account_email,
+                        local_only,
+                    )
+                })
+            });
+            let merge_pos = twin_pos.or_else(|| {
+                candidates.iter().copied().find(|&pos| {
+                    let existing = &state.emails[pos];
+                    existing.id == split_id
+                        || msg.message_id.is_none()
+                        || match &existing.raw_sha256 {
+                            // Same raw bytes: same message in another folder.
+                            Some(hash) => {
+                                hash.eq_ignore_ascii_case(&msg.raw_sha256)
+                                    || self.same_content_fingerprint(existing, &msg)
+                            }
+                            // Legacy mail without a raw hash: merge
+                            // conservatively instead of splitting a real
+                            // message in two on suspicion.
+                            None => true,
                         }
-                        // Legacy mail without a raw hash: merge
-                        // conservatively instead of splitting a real
-                        // message in two on suspicion.
-                        None => true,
-                    }
+                })
+            });
+            // Server rewrote the Message-ID (Outlook submission):
+            // no MID candidate exists, but this may be the
+            // auto-saved twin of our own locally finalized Sent
+            // copy. Merge into that copy instead of duplicating it
+            // in Sent (and hiding the INBOX location behind the
+            // Sent primary folder).
+            let merge_pos = merge_pos.or_else(|| {
+                if msg.local_only || !candidates.is_empty() {
+                    return None;
+                }
+                Self::find_local_sent_copy(&state.emails, &probe, &account_email)
+            });
+            let merge_is_sent_twin = merge_pos.is_some_and(|pos| {
+                Self::local_sent_copy_matches(&state.emails[pos], &probe, &account_email, false)
             });
             let id = match merge_pos {
                 Some(pos) => state.emails[pos].id.clone(),
@@ -6114,8 +6734,36 @@ impl Store {
                 // others (same message in several folders = one local copy).
                 // Read/starred are NOT overwritten: they are import-time
                 // state, and another folder's copy must not flip them.
+                let was_local_only_sent = existing.folder == "sent"
+                    && existing.imap_locations.is_empty()
+                    && existing.raw_sha256.is_none();
                 let before_locations = existing.imap_locations.clone();
                 upsert_location(existing, &msg.folder, msg.imap_uid, msg.uid_validity);
+                if was_local_only_sent {
+                    // Adopt the server Message-ID (the server may
+                    // have rewritten ours on submission) so the
+                    // other folder's copy dedupes by MID from now
+                    // on, and replies thread onto this copy.
+                    if let Some(mid) = &msg.message_id {
+                        if existing.message_id.as_deref() != Some(mid.as_str()) {
+                            existing.message_id = Some(mid.clone());
+                            touched = true;
+                        }
+                    }
+                    // Self-sent mail arriving in INBOX unread must
+                    // surface as unread there; the Sent copy being
+                    // read must not mask it. (One local copy cannot
+                    // be read in Sent and unread in INBOX; unread
+                    // wins so the inbox copy is noticed.)
+                }
+                if merge_is_sent_twin
+                    && msg.local_folder == "inbox"
+                    && !msg.read
+                    && existing.read
+                {
+                    existing.read = false;
+                    touched = true;
+                }
                 if existing.imap_locations != before_locations {
                     touched = true;
                 }
@@ -6241,7 +6889,14 @@ impl Store {
                         .collect();
                     let new_body = rewrite_cid_refs(msg.body_md.trim(), &existing.id.clone(), &cid_map);
                     let mut with_body = existing.clone();
-                    if self.load_body(&mut with_body).is_ok() && with_body.body_md.trim() != new_body {
+                    // A locally finalized Sent copy keeps its
+                    // original Markdown; the server twin's
+                    // HTML-converted body is lossier. The HTML
+                    // sidecar above still records the original.
+                    if !merge_is_sent_twin
+                        && self.load_body(&mut with_body).is_ok()
+                        && with_body.body_md.trim() != new_body
+                    {
                         existing.body_md = new_body.clone();
                         existing.body_loaded = true;
                         existing.snippet = if new_body.is_empty() {
@@ -7147,13 +7802,14 @@ fn decode_cursor(raw: &str) -> Result<CursorPayload, StoreError> {
 fn email_prefilter_matches(
     email: &Email,
     defs: &[LabelDef],
+    server_defs: &[ServerFolderDef],
     folder: &str,
     label_filter: Option<&str>,
     category_filter: Option<&str>,
     view: &str,
     search: &ParsedSearch,
 ) -> bool {
-    if !folder_matches(email, folder) {
+    if !folder_matches(email, server_defs, folder) {
         return false;
     }
     if let Some(label) = label_filter {
@@ -7181,6 +7837,7 @@ fn email_prefilter_matches(
 fn email_matches_query(
     email: &Email,
     defs: &[LabelDef],
+    server_defs: &[ServerFolderDef],
     folder: &str,
     label_filter: Option<&str>,
     category_filter: Option<&str>,
@@ -7188,7 +7845,7 @@ fn email_matches_query(
     search: &ParsedSearch,
     body_hit: bool,
 ) -> bool {
-    if !email_prefilter_matches(email, defs, folder, label_filter, category_filter, view, search) {
+    if !email_prefilter_matches(email, defs, server_defs, folder, label_filter, category_filter, view, search) {
         return false;
     }
     search.terms.is_empty()
@@ -7199,13 +7856,46 @@ fn email_matches_query(
             .all(|t| search.term_matches_metadata(email, defs, t))
 }
 
-fn folder_matches(email: &Email, folder: &str) -> bool {
+fn folder_matches(email: &Email, server_defs: &[ServerFolderDef], folder: &str) -> bool {
     match folder {
-        "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash" => email.folder == folder,
-        "starred" => email.starred && email.folder != "trash" && email.folder != "junk",
-        "all" => email.folder != "trash" && email.folder != "junk",
-        _ => email.folder == folder,
+        // A copy outside trash/junk keeps the message visible here
+        // even when another copy was deleted (Sent + Deleted).
+        "starred" => {
+            email.starred
+                && email_view_folders(email, server_defs)
+                    .iter()
+                    .any(|v| v != "trash" && v != "junk")
+        }
+        "all" => email_view_folders(email, server_defs)
+            .iter()
+            .any(|v| v != "trash" && v != "junk"),
+        // One local copy can live in several server folders at once
+        // (mail sent to oneself is in Sent AND INBOX): it belongs to
+        // every view its locations map to, not only its primary
+        // local folder.
+        _ => {
+            email.folder == folder
+                || email
+                    .imap_locations
+                    .iter()
+                    .any(|loc| local_id_for_server_folder(server_defs, &loc.folder) == folder)
+        }
     }
+}
+
+/// Local view ids one message belongs to: its primary folder plus
+/// every distinct server location (self-sent mail is in Sent and
+/// INBOX at once). Used for sidebar counts so badges agree with
+/// the folder lists.
+fn email_view_folders(email: &Email, server_defs: &[ServerFolderDef]) -> Vec<String> {
+    let mut views = vec![email.folder.clone()];
+    for loc in &email.imap_locations {
+        let view = local_id_for_server_folder(server_defs, &loc.folder);
+        if !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    views
 }
 
 struct ParsedSearch {
@@ -8095,7 +8785,7 @@ mod tests {
         assert_eq!(draft_thread.email_ids, vec![draft.id.clone()]);
         let before = store.get_thread("t-q4-review").unwrap().messages.len();
         store
-            .bulk(BulkRequest { ids: draft_thread.email_ids.clone(), action: "delete".into(), label: None })
+            .bulk(BulkRequest { ids: draft_thread.email_ids.clone(), action: "delete".into(), label: None, ..Default::default() })
             .unwrap();
         let after = store.get_thread("t-q4-review").unwrap().messages.len();
         assert_eq!(after, before - 1);
@@ -8139,22 +8829,22 @@ mod tests {
         let thread = store.get_thread("t-q4-review").unwrap();
         let ids: Vec<String> = thread.messages.iter().map(|e| e.id.clone()).collect();
         let unread_before = thread.messages.iter().filter(|e| !e.read).count();
-        let res = store.bulk(BulkRequest { ids: ids.clone(), action: "markRead".into(), label: None }).unwrap();
+        let res = store.bulk(BulkRequest { ids: ids.clone(), action: "markRead".into(), label: None, ..Default::default() }).unwrap();
         assert_eq!(res.updated, unread_before);
         assert!(store.get_thread("t-q4-review").unwrap().messages.iter().all(|e| e.read));
         let inbox = store.list_threads(&ThreadQuery { folder: Some("inbox".into()), ..Default::default() });
         assert!(inbox.iter().all(|t| t.unread_count == 0 || t.id != "t-q4-review"));
 
         // Star + label
-        store.bulk(BulkRequest { ids: ids.clone(), action: "unstar".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: ids.clone(), action: "unstar".into(), label: None, ..Default::default() }).unwrap();
         assert!(!store.get_thread("t-q4-review").unwrap().messages.iter().any(|e| e.starred));
-        store.bulk(BulkRequest { ids: ids.clone(), action: "star".into(), label: None }).unwrap();
-        store.bulk(BulkRequest { ids: ids.clone(), action: "addLabel".into(), label: Some("travel".into()) }).unwrap();
+        store.bulk(BulkRequest { ids: ids.clone(), action: "star".into(), label: None, ..Default::default() }).unwrap();
+        store.bulk(BulkRequest { ids: ids.clone(), action: "addLabel".into(), label: Some("travel".into()), ..Default::default() }).unwrap();
         let t = store.get_thread("t-q4-review").unwrap();
         assert!(t.messages.iter().all(|e| e.starred && e.labels.iter().any(|l| l == "travel")));
 
         // Archive moves the markdown file
-        store.bulk(BulkRequest { ids: ids.clone(), action: "archive".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: ids.clone(), action: "archive".into(), label: None, ..Default::default() }).unwrap();
         let archived = store.get_thread("t-q4-review").unwrap();
         assert!(archived.messages.iter().all(|e| e.folder == "archive"));
         for e in &archived.messages {
@@ -8163,10 +8853,10 @@ mod tests {
         }
 
         // Trash then permanent delete
-        store.bulk(BulkRequest { ids: ids.clone(), action: "trash".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: ids.clone(), action: "trash".into(), label: None, ..Default::default() }).unwrap();
         let trash = store.list_threads(&ThreadQuery { folder: Some("trash".into()), ..Default::default() });
         assert!(trash.iter().any(|t| t.id == "t-q4-review"));
-        let del = store.bulk(BulkRequest { ids: ids.clone(), action: "delete".into(), label: None }).unwrap();
+        let del = store.bulk(BulkRequest { ids: ids.clone(), action: "delete".into(), label: None, ..Default::default() }).unwrap();
         assert_eq!(del.deleted.len(), ids.len());
         assert!(store.get_thread("t-q4-review").is_err());
         // Index was persisted.
@@ -8292,7 +8982,7 @@ mod tests {
                 attachment_ids: None,
             })
             .unwrap();
-        let res = store.bulk(BulkRequest { ids: vec![draft2.id.clone()], action: "delete".into(), label: None }).unwrap();
+        let res = store.bulk(BulkRequest { ids: vec![draft2.id.clone()], action: "delete".into(), label: None, ..Default::default() }).unwrap();
         assert_eq!(res.deleted, vec![draft2.id.clone()]);
         assert!(store.list_threads(&ThreadQuery { folder: Some("drafts".into()), ..Default::default() }).iter().all(|t| t.id != draft2.thread_id));
     }
@@ -8501,6 +9191,7 @@ mod tests {
             ids: target.email_ids.clone(),
             action: "addLabel".into(),
             label: Some(created.id.clone()),
+            ..Default::default()
         }).unwrap();
         let by_filter = store.list_threads(&ThreadQuery {
             folder: Some("all".into()),
@@ -8692,6 +9383,494 @@ mod tests {
         assert_eq!(email.folder, "inbox");
     }
 
+
+    #[test]
+    fn self_sent_rewritten_message_id_merges_and_shows_in_inbox() {
+        // Outlook submission rewrites the Message-ID and auto-saves
+        // to Sent: the synced Sent + INBOX copies must merge into
+        // the locally finalized Sent copy (one copy, two locations,
+        // visible in both views), not duplicate in Sent while the
+        // INBOX location stays hidden.
+        let (_dir, store) = test_store();
+        let sent = store
+            .send(SendRequest {
+                to: Some(vec!["alex.lin@webmaila.app".into()]),
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: Some("自寄改寫測試".into()),
+                body_md: Some("第一行內容\n\n第二行內容".into()),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: None,
+                attachment_ids: None,
+            })
+            .unwrap();
+        let boot_before = store.bootstrap();
+        let count_of = |boot: &Bootstrap, id: &str| {
+            boot.folders.iter().find(|f| f.id == id).unwrap().email_total
+        };
+        let twin = |folder: &str, local: &str, uid: u32, read: bool, hash: &str| {
+            let mut msg = incoming(folder, local, uid);
+            msg.dedupe_key = "rewritten@prod.outlook.com".into();
+            msg.message_id = Some("rewritten@prod.outlook.com".into());
+            msg.from = Contact::new("Alex Lin", "alex.lin@webmaila.app");
+            msg.to = vec![Contact::new("Alex Lin", "alex.lin@webmaila.app")];
+            msg.subject = "自寄改寫測試".into();
+            msg.date = sent.date + chrono::Duration::seconds(2);
+            msg.body_md = "第一行內容\n\n第二行內容".into();
+            msg.read = read;
+            msg.raw_sha256 = hash.repeat(64);
+            msg
+        };
+        let r = store
+            .import_incoming(vec![twin("Sent", "sent", 99, true, "a")])
+            .unwrap();
+        assert_eq!(r.added, 0, "server Sent twin must not duplicate the local Sent copy");
+        let merged = store.email_by_id(&sent.id).unwrap();
+        assert_eq!(merged.imap_locations.len(), 1);
+        assert_eq!(merged.imap_locations[0].folder, "Sent");
+        assert_eq!(
+            merged.message_id.as_deref(),
+            Some("rewritten@prod.outlook.com"),
+            "server Message-ID adopted for later dedup/threading"
+        );
+        assert_eq!(merged.folder, "sent");
+        assert!(merged.body_md.contains("第一行內容"), "local Markdown body kept");
+
+        let r = store
+            .import_incoming(vec![twin("INBOX", "inbox", 100, false, "b")])
+            .unwrap();
+        assert_eq!(r.added, 0, "INBOX copy is the same message");
+        let merged = store.email_by_id(&sent.id).unwrap();
+        assert_eq!(merged.imap_locations.len(), 2);
+        assert!(!merged.read, "unread INBOX copy surfaces as unread");
+
+        for folder in ["inbox", "sent"] {
+            let threads = store.list_threads(&ThreadQuery {
+                folder: Some(folder.into()),
+                q: Some("自寄改寫測試".into()),
+                ..Default::default()
+            });
+            assert!(
+                threads.iter().any(|t| t.email_ids.contains(&sent.id)),
+                "self-sent mail must show in {folder}"
+            );
+        }
+        let boot_after = store.bootstrap();
+        assert_eq!(
+            count_of(&boot_after, "inbox"),
+            count_of(&boot_before, "inbox") + 1,
+            "inbox badge counts the INBOX location"
+        );
+        assert_eq!(
+            count_of(&boot_after, "sent"),
+            count_of(&boot_before, "sent"),
+            "sent badge does not double-count the merged copy"
+        );
+
+        // Reverse sync order (INBOX twin first, Sent second) also
+        // lands on the one local copy.
+        let sent2 = store
+            .send(SendRequest {
+                to: Some(vec!["alex.lin@webmaila.app".into()]),
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: Some("自寄反序測試".into()),
+                body_md: Some("反序內容".into()),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: None,
+                attachment_ids: None,
+            })
+            .unwrap();
+        let twin2 = |folder: &str, local: &str, uid: u32, read: bool, hash: &str| {
+            let mut msg = incoming(folder, local, uid);
+            msg.dedupe_key = "rewritten2@prod.outlook.com".into();
+            msg.message_id = Some("rewritten2@prod.outlook.com".into());
+            msg.from = Contact::new("Alex Lin", "alex.lin@webmaila.app");
+            msg.to = vec![Contact::new("Alex Lin", "alex.lin@webmaila.app")];
+            msg.subject = "自寄反序測試".into();
+            msg.date = sent2.date + chrono::Duration::seconds(3);
+            msg.body_md = "反序內容".into();
+            msg.read = read;
+            msg.raw_sha256 = hash.repeat(64);
+            msg
+        };
+        assert_eq!(
+            store.import_incoming(vec![twin2("INBOX", "inbox", 110, false, "e")]).unwrap().added,
+            0
+        );
+        assert_eq!(
+            store.import_incoming(vec![twin2("Sent", "sent", 111, true, "f")]).unwrap().added,
+            0
+        );
+        let merged2 = store.email_by_id(&sent2.id).unwrap();
+        assert_eq!(merged2.imap_locations.len(), 2);
+        assert!(!merged2.read, "Sent read copy must not mask unread INBOX");
+    }
+
+
+    /// Server folder defs like Outlook: Deleted is the trash view.
+    fn outlook_defs(store: &Store) {
+        let def = |name: &str, local_id: &str, special: Option<&str>| ServerFolderDef {
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            special_use: special.map(str::to_string),
+            special_use_from_attributes: special.is_some(),
+            local_id: local_id.into(),
+            selectable: true,
+        };
+        store
+            .save_server_folders(vec![
+                def("INBOX", "inbox", None),
+                def("Sent", "sent", Some("sent")),
+                def("Deleted", "trash", Some("trash")),
+                def("Archive", "archive", Some("archive")),
+                def("Junk", "junk", Some("junk")),
+            ])
+            .unwrap();
+    }
+
+    /// One self-sent message: Sent + INBOX locations, primary "sent".
+    fn self_sent_synced(store: &Store, key: &str, subject: &str) -> String {
+        for (folder, local, uid) in [("Sent", "sent", 20), ("INBOX", "inbox", 30)] {
+            let mut msg = incoming(folder, local, uid);
+            msg.dedupe_key = key.to_string();
+            msg.message_id = Some(key.to_string());
+            msg.subject = subject.to_string();
+            store.import_incoming(vec![msg]).unwrap();
+        }
+        let id = format!("m-{}", short_hash(key));
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(email.folder, "sent", "primary is the Sent copy");
+        assert_eq!(email.imap_locations.len(), 2);
+        id
+    }
+
+    fn location_folders(store: &Store, id: &str) -> Vec<String> {
+        let mut folders: Vec<String> = store
+            .email_by_id(id)
+            .unwrap()
+            .imap_locations
+            .iter()
+            .map(|loc| loc.folder.clone())
+            .collect();
+        folders.sort();
+        folders
+    }
+
+    fn in_view(store: &Store, folder: &str, id: &str) -> bool {
+        store
+            .list_threads(&ThreadQuery {
+                folder: Some(folder.into()),
+                ..Default::default()
+            })
+            .iter()
+            .any(|t| t.email_ids.iter().any(|e| e == id))
+    }
+
+    fn bulk_from(store: &Store, id: &str, action: &str, source: &str) {
+        let result = store
+            .bulk(BulkRequest {
+                ids: vec![id.to_string()],
+                action: action.into(),
+                label: None,
+                source_folder: Some(source.into()),
+            })
+            .unwrap();
+        assert_eq!(result.updated, 1, "{action} from {source}");
+        assert!(result.errors.is_empty(), "{action} from {source}: {:?}", result.errors);
+    }
+
+    #[test]
+    fn delete_self_sent_from_inbox_moves_only_inbox_copy() {
+        // Ken's bug: deleting self-sent mail from the inbox moved the
+        // Sent copy to Deleted and left the INBOX copy behind, so it
+        // showed in both the inbox and Deleted. Only the acted-from
+        // copy may move.
+        let (_dir, store) = test_store();
+        outlook_defs(&store);
+        let id = self_sent_synced(&store, "self-del-inbox@example.com", "自寄刪收件匣");
+
+        // Summary folders follow the browsed view, not the primary.
+        for (view, expected) in [("inbox", "inbox"), ("sent", "sent")] {
+            let threads = store.list_threads(&ThreadQuery {
+                folder: Some(view.into()),
+                q: Some("自寄刪收件匣".into()),
+                ..Default::default()
+            });
+            let summary = threads.iter().find(|t| t.email_ids.contains(&id)).unwrap();
+            assert_eq!(summary.latest_folder, expected, "latestFolder in {view}");
+            assert_eq!(summary.email_folders, vec![expected.to_string()]);
+        }
+        let count = |folder: &str| {
+            store
+                .bootstrap()
+                .folders
+                .iter()
+                .find(|f| f.id == folder)
+                .unwrap()
+                .email_total
+        };
+        let (inbox_before, sent_before, trash_before) =
+            (count("inbox"), count("sent"), count("trash"));
+
+        bulk_from(&store, &id, "delete", "inbox");
+        assert_eq!(location_folders(&store, &id), vec!["Deleted", "Sent"]);
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "sent", "primary stays Sent");
+        assert!(!in_view(&store, "inbox", &id), "gone from inbox");
+        assert!(in_view(&store, "sent", &id), "still in Sent");
+        assert!(in_view(&store, "trash", &id), "now in Deleted");
+        assert_eq!(count("inbox"), inbox_before - 1);
+        assert_eq!(count("sent"), sent_before);
+        assert_eq!(count("trash"), trash_before + 1);
+
+        // Sync afterwards must not resurrect the INBOX copy: the
+        // server INBOX no longer holds it (reconcile), and importing
+        // the Deleted copy dedupes onto the same record.
+        store.reconcile_folder("INBOX", &HashSet::new(), Some(7)).unwrap();
+        let mut deleted_copy = incoming("Deleted", "trash", 55);
+        deleted_copy.dedupe_key = "self-del-inbox@example.com".into();
+        deleted_copy.message_id = Some("self-del-inbox@example.com".into());
+        deleted_copy.subject = "自寄刪收件匣".into();
+        assert_eq!(store.import_incoming(vec![deleted_copy]).unwrap().added, 0);
+        assert_eq!(location_folders(&store, &id), vec!["Deleted", "Sent"]);
+        assert!(!in_view(&store, "inbox", &id));
+
+        // Permanent delete from the Deleted view removes every
+        // location, including the surviving Sent copy.
+        bulk_from(&store, &id, "delete", "trash");
+        assert!(store.email_by_id(&id).is_err(), "permanent delete removes the record");
+        for view in ["inbox", "sent", "trash"] {
+            assert!(!in_view(&store, view, &id), "gone from {view}");
+        }
+    }
+
+    #[test]
+    fn move_self_sent_only_moves_acted_from_copy() {
+        let (_dir, store) = test_store();
+        outlook_defs(&store);
+
+        // Delete from Sent: only the Sent copy goes to Deleted.
+        let id = self_sent_synced(&store, "self-del-sent@example.com", "自寄刪已寄出");
+        bulk_from(&store, &id, "delete", "sent");
+        assert_eq!(location_folders(&store, &id), vec!["Deleted", "INBOX"]);
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "inbox");
+        assert!(!in_view(&store, "sent", &id));
+        assert!(in_view(&store, "inbox", &id));
+        assert!(in_view(&store, "trash", &id));
+        // Undo (move Deleted back to Sent) restores both copies.
+        store
+            .apply_remote_move(
+                &id,
+                "sent",
+                "Deleted",
+                Some(ImapLocation { folder: "Sent".into(), uid: Some(61), uid_validity: Some(7) }),
+                Some("trash"),
+            )
+            .unwrap();
+        assert_eq!(location_folders(&store, &id), vec!["INBOX", "Sent"]);
+        assert!(in_view(&store, "sent", &id) && in_view(&store, "inbox", &id));
+
+        // Archive from the inbox: only the INBOX copy is archived.
+        let id = self_sent_synced(&store, "self-archive@example.com", "自寄封存");
+        bulk_from(&store, &id, "archive", "inbox");
+        assert_eq!(location_folders(&store, &id), vec!["Archive", "Sent"]);
+        assert!(!in_view(&store, "inbox", &id));
+        assert!(in_view(&store, "sent", &id) && in_view(&store, "archive", &id));
+
+        // Junk from the inbox: only the INBOX copy is junked, and
+        // the surviving Sent copy keeps the primary folder.
+        let id = self_sent_synced(&store, "self-junk@example.com", "自寄垃圾");
+        bulk_from(&store, &id, "junk", "inbox");
+        assert_eq!(location_folders(&store, &id), vec!["Junk", "Sent"]);
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "sent");
+        assert!(!in_view(&store, "inbox", &id));
+        assert!(in_view(&store, "sent", &id) && in_view(&store, "junk", &id));
+
+        // Server-move mirror (apply_remote_move) with the INBOX copy
+        // as source: primary/mirror stay on the Sent copy.
+        let id = self_sent_synced(&store, "self-remote@example.com", "自寄遠端刪");
+        store
+            .apply_remote_move(
+                &id,
+                "trash",
+                "INBOX",
+                Some(ImapLocation { folder: "Deleted".into(), uid: Some(71), uid_validity: Some(7) }),
+                Some("inbox"),
+            )
+            .unwrap();
+        let email = store.email_by_id(&id).unwrap();
+        assert_eq!(location_folders(&store, &id), vec!["Deleted", "Sent"]);
+        assert_eq!(email.folder, "sent");
+        assert_eq!(email.imap_folder.as_deref(), Some("Sent"), "mirror follows primary");
+        assert!(!in_view(&store, "inbox", &id));
+        assert!(in_view(&store, "sent", &id) && in_view(&store, "trash", &id));
+
+        // Already-broken state (primary trash, INBOX + Deleted
+        // locations): deleting from the inbox again finishes the
+        // job instead of counting as already-in-trash.
+        let mut first = incoming("Deleted", "trash", 80);
+        first.dedupe_key = "self-broken@example.com".into();
+        first.message_id = Some("self-broken@example.com".into());
+        first.subject = "自寄已壞狀態".into();
+        store.import_incoming(vec![first]).unwrap();
+        let mut second = incoming("INBOX", "inbox", 81);
+        second.dedupe_key = "self-broken@example.com".into();
+        second.message_id = Some("self-broken@example.com".into());
+        second.subject = "自寄已壞狀態".into();
+        store.import_incoming(vec![second]).unwrap();
+        let id = format!("m-{}", short_hash("self-broken@example.com"));
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "trash");
+        bulk_from(&store, &id, "delete", "inbox");
+        assert_eq!(location_folders(&store, &id), vec!["Deleted"]);
+        assert!(!in_view(&store, "inbox", &id));
+        assert!(in_view(&store, "trash", &id));
+
+        // Server does not auto-save Sent (e.g. Stalwart): the local
+        // Sent copy merged with the INBOX server copy, so locations
+        // are [INBOX] and primary "sent" is a local-only view.
+        // Deleting from the inbox keeps the Sent view; deleting
+        // from Sent afterwards removes it.
+        let mut msg = incoming("INBOX", "inbox", 90);
+        msg.dedupe_key = "self-local-sent@example.com".into();
+        msg.message_id = Some("self-local-sent@example.com".into());
+        msg.subject = "自寄本機已寄出".into();
+        store.import_incoming(vec![msg]).unwrap();
+        let id = format!("m-{}", short_hash("self-local-sent@example.com"));
+        {
+            let mut state = store.state.write().unwrap();
+            let email = state.emails.iter_mut().find(|e| e.id == id).unwrap();
+            store.move_email(email, "sent").unwrap();
+        }
+        assert_eq!(location_folders(&store, &id), vec!["INBOX"]);
+        assert!(in_view(&store, "inbox", &id) && in_view(&store, "sent", &id));
+        bulk_from(&store, &id, "delete", "inbox");
+        assert_eq!(location_folders(&store, &id), vec!["Deleted"]);
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "sent");
+        assert!(!in_view(&store, "inbox", &id));
+        assert!(in_view(&store, "sent", &id) && in_view(&store, "trash", &id));
+        bulk_from(&store, &id, "delete", "sent");
+        assert_eq!(store.email_by_id(&id).unwrap().folder, "trash");
+        assert!(!in_view(&store, "sent", &id));
+        assert!(in_view(&store, "trash", &id));
+    }
+
+    #[test]
+    fn self_sent_twin_from_other_sender_or_far_date_does_not_merge() {
+        let (_dir, store) = test_store();
+        let sent = store
+            .send(SendRequest {
+                to: Some(vec!["alex.lin@webmaila.app".into()]),
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: Some("防誤併測試".into()),
+                body_md: Some("內容一樣".into()),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: None,
+                attachment_ids: None,
+            })
+            .unwrap();
+        // Same subject/body/recipient but a different sender: a
+        // lookalike incoming mail must stay its own message.
+        let mut lookalike = incoming("INBOX", "inbox", 201);
+        lookalike.dedupe_key = "lookalike@example.com".into();
+        lookalike.message_id = Some("lookalike@example.com".into());
+        lookalike.to = vec![Contact::new("Alex Lin", "alex.lin@webmaila.app")];
+        lookalike.subject = "防誤併測試".into();
+        lookalike.date = sent.date;
+        lookalike.body_md = "內容一樣".into();
+        assert_eq!(store.import_incoming(vec![lookalike]).unwrap().added, 1);
+        // From self but a day later: a repeat send, not the twin.
+        let mut repeat = incoming("Sent", "sent", 202);
+        repeat.dedupe_key = "repeat@prod.outlook.com".into();
+        repeat.message_id = Some("repeat@prod.outlook.com".into());
+        repeat.from = Contact::new("Alex Lin", "alex.lin@webmaila.app");
+        repeat.to = vec![Contact::new("Alex Lin", "alex.lin@webmaila.app")];
+        repeat.subject = "防誤併測試".into();
+        repeat.date = sent.date + chrono::Duration::days(1);
+        repeat.body_md = "內容一樣".into();
+        assert_eq!(store.import_incoming(vec![repeat]).unwrap().added, 1);
+        assert!(store.email_by_id(&sent.id).unwrap().imap_locations.is_empty());
+    }
+
+    #[test]
+    fn heal_merges_preexisting_rewritten_sent_duplicate_on_open() {
+        // Duplicate pair created by the old build (local Sent copy +
+        // synced twin with Sent+INBOX locations) merges on open.
+        let (dir, store) = test_store();
+        let sent = store
+            .send(SendRequest {
+                to: Some(vec!["alex.lin@webmaila.app".into()]),
+                cc: Some(vec![]),
+                bcc: Some(vec![]),
+                subject: Some("舊重複自寄".into()),
+                body_md: Some("舊內容第一行".into()),
+                reply_to_thread_id: None,
+                reply_to_email_id: None,
+                draft_id: None,
+                attachment_ids: None,
+            })
+            .unwrap();
+        // Import the twin while the account email differs so the
+        // import-time merge cannot fire (simulating the old build).
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"email":"other@example.com","username":"other@example.com","imapHost":"imap.example.com"}"#,
+        )
+        .unwrap();
+        store.update_settings(&update).unwrap();
+        let twin = |folder: &str, local: &str, uid: u32, hash: &str| {
+            let mut msg = incoming(folder, local, uid);
+            msg.dedupe_key = "oldtwin@prod.outlook.com".into();
+            msg.message_id = Some("oldtwin@prod.outlook.com".into());
+            msg.from = Contact::new("Alex Lin", "alex.lin@webmaila.app");
+            msg.to = vec![Contact::new("Alex Lin", "alex.lin@webmaila.app")];
+            msg.subject = "舊重複自寄".into();
+            msg.date = sent.date + chrono::Duration::seconds(1);
+            msg.body_md = "舊內容第一行".into();
+            msg.read = true;
+            msg.raw_sha256 = hash.repeat(64);
+            msg
+        };
+        assert_eq!(
+            store.import_incoming(vec![twin("Sent", "sent", 301, "c")]).unwrap().added,
+            1
+        );
+        assert_eq!(
+            store.import_incoming(vec![twin("INBOX", "inbox", 302, "d")]).unwrap().added,
+            0
+        );
+        let update: SettingsUpdate = serde_json::from_str(
+            r#"{"email":"alex.lin@webmaila.app","username":"alex.lin@webmaila.app","imapHost":"imap.example.com"}"#,
+        )
+        .unwrap();
+        store.update_settings(&update).unwrap();
+        drop(store);
+
+        let store = Store::open(dir.path(), None, true).unwrap();
+        let copies: Vec<Email> = store
+            .state
+            .read()
+            .unwrap()
+            .emails
+            .iter()
+            .filter(|e| e.subject == "舊重複自寄")
+            .cloned()
+            .collect();
+        assert_eq!(copies.len(), 1, "duplicate pair merged on open");
+        assert_eq!(copies[0].id, sent.id, "local Sent copy survives");
+        assert_eq!(copies[0].imap_locations.len(), 2);
+        assert_eq!(copies[0].message_id.as_deref(), Some("oldtwin@prod.outlook.com"));
+        let inbox = store.list_threads(&ThreadQuery {
+            folder: Some("inbox".into()),
+            q: Some("舊重複自寄".into()),
+            ..Default::default()
+        });
+        assert!(inbox.iter().any(|t| t.email_ids.contains(&sent.id)));
+    }
+
     #[test]
     fn server_flags_rebuild_labels_and_converge_color_conflicts() {
         let (_dir, store) = test_store();
@@ -8781,13 +9960,13 @@ mod tests {
             .create_label(LabelRequest { name: "追蹤".into(), color: "#123456".into() })
             .unwrap();
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: Some(label.id.clone()) })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: Some(label.id.clone()), ..Default::default() })
             .unwrap();
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "markRead".into(), label: None })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "markRead".into(), label: None, ..Default::default() })
             .unwrap();
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "star".into(), label: None })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "star".into(), label: None, ..Default::default() })
             .unwrap();
         let ops = store.pending_flag_ops();
         assert_eq!(ops.len(), 1);
@@ -8800,7 +9979,7 @@ mod tests {
             .update_label(&label.id, LabelRequest { name: "追蹤中".into(), color: "#654321".into() })
             .unwrap();
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "unstar".into(), label: None })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "unstar".into(), label: None, ..Default::default() })
             .unwrap();
         let ops = store.pending_flag_ops();
         assert!(ops[0].add.contains(&encode_label_keyword("追蹤中", "#654321")));
@@ -8814,7 +9993,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.pending_flag_op_count(), 0);
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "removeLabel".into(), label: Some(label.id.clone()) })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "removeLabel".into(), label: Some(label.id.clone()), ..Default::default() })
             .unwrap();
         assert_eq!(store.pending_flag_op_count(), 1);
         store.set_label_sync_supported(Some(false)).unwrap();
@@ -8823,7 +10002,7 @@ mod tests {
         // Migration: local read/label missing on server queues add-only.
         store.set_label_sync_supported(Some(true)).unwrap();
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: Some(label.id.clone()) })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: Some(label.id.clone()), ..Default::default() })
             .unwrap();
         let _ = store.complete_flag_ops(&[(
             id.clone(),
@@ -8947,7 +10126,7 @@ mod tests {
         // A persist after seeding creates index.json.bak (previous good).
         let store = Store::open(dir.path(), None, true).unwrap();
         store
-            .bulk(BulkRequest { ids: vec![], action: "markRead".into(), label: None })
+            .bulk(BulkRequest { ids: vec![], action: "markRead".into(), label: None, ..Default::default() })
             .unwrap();
         // Force a persist so .bak exists regardless of the no-op bulk above.
         {
@@ -8974,7 +10153,7 @@ mod tests {
         let before_read = store.email_by_id(&id).unwrap().read;
         // Unknown action errors even when no id matches.
         assert!(store
-            .bulk(BulkRequest { ids: vec!["nope".into()], action: "explode".into(), label: None })
+            .bulk(BulkRequest { ids: vec!["nope".into()], action: "explode".into(), label: None, ..Default::default() })
             .is_err());
         // Unknown label errors instead of silently updating nothing.
         assert!(store
@@ -8982,10 +10161,11 @@ mod tests {
                 ids: vec![id.clone()],
                 action: "addLabel".into(),
                 label: Some("lbl-missing".into()),
+                ..Default::default()
             })
             .is_err());
         assert!(store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: None })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "addLabel".into(), label: None, ..Default::default() })
             .is_err());
         assert_eq!(store.email_by_id(&id).unwrap().read, before_read);
     }
@@ -9005,13 +10185,14 @@ mod tests {
             .id
             .clone();
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "trash".into(), label: None })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "trash".into(), label: None, ..Default::default() })
             .unwrap();
         let result = store
             .bulk(BulkRequest {
                 ids: vec![id.clone(), "m-missing".into()],
                 action: "delete".into(),
                 label: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(result.deleted, vec![id.clone()]);
@@ -9114,7 +10295,7 @@ mod tests {
             .unwrap();
         let id = format!("m-{}", short_hash("multi-1@example.com"));
         store
-            .bulk(BulkRequest { ids: vec![id.clone()], action: "markRead".into(), label: None })
+            .bulk(BulkRequest { ids: vec![id.clone()], action: "markRead".into(), label: None, ..Default::default() })
             .unwrap();
         assert_eq!(store.pending_flag_op_count(), 1);
         let removed = store.remove_emails(&[id]).unwrap();
@@ -9215,7 +10396,7 @@ mod tests {
         let (_dir, store) = test_store();
         store.import_incoming(vec![incoming("INBOX", "inbox", 10)]).unwrap();
         let id = format!("m-{}", short_hash("multi-1@example.com"));
-        store.bulk(BulkRequest { ids: vec![id.clone()], action: "trash".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: vec![id.clone()], action: "trash".into(), label: None, ..Default::default() }).unwrap();
         assert_eq!(store.email_by_id(&id).unwrap().folder, "trash");
         // Same message seen again in another synced folder (full refetch).
         store.import_incoming(vec![incoming("Archive", "archive", 5)]).unwrap();
@@ -9268,6 +10449,7 @@ mod tests {
             .find(|e| e.read).unwrap().id.clone();
         let result = store.bulk(BulkRequest {
             ids: vec![id], action: "markRead".into(), label: None,
+            ..Default::default()
         }).unwrap();
         assert_eq!(result.updated, 0);
     }
@@ -9544,6 +10726,7 @@ mod tests {
                 ids: inbox[0].email_ids.clone(),
                 action: "addLabel".into(),
                 label: Some(label.id.clone()),
+                ..Default::default()
             })
             .unwrap();
         for (q, expect_hit) in [("tag:專案", false), ("tag:專案甲", true), ("TAG:專案甲", true)] {
@@ -9649,6 +10832,7 @@ mod tests {
                 ids: vec![unread_id.clone()],
                 action: "markRead".into(),
                 label: None,
+                ..Default::default()
             })
             .is_err());
         assert!(!store.email_by_id(&unread_id).unwrap().read);
@@ -9659,6 +10843,7 @@ mod tests {
                 ids: vec![draft.id.clone()],
                 action: "delete".into(),
                 label: None,
+                ..Default::default()
             })
             .is_err());
         assert_eq!(store.email_by_id(&draft.id).unwrap().folder, "drafts");
@@ -9816,6 +11001,7 @@ mod tests {
                 ids: vec!["x".into(); MAX_BULK_IDS + 1],
                 action: "markRead".into(),
                 label: None,
+                ..Default::default()
             })
             .is_err());
         let many: Vec<String> = (0..=MAX_COMPOSE_RECIPIENTS)
@@ -10621,6 +11807,7 @@ mod tests {
             .find(|e| e.folder == "inbox").unwrap().id.clone();
         let result = store.bulk(BulkRequest {
             ids: vec![inbox_id], action: "inbox".into(), label: None,
+            ..Default::default()
         }).unwrap();
         assert_eq!(result.updated, 1, "already-in-target must count for undo");
         // (e) Orphan staged-upload metadata (data file gone) is cleaned.
@@ -10830,9 +12017,9 @@ mod tests {
         assert_eq!(search("快取測試 betauniqueterm"), 1);
         assert_eq!(search("快取測試 alphauniqueterm"), 0);
         // Metadata ops + move preserve the body in the .md.
-        store.bulk(BulkRequest { ids: vec![draft.id.clone()], action: "star".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: vec![draft.id.clone()], action: "star".into(), label: None, ..Default::default() }).unwrap();
         assert!(store.email_by_id(&draft.id).unwrap().body_md.contains("betauniqueterm"));
-        store.bulk(BulkRequest { ids: vec![draft.id.clone()], action: "archive".into(), label: None }).unwrap();
+        store.bulk(BulkRequest { ids: vec![draft.id.clone()], action: "archive".into(), label: None, ..Default::default() }).unwrap();
         let moved = store.email_by_id(&draft.id).unwrap();
         assert_eq!(moved.folder, "archive");
         assert!(moved.body_md.contains("betauniqueterm"), "move lost body: {:?}", moved.body_md);
