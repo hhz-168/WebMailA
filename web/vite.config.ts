@@ -5,11 +5,12 @@ import { fileURLToPath, URL } from 'node:url'
 
 function readAppVersion(): string {
   try {
-    const path = fileURLToPath(new URL('../src-tauri/tauri.conf.json', import.meta.url))
-    const conf = JSON.parse(readFileSync(path, 'utf8')) as { version?: string }
-    return conf.version ?? '0.1.0'
+    const path = fileURLToPath(new URL('../Cargo.toml', import.meta.url))
+    const toml = readFileSync(path, 'utf8')
+    const section = toml.split('[workspace.package]')[1] ?? ''
+    return section.match(/version\s*=\s*"([^"]+)"/)?.[1] ?? '0.2.0'
   } catch {
-    return '0.1.0'
+    return '0.2.0'
   }
 }
 
