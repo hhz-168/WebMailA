@@ -37,6 +37,13 @@
   import { pushNotification } from '@/lib/notifications.svelte'
   import { confirmDialog } from '@/lib/confirm.svelte'
   import { isImeComposing } from '@/lib/ime'
+  import {
+    dataUriToFile,
+    planClipboardPaste,
+    preparePastedHtml,
+    resolvePastedImageToken,
+    type PastedImageUpload
+  } from '@/lib/clipboardPaste'
   import { modalTrap } from '@/lib/modal'
   import { isPreviewableAttachment } from '@/lib/attachmentPreview'
   import { currentLocale, intlLocale, t, translateServerError } from '@/lib/i18n.svelte'
@@ -121,6 +128,7 @@
   let closing = $state(false)
   let errorMessage = $state('')
   let uploading = $state(0)
+  let pasteSeq = 0
   let dragOver = $state(false)
   let previewAtt = $state<ComposeAttachment | null>(null)
   let officeTarget = $state<OfficeTarget | null>(null)
@@ -703,25 +711,156 @@
     return files
   }
 
+  // Clipboard representations are alternatives for one selection:
+  // GitNoteA multi-image copy carries only the first image as a
+  // file, with the text and every image (data URIs) in text/html.
+  // planClipboardPaste picks the representation that loses nothing;
+  // data-URI / file: / relative images in the HTML are uploaded
+  // through the normal inline-attachment path, in place and in
+  // order, so sending keeps using inline CIDs.
+  async function uploadPastedImage(
+    upload: PastedImageUpload,
+    files: File[]
+  ): Promise<UploadInfo> {
+    const file =
+      upload.source.kind === 'data-uri'
+        ? dataUriToFile(upload.source.dataUri, upload.source.fileName)
+        : files[upload.source.fileIndex]
+    if (!file) throw new Error(t('上傳失敗'))
+    return uploadAttachment(file)
+  }
+
+  function reportPasteFailures(failures: string[], droppedImages: number) {
+    if (failures.length > 0) {
+      errorMessage = failures.join(t('；'))
+      pushToast(t('部分附件上傳失敗'), 'error', failures[0])
+    } else if (droppedImages > 0) {
+      // Alt text was left in the body where the image could not be
+      // carried over, so the loss is visible rather than silent.
+      pushToast(t('部分附件上傳失敗'), 'error')
+    }
+  }
+
+  function findPastedPlaceholder(token: string): HTMLImageElement | null {
+    // execCommand insertHTML may drop data-path in some WebViews;
+    // the placeholder path also ends the src, so match either.
+    return (
+      editorEl?.querySelector<HTMLImageElement>(
+        `img[data-path="${token}"], img[src$="${token}"]`
+      ) ?? null
+    )
+  }
+
+  async function pasteHtmlIntoEditor(html: string, files: File[]) {
+    const prepared = preparePastedHtml(html, files, `${Date.now().toString(36)}-${++pasteSeq}`)
+    const clean = sanitizeEditorHtml(prepared.html)
+    if (!clean) return
+    // Count uploads before inserting: send/save/close all block on
+    // uploading > 0, so a placeholder token can never be persisted.
+    uploading += prepared.uploads.length
+    insertHtmlIntoEditor(clean)
+    syncFromEditor()
+    const failures: string[] = []
+    for (const upload of prepared.uploads) {
+      try {
+        const info = await uploadPastedImage(upload, files)
+        const img = findPastedPlaceholder(upload.token)
+        if (img) {
+          attachments = [
+            ...attachments,
+            { ...info, staged: true, previewUrl: uploadUrl(info.id) }
+          ]
+          const path = `/api/uploads/${info.id}`
+          img.setAttribute('data-path', path)
+          img.setAttribute('src', toEditorImageSrc(path))
+        }
+        // Placeholder deleted while uploading: drop the attachment
+        // instead of sending an image the user removed.
+      } catch (err) {
+        failures.push(
+          t('{name}：{error}', {
+            name: upload.alt || t('圖片'),
+            error: translateServerError((err as Error).message) || t('上傳失敗')
+          })
+        )
+        const img = findPastedPlaceholder(upload.token)
+        if (img && upload.source.kind === 'data-uri') {
+          // Keep the image as a data URI (still sendable) rather
+          // than losing it because the upload failed.
+          img.setAttribute('data-path', upload.source.dataUri)
+          img.setAttribute('src', upload.source.dataUri)
+        } else {
+          img?.remove()
+        }
+      } finally {
+        uploading = Math.max(0, uploading - 1)
+        syncFromEditor()
+      }
+    }
+    reportPasteFailures(failures, prepared.droppedImages)
+  }
+
+  async function pasteHtmlIntoSource(html: string, files: File[]) {
+    const prepared = preparePastedHtml(html, files, `${Date.now().toString(36)}-${++pasteSeq}`)
+    uploading += prepared.uploads.length
+    let resolved = prepared.html
+    const failures: string[] = []
+    for (const upload of prepared.uploads) {
+      try {
+        const info = await uploadPastedImage(upload, files)
+        attachments = [
+          ...attachments,
+          { ...info, staged: true, previewUrl: uploadUrl(info.id) }
+        ]
+        const path = `/api/uploads/${info.id}`
+        resolved = resolvePastedImageToken(resolved, upload.token, {
+          src: path,
+          dataPath: path
+        })
+      } catch (err) {
+        failures.push(
+          t('{name}：{error}', {
+            name: upload.alt || t('圖片'),
+            error: translateServerError((err as Error).message) || t('上傳失敗')
+          })
+        )
+        resolved = resolvePastedImageToken(
+          resolved,
+          upload.token,
+          upload.source.kind === 'data-uri'
+            ? { src: upload.source.dataUri, dataPath: upload.source.dataUri }
+            : null
+        )
+      } finally {
+        uploading = Math.max(0, uploading - 1)
+      }
+    }
+    const clean = sanitizeEditorHtml(resolved)
+    if (clean) {
+      const holder = document.createElement('div')
+      holder.innerHTML = clean
+      const md = editorHtmlToMarkdown(holder)
+      if (md) insertIntoSourceTextarea(md)
+    }
+    reportPasteFailures(failures, prepared.droppedImages)
+  }
+
   function handlePaste(event: ClipboardEvent) {
     const data = event.clipboardData
     if (!data) return
     const files = collectClipboardFiles(data)
-    if (files.length > 0) {
+    const html = data.getData('text/html')
+    const plan = planClipboardPaste({ files, html })
+    if (plan === 'files') {
       event.preventDefault()
       rememberSelection()
       void uploadFileList(files, 'auto')
       return
     }
-    const html = data.getData('text/html')
-    if (html && html.trim()) {
+    if (plan === 'html') {
       event.preventDefault()
       rememberSelection()
-      const clean = sanitizeEditorHtml(html)
-      if (clean) {
-        insertHtmlIntoEditor(clean)
-        syncFromEditor()
-      }
+      void pasteHtmlIntoEditor(html, files)
       return
     }
     rememberSelection()
@@ -732,8 +871,16 @@
     if (!data) return
     const files = collectClipboardFiles(data)
     if (files.length === 0) return
+    const html = data.getData('text/html')
     event.preventDefault()
-    void uploadFileList(files, 'auto')
+    // Only intercept the HTML when the file representation would
+    // lose content (GitNoteA multi-image); a plain rich-text paste
+    // into the Markdown source stays the browser's text/plain.
+    if (planClipboardPaste({ files, html }) === 'html') {
+      void pasteHtmlIntoSource(html, files)
+    } else {
+      void uploadFileList(files, 'auto')
+    }
   }
 
   function handleDragOver(event: DragEvent) {
@@ -781,7 +928,9 @@
   }
 
   function toggleSourceMode() {
-    if (saving || sending) return
+    // Switching mid-upload would strand paste placeholders (rich
+    // DOM) or lose the pending insert (source Markdown).
+    if (saving || sending || uploading > 0) return
     if (!sourceMode) {
       syncFromEditor({ mark: false })
       linkBarOpen = false
@@ -1317,7 +1466,7 @@
         class="source-toggle"
         class:active={sourceMode}
         onclick={toggleSourceMode}
-        disabled={saving || sending}
+        disabled={saving || sending || uploading > 0}
         title={sourceMode ? t('回到所見即所得編輯') : t('切換 Markdown 原始碼')}
       >
         {sourceMode ? t('回到編輯') : t('原始碼')}
