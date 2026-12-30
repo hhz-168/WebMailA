@@ -1583,7 +1583,10 @@
     font-weight: 750;
     line-height: 18px;
     color: var(--warn-text);
-    background: rgba(var(--gold-rgb), 0.16);
+    /* 0.16 tint over a selected row fell to 4.35:1 (sakura);
+       0.1 keeps >= 4.5 in every theme/state. Locked by
+       lib/listChipContrast.test.ts. */
+    background: rgba(var(--gold-rgb), 0.1);
   }
 
   .label-tag {
@@ -1596,7 +1599,10 @@
     border-radius: 6px;
     font-size: 10.5px;
     font-weight: 700;
-    color: var(--ink-3);
+    /* ink-2, not ink-3: on the gold label tint over a selected row
+       ink-3 fell to 4.40:1 (graphite). Locked by
+       lib/listChipContrast.test.ts. */
+    color: var(--ink-2);
     background: color-mix(in srgb, var(--tag-color) var(--tag-tint), transparent);
     white-space: nowrap;
   }
@@ -1612,7 +1618,9 @@
     flex: none;
     font-size: 10.5px;
     font-weight: 700;
-    color: var(--faint);
+    /* muted, not faint: faint fell to 4.04:1 on an unread row
+       (lavender). Locked by lib/listChipContrast.test.ts. */
+    color: var(--muted);
   }
 
   .row-subject {
@@ -1662,9 +1670,14 @@
   }
 
   .attachment-chip.office {
-    color: #1d4f3f;
+    /* var(--forest), NOT a hardcoded dark green: #1d4f3f was ~1.15:1
+       on selected rows in the dark-scheme themes. The tint alpha
+       stays 0.08 — raising it moves the chip bg toward the text
+       colour and drops below 4.5:1 (seasalt selected). Locked by
+       lib/listChipContrast.test.ts. */
+    color: var(--forest);
     background: rgba(var(--forest-rgb), 0.08);
-    border-color: rgba(var(--forest-rgb), 0.11);
+    border-color: rgba(var(--forest-rgb), 0.25);
   }
 
   .attachment-more {
@@ -1871,7 +1884,11 @@
     font-size: 10.5px;
     font-weight: 800;
     color: var(--ember-deep, var(--ember));
-    background: rgba(var(--ember-rgb), 0.14);
+    /* Opaque ember-soft (the draft-chip pair): a translucent ember
+       tint over a selected row fell to 4.00:1 (light), and even a
+       0.04 tint stayed below 4.5:1. Locked by
+       lib/listChipContrast.test.ts. */
+    background: var(--ember-soft);
     border: 1px solid rgba(var(--ember-rgb), 0.35);
     white-space: nowrap;
   }
@@ -2215,7 +2232,9 @@
 
   .card-att-more {
     flex: none;
-    color: var(--muted);
+    /* ink-3, not muted: muted inside the chip tint fell to 4.33:1
+       (lavender). Locked by lib/listChipContrast.test.ts. */
+    color: var(--ink-3);
     font-weight: 750;
   }
 
