@@ -18,7 +18,7 @@ use lettre::message::{Attachment as LettreAttachment, Mailbox, MultiPart, Single
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Message, SmtpTransport, Transport};
 use mail_parser::{AddressList, MessageParser, PartKind};
-use pulldown_cmark::{html, Options, Parser};
+use pulldown_cmark::{html, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -626,7 +626,7 @@ pub fn guess_special_use(name: &str, delimiter: Option<&str>) -> Option<&'static
     match leaf.as_str() {
         "sent" | "sent items" | "sent mail" | "sent messages" | "已寄出" | "寄件備份" | "已傳送郵件" | "已傳送的郵件" => Some("sent"),
         "drafts" | "draft" | "草稿" | "草稿匣" => Some("drafts"),
-        "trash" | "deleted" | "deleted items" | "deleted messages" | "deleted mail" | "垃圾桶" | "已刪除" | "已刪除的郵件" | "已刪除郵件" => {
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "deleted mail" | "垃圾桶" | "刪除的郵件" | "已刪除" | "已刪除的郵件" | "已刪除郵件" => {
             Some("trash")
         }
         "junk" | "junk mail" | "junk email" | "junk e-mail" | "spam" | "垃圾郵件" | "垃圾郵件匣" => Some("junk"),
@@ -2719,7 +2719,7 @@ fn is_protected_folder(folder: &ImapFolderInfo) -> Option<String> {
         let label = match special.as_str() {
             "sent" => "已寄出",
             "drafts" => "草稿",
-            "trash" => "垃圾桶",
+            "trash" => "刪除的郵件",
             "junk" => "垃圾郵件",
             "archive" => "封存",
             "all" => "全部郵件",
@@ -4264,6 +4264,21 @@ pub fn send_via_smtp_calendar(
     attachments: &[(Attachment, Vec<u8>)],
     calendar: Option<(&str, &str)>, // (ics text, method e.g. "REPLY")
 ) -> Result<(), String> {
+    let message = build_smtp_message(email, in_reply_to, attachments, calendar)?;
+    deliver_smtp_message(settings, &message)
+}
+
+/// Build the outgoing RFC 822 message: multipart/alternative with a
+/// readable plain-text part (Markdown syntax rendered away, links kept)
+/// and a normal HTML part other mail clients render, plus inline CID
+/// images / file attachments / calendar part as needed. Split out of
+/// the SMTP send so tests can inspect the exact EML structure.
+fn build_smtp_message(
+    email: &Email,
+    in_reply_to: Option<&str>,
+    attachments: &[(Attachment, Vec<u8>)],
+    calendar: Option<(&str, &str)>,
+) -> Result<Message, String> {
     let from_address: lettre::Address = email
         .from
         .email
@@ -4310,15 +4325,23 @@ pub fn send_via_smtp_calendar(
         builder = builder.bcc(contact_to_mailbox(c)?);
     }
 
+    // The text/plain alternative must read as plain text in clients
+    // that prefer it: render the Markdown away instead of shipping
+    // **bold** / [link](url) / table pipes verbatim.
     let plain = if email.body_md.trim().is_empty() {
         email.snippet.clone()
     } else {
-        email.body_md.trim().to_string()
+        let rendered = markdown_to_plain_text(email.body_md.trim());
+        if rendered.trim().is_empty() {
+            email.snippet.clone()
+        } else {
+            rendered
+        }
     };
 
     // Inline images referenced from the Markdown body are sent as CID parts inside a
     // multipart/related block; everything else becomes a regular attachment.
-    let mut html_md = plain.clone();
+    let mut html_md = email.body_md.trim().to_string();
     let mut inline_parts: Vec<SinglePart> = Vec::new();
     let mut file_parts: Vec<SinglePart> = Vec::new();
     for (att, bytes) in attachments {
@@ -4349,7 +4372,16 @@ pub fn send_via_smtp_calendar(
             file_parts.push(LettreAttachment::new(att.name.clone()).body(bytes.clone(), content_type));
         }
     }
-    let html_body = markdown_to_html(&html_md);
+    let inline_cids: Vec<String> = attachments
+        .iter()
+        .filter(|(att, _)| {
+            att.mime.starts_with("image/")
+                && (email.body_md.contains(&format!("/api/emails/{}/attachments/{}", email.id, att.id))
+                    || email.body_md.contains(&format!("/api/uploads/{}", att.id)))
+        })
+        .map(|(att, _)| att.id.clone())
+        .collect();
+    let html_body = markdown_to_html_with_inline_cids(&html_md, &inline_cids);
 
     if let Some((ics, method)) = calendar {
         let content_type = ContentType::parse(&format!(
@@ -4390,8 +4422,12 @@ pub fn send_via_smtp_calendar(
         }
     };
 
+    Ok(message)
+}
+
+fn deliver_smtp_message(settings: &AccountSettings, message: &Message) -> Result<(), String> {
     let (transport, used_token) = build_smtp_transport_with_token(settings)?;
-    match transport.send(&message) {
+    match transport.send(message) {
         Ok(_) => Ok(()),
         // Auth-stage rejection only: nothing was sent, so invalidate
         // the rejected token, force one refresh and retry exactly
@@ -4403,7 +4439,7 @@ pub fn send_via_smtp_calendar(
             }
             let retry = build_smtp_transport(settings)?;
             retry
-                .send(&message)
+                .send(message)
                 .map(|_| ())
                 .map_err(|e| smtp_send_error_message(&e))
         }
@@ -4457,18 +4493,398 @@ fn contact_to_mailbox(c: &Contact) -> Result<Mailbox, String> {
     Ok(Mailbox::new(name, address))
 }
 
-/// Render outgoing Markdown into a clean, mail-client friendly HTML body.
-pub fn markdown_to_html(md: &str) -> String {
+fn outgoing_markdown_options() -> Options {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(md, options);
+    options
+}
+
+/// A link/image target a recipient can actually use. Local vault/API
+/// paths and script schemes must never leave the machine.
+fn outgoing_url_usable(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with('#')
+}
+
+fn outgoing_image_usable(url: &str, inline_cids: &[String]) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:image/") {
+        return true;
+    }
+    if let Some(cid) = url.trim().strip_prefix("cid:") {
+        return inline_cids.iter().any(|id| id == cid);
+    }
+    false
+}
+
+/// Raw HTML inside outgoing Markdown (often quoted from the original
+/// mail) is reduced to a small safe allowlist with no attributes, so
+/// forwarding can never carry script/event handlers to the recipient.
+fn sanitize_outgoing_raw_html(raw: &str) -> String {
+    const ALLOWED: [&str; 6] = ["br", "sub", "sup", "u", "s", "small"];
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let tag = &rest[start + 1..start + end];
+        let closing = tag.trim_start().starts_with('/');
+        let name: String = tag
+            .trim_start()
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if ALLOWED.contains(&name.as_str()) {
+            if name == "br" {
+                out.push_str("<br>");
+            } else if closing {
+                out.push_str(&format!("</{name}>"));
+            } else {
+                out.push_str(&format!("<{name}>"));
+            }
+        }
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Render outgoing Markdown into a clean, mail-client friendly HTML body.
+pub fn markdown_to_html(md: &str) -> String {
+    markdown_to_html_with_inline_cids(md, &[])
+}
+
+fn markdown_to_html_with_inline_cids(md: &str, inline_cids: &[String]) -> String {
+    let parser = Parser::new_ext(md, outgoing_markdown_options());
+    // Suppress unusable links (keep their text) and turn unusable
+    // images (local /api paths, cid parts we are not carrying) into
+    // a readable [圖片：alt] placeholder instead of a broken <img>.
+    let mut link_suppressed: Vec<bool> = Vec::new();
+    let mut image_placeholder: Vec<bool> = Vec::new();
+    let events = parser.filter_map(|event| match event {
+        Event::Html(raw) => Some(Event::Html(sanitize_outgoing_raw_html(&raw).into())),
+        Event::InlineHtml(raw) => Some(Event::InlineHtml(sanitize_outgoing_raw_html(&raw).into())),
+        Event::Start(Tag::Link { dest_url, .. }) if !outgoing_url_usable(&dest_url) => {
+            link_suppressed.push(true);
+            None
+        }
+        Event::Start(Tag::Link { .. }) => {
+            link_suppressed.push(false);
+            Some(event)
+        }
+        Event::End(TagEnd::Link) => {
+            if link_suppressed.pop().unwrap_or(false) {
+                None
+            } else {
+                Some(event)
+            }
+        }
+        Event::Start(Tag::Image { dest_url, .. }) if !outgoing_image_usable(&dest_url, inline_cids) => {
+            image_placeholder.push(true);
+            Some(Event::Text("[圖片：".into()))
+        }
+        Event::Start(Tag::Image { .. }) => {
+            image_placeholder.push(false);
+            Some(event)
+        }
+        Event::End(TagEnd::Image) => {
+            if image_placeholder.pop().unwrap_or(false) {
+                Some(Event::Text("]".into()))
+            } else {
+                Some(event)
+            }
+        }
+        other => Some(other),
+    });
     let mut body = String::new();
-    html::push_html(&mut body, parser);
+    html::push_html(&mut body, events);
+    // Inline styles only: mail clients strip <style> blocks, and a
+    // quoted table/blockquote without them renders as a bare grid.
+    let body = body
+        .replace("<p>", "<p style=\"margin:0 0 12px;\">")
+        .replace(
+            "<blockquote>",
+            "<blockquote style=\"margin:0 0 12px;padding:2px 0 2px 14px;border-left:3px solid #c9d4cc;color:#43534a;\">",
+        )
+        .replace(
+            "<table>",
+            "<table style=\"border-collapse:collapse;margin:0 0 12px;\">",
+        )
+        .replace(
+            "<th>",
+            "<th style=\"border:1px solid #c9d4cc;padding:6px 10px;background:#eef3ef;text-align:left;\">",
+        )
+        .replace(
+            "<td>",
+            "<td style=\"border:1px solid #c9d4cc;padding:6px 10px;\">",
+        )
+        .replace("<th style=\"text-align: left\">", "<th style=\"border:1px solid #c9d4cc;padding:6px 10px;background:#eef3ef;text-align:left;\">")
+        .replace("<th style=\"text-align: center\">", "<th style=\"border:1px solid #c9d4cc;padding:6px 10px;background:#eef3ef;text-align:center;\">")
+        .replace("<th style=\"text-align: right\">", "<th style=\"border:1px solid #c9d4cc;padding:6px 10px;background:#eef3ef;text-align:right;\">")
+        .replace("<td style=\"text-align: left\">", "<td style=\"border:1px solid #c9d4cc;padding:6px 10px;text-align:left;\">")
+        .replace("<td style=\"text-align: center\">", "<td style=\"border:1px solid #c9d4cc;padding:6px 10px;text-align:center;\">")
+        .replace("<td style=\"text-align: right\">", "<td style=\"border:1px solid #c9d4cc;padding:6px 10px;text-align:right;\">")
+        .replace("<ul>", "<ul style=\"margin:0 0 12px;padding-left:22px;\">")
+        .replace("<ol>", "<ol style=\"margin:0 0 12px;padding-left:22px;\">")
+        .replace("<li>", "<li style=\"margin:0 0 4px;\">")
+        .replace("<img ", "<img style=\"max-width:100%;height:auto;\" ")
+        .replace("<a href=", "<a style=\"color:#1e5b48;\" href=")
+        .replace(
+            "<pre>",
+            "<pre style=\"margin:0 0 12px;padding:10px 12px;background:#f2f4f2;border-radius:8px;overflow-x:auto;font-size:13px;\">",
+        )
+        .replace("<hr />", "<hr style=\"border:none;border-top:1px solid #c9d4cc;margin:16px 0;\">")
+        .replace("<h1>", "<h1 style=\"font-size:20px;margin:0 0 12px;\">")
+        .replace("<h2>", "<h2 style=\"font-size:17px;margin:0 0 10px;\">")
+        .replace("<h3>", "<h3 style=\"font-size:15px;margin:0 0 8px;\">");
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans TC',sans-serif;font-size:14px;line-height:1.65;color:#1f2a24;\">{body}</body></html>"
     )
+}
+
+/// Render outgoing Markdown as readable plain text for the text/plain
+/// alternative: emphasis/link/image/table syntax is rendered away,
+/// link URLs and list/table structure stay readable, quoted lines
+/// keep the conventional "> " email prefix.
+pub fn markdown_to_plain_text(md: &str) -> String {
+    struct Plain {
+        out: String,
+        quote_depth: usize,
+        line_start: bool,
+    }
+    impl Plain {
+        fn prefix(&mut self) {
+            if self.line_start {
+                for _ in 0..self.quote_depth {
+                    self.out.push_str("> ");
+                }
+                self.line_start = false;
+            }
+        }
+        fn text(&mut self, value: &str) {
+            for (i, part) in value.split('\n').enumerate() {
+                if i > 0 {
+                    self.newline();
+                }
+                if !part.is_empty() {
+                    self.prefix();
+                    self.out.push_str(part);
+                }
+            }
+        }
+        fn newline(&mut self) {
+            while self.out.ends_with(' ') || self.out.ends_with('\t') {
+                self.out.pop();
+            }
+            self.out.push('\n');
+            self.line_start = true;
+        }
+        fn blank_line(&mut self) {
+            if self.out.is_empty() {
+                return;
+            }
+            if !self.out.ends_with('\n') {
+                self.newline();
+            }
+            if !self.out.ends_with("\n\n") {
+                // Quoted blank line keeps its "> " marker.
+                if self.quote_depth > 0 {
+                    self.prefix();
+                    while self.out.ends_with(' ') {
+                        self.out.pop();
+                    }
+                }
+                self.out.push('\n');
+                self.line_start = true;
+            }
+        }
+    }
+
+    let mut plain = Plain { out: String::new(), quote_depth: 0, line_start: true };
+    let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut link_stack: Vec<(String, usize)> = Vec::new();
+    let mut image_depth = 0usize;
+    let mut cell_index = 0usize;
+    let mut in_table_cell = false;
+
+    for event in Parser::new_ext(md, outgoing_markdown_options()) {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {}
+                Tag::Heading { .. } => plain.blank_line(),
+                Tag::BlockQuote(_) => {
+                    plain.blank_line();
+                    plain.quote_depth += 1;
+                }
+                Tag::CodeBlock(_) => plain.blank_line(),
+                Tag::List(start) => {
+                    if list_stack.is_empty() {
+                        plain.blank_line();
+                    }
+                    list_stack.push(start);
+                }
+                Tag::Item => {
+                    if !plain.out.is_empty() && !plain.out.ends_with('\n') {
+                        plain.newline();
+                    }
+                    let indent = "  ".repeat(list_stack.len().saturating_sub(1));
+                    let marker = match list_stack.last_mut() {
+                        Some(Some(next)) => {
+                            let marker = format!("{next}. ");
+                            *next += 1;
+                            marker
+                        }
+                        _ => "- ".to_string(),
+                    };
+                    plain.text(&format!("{indent}{marker}"));
+                }
+                Tag::Table(_) => plain.blank_line(),
+                Tag::TableHead | Tag::TableRow => {
+                    cell_index = 0;
+                    if !plain.out.is_empty() && !plain.out.ends_with('\n') {
+                        plain.newline();
+                    }
+                }
+                Tag::TableCell => {
+                    if cell_index > 0 {
+                        plain.out.push('\t');
+                        plain.line_start = false;
+                    }
+                    cell_index += 1;
+                    in_table_cell = true;
+                }
+                Tag::Link { dest_url, .. } => {
+                    link_stack.push((dest_url.to_string(), plain.out.len()));
+                }
+                Tag::Image { .. } => {
+                    image_depth += 1;
+                    plain.text("[圖片：");
+                }
+                _ => {}
+            },
+            Event::End(end) => match end {
+                TagEnd::Paragraph => {
+                    if list_stack.is_empty() && !in_table_cell {
+                        plain.blank_line();
+                    } else if !plain.out.ends_with('\n') {
+                        plain.newline();
+                    }
+                }
+                TagEnd::Heading(_) => plain.blank_line(),
+                TagEnd::BlockQuote(_) => {
+                    plain.quote_depth = plain.quote_depth.saturating_sub(1);
+                    plain.blank_line();
+                }
+                TagEnd::CodeBlock => plain.blank_line(),
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                    if list_stack.is_empty() {
+                        plain.blank_line();
+                    }
+                }
+                TagEnd::Item => {
+                    if !plain.out.ends_with('\n') {
+                        plain.newline();
+                    }
+                }
+                TagEnd::Table => plain.blank_line(),
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    if !plain.out.ends_with('\n') {
+                        plain.newline();
+                    }
+                }
+                TagEnd::TableCell => in_table_cell = false,
+                TagEnd::Link => {
+                    if let Some((dest, start)) = link_stack.pop() {
+                        let label = plain.out[start..].trim().to_string();
+                        if outgoing_url_usable(&dest)
+                            && !dest.starts_with('#')
+                            && label != dest
+                            && !label.is_empty()
+                        {
+                            plain.text(&format!(" ({dest})"));
+                        }
+                    }
+                }
+                TagEnd::Image => {
+                    image_depth = image_depth.saturating_sub(1);
+                    // "[圖片：]" with no alt reads better as "[圖片]".
+                    if plain.out.ends_with("[圖片：") {
+                        plain.out.truncate(plain.out.len() - "：".len());
+                    }
+                    plain.text("]");
+                }
+                _ => {}
+            },
+            Event::Text(value) | Event::Code(value) => plain.text(&value),
+            Event::InlineMath(value) | Event::DisplayMath(value) => plain.text(&value),
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                // Keep visible text, drop the tags themselves.
+                let mut text = String::new();
+                let mut rest = raw.as_ref();
+                while let Some(start) = rest.find('<') {
+                    text.push_str(&rest[..start]);
+                    let Some(end) = rest[start..].find('>') else { break };
+                    let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
+                    if tag.starts_with("br") || tag.starts_with("/p") || tag.starts_with("/div") {
+                        text.push('\n');
+                    }
+                    rest = &rest[start + end + 1..];
+                }
+                if !rest.contains('<') {
+                    text.push_str(rest);
+                }
+                let text = text
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'");
+                if !text.trim().is_empty() || text.contains('\n') {
+                    plain.text(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => plain.newline(),
+            Event::Rule => {
+                plain.blank_line();
+                plain.text("────────");
+                plain.blank_line();
+            }
+            Event::TaskListMarker(checked) => {
+                plain.text(if checked { "[x] " } else { "[ ] " });
+            }
+            Event::FootnoteReference(name) => plain.text(&format!("[{name}]")),
+        }
+    }
+    let _ = image_depth;
+    // Collapse 3+ blank lines (quoted or not) and trim the tail.
+    let mut lines: Vec<&str> = plain.out.lines().collect();
+    while lines.last().is_some_and(|line| line.trim().trim_matches('>').trim().is_empty()) {
+        lines.pop();
+    }
+    let mut result = String::new();
+    let mut blank_run = 0usize;
+    for line in lines {
+        let blank = line.trim().trim_matches('>').trim().is_empty();
+        blank_run = if blank { blank_run + 1 } else { 0 };
+        if blank_run > 1 {
+            continue;
+        }
+        result.push_str(line.trim_end());
+        result.push('\n');
+    }
+    result.trim_end().to_string()
 }
 
 /// Snippet helper used by tests and callers that only need a preview before storing.
@@ -4600,11 +5016,94 @@ JVBERi0xLjQ=\r\n\
     #[test]
     fn markdown_to_html_renders_markup() {
         let out = markdown_to_html("# 標題\n\n**粗體** 與 [連結](https://example.com)\n\n- 項目一\n- 項目二");
-        assert!(out.contains("<h1>標題</h1>"));
+        assert!(out.contains(">標題</h1>"));
         assert!(out.contains("<strong>粗體</strong>"));
         assert!(out.contains("href=\"https://example.com\""));
-        assert!(out.contains("<li>項目一</li>"));
+        assert!(out.contains(">項目一</li>"));
     }
+    #[test]
+    fn markdown_to_html_styles_tables_quotes_and_drops_local_or_unsafe_refs() {
+        let out = markdown_to_html(
+            "回覆內容 **粗體**\n\n| 項目 | 金額 |\n| --- | ---: |\n| 午餐 | 120 |\n\n> 原文引用\n\n![截圖](/api/emails/m1/attachments/a1)\n\n[本機連結](/api/emails/m1) 與 [危險](javascript:alert(1)) 與 [正常](https://example.com)\n\n<script>alert(1)</script>尾巴",
+        );
+        assert!(out.contains("<table style="), "{out}");
+        assert!(out.contains("<th style=") && out.contains("text-align:right"), "{out}");
+        assert!(out.contains("<blockquote style="), "{out}");
+        assert!(out.contains("[圖片：截圖]"), "{out}");
+        assert!(!out.contains("/api/"), "{out}");
+        assert!(!out.contains("javascript:"), "{out}");
+        assert!(!out.contains("<script"), "{out}");
+        assert!(out.contains("href=\"https://example.com\""), "{out}");
+        assert!(out.contains("本機連結") && out.contains("危險"), "{out}");
+    }
+
+    #[test]
+    fn markdown_to_plain_text_is_readable_without_markdown_syntax() {
+        let plain = markdown_to_plain_text(
+            "# 標題\n\n你好 **粗體**，請看 [文件](https://example.com/doc)。\n\n- 項目一\n- [x] 已完成\n\n| 項目 | 金額 |\n| --- | ---: |\n| 午餐 | 120 |\n\n---\n\n在 2026-12-30，寄件人寫道：\n\n> 原文 **引用**\n> 第二行\n\n![截圖](/api/emails/m1/attachments/a1)",
+        );
+        assert!(plain.contains("標題"), "{plain}");
+        assert!(plain.contains("你好 粗體，請看 文件 (https://example.com/doc)。"), "{plain}");
+        assert!(plain.contains("- 項目一"), "{plain}");
+        assert!(plain.contains("[x] 已完成"), "{plain}");
+        assert!(plain.contains("項目\t金額"), "{plain}");
+        assert!(plain.contains("午餐\t120"), "{plain}");
+        assert!(plain.contains("> 原文 引用"), "{plain}");
+        assert!(plain.contains("[圖片：截圖]"), "{plain}");
+        for syntax in ["**", "](", "| ---", "# 標題", "/api/"] {
+            assert!(!plain.contains(syntax), "plain still exposes {syntax}: {plain}");
+        }
+    }
+
+    #[test]
+    fn outgoing_message_is_multipart_alternative_html_and_plain() {
+        let email = Email {
+            id: "m-out".into(), thread_id: "t-out".into(), folder: "sent".into(),
+            from: Contact::new("Ken", "ken@example.com"), from_all: vec![], reply_to: vec![],
+            to: vec![Contact::new("對方", "peer@example.com")], cc: vec![], bcc: vec![],
+            subject: "Re: 測試".into(), snippet: String::new(), date: Utc::now(),
+            date_suspect: false, read: true, starred: false, important: false,
+            labels: vec![],
+            attachments: vec![Attachment {
+                id: "img1".into(), name: "圖.png".into(), mime: "image/png".into(), size: 4,
+                kind: "image".into(), office: false, content_id: None,
+            }],
+            category: "primary".into(), cover: None,
+            message_id: Some("out@example.com".into()),
+            imap_uid: None, uid_validity: None, imap_folder: None, imap_locations: vec![],
+            account_key: None, remote_deleted: false, raw_sha256: None, raw_size: None,
+            calendar: None, auth: None,
+            body_md: "回覆 **粗體** 與 [連結](https://example.com)\n\n| 項目 | 金額 |\n| --- | --- |\n| 午餐 | 120 |\n\n![圖](/api/uploads/img1)\n\n> 原文引用".into(),
+            has_html: false, body_loaded: true,
+        };
+        let attachments = vec![(email.attachments[0].clone(), vec![0x89, b'P', b'N', b'G'])];
+        let message = build_smtp_message(&email, Some("orig@example.com"), &attachments, None)
+            .expect("build outgoing message");
+        let eml = String::from_utf8_lossy(&message.formatted()).to_string();
+        for header in [
+            "multipart/related",
+            "multipart/alternative",
+            "text/plain",
+            "text/html",
+            "image/png",
+            "cid:img1",
+            "In-Reply-To: <orig@example.com>",
+        ] {
+            assert!(eml.contains(header), "EML missing {header}:\n{eml}");
+        }
+        // Decode through our own parser: the HTML part must carry real
+        // markup (table/strong/cid image), not Markdown source.
+        let parsed = parse_fetched_message(
+            &message.formatted(), "Sent", "sent", true, false, vec![], None, None, None,
+        )
+        .expect("parse outgoing EML");
+        let html = parsed.body_html.expect("HTML part present");
+        assert!(html.contains("<strong>粗體</strong>"), "{html}");
+        assert!(html.contains("<table"), "{html}");
+        assert!(html.contains("cid:img1"), "{html}");
+        assert!(!html.contains("**"), "{html}");
+    }
+
 
 
     #[test]
@@ -4980,6 +5479,7 @@ JVBERi0xLjQ=\r\n\
         assert_eq!(guess_special_use("Junk Mail", Some("/")), Some("junk"));
         assert_eq!(guess_special_use("Junk Email", Some("/")), Some("junk"));
         assert_eq!(guess_special_use("已刪除的郵件", Some("/")), Some("trash"));
+        assert_eq!(guess_special_use("刪除的郵件", Some("/")), Some("trash"));
         assert_eq!(guess_special_use("專案/曜星", Some("/")), None);
         assert_eq!(guess_special_use("INBOX.Archive", Some(".")), Some("archive"));
     }
