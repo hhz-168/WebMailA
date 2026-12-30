@@ -1064,6 +1064,7 @@
   {:else}
     <div class="reader-scroll scroll-area" bind:this={scrollEl}>
       <div class="reader-inner">
+        <div class="reader-sticky-head">
         <header class="subject-block">
           <h1 class="thread-subject" title={thread.subject}>{#each highlightParts(thread.subject, searchQuery, 'subject') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</h1>
           {#if summary}
@@ -1154,6 +1155,7 @@
             </span>
           </div>
         {/if}
+        </div>
 
         <div class="messages">
           {#if groupOlder}
@@ -1723,10 +1725,28 @@
   }
 
   .reader-inner {
+    --reader-pad-y: 16px;
+    --reader-pad-x: 34px;
     max-width: 840px;
     margin: 0 auto;
-    padding: 16px 34px 28px;
+    padding: var(--reader-pad-y) var(--reader-pad-x) 28px;
     animation: fade-up 0.32s var(--ease-out);
+  }
+
+  /* Subject row (+ search hit bar when searching) stays pinned at
+     the reader top while the body scrolls underneath (Ken:
+     郵件標題要一直在最上方，不應該 scroll 跑掉). One sticky wrapper
+     for both rows so they never overlap and keep their order.
+     Negative margins cancel .reader-inner padding so the opaque
+     background spans the full column width and flush to the top;
+     scrolled text cannot peek above or beside it. */
+  .reader-sticky-head {
+    position: sticky;
+    top: 0;
+    z-index: 7;
+    margin: calc(-1 * var(--reader-pad-y)) calc(-1 * var(--reader-pad-x)) 0;
+    padding: var(--reader-pad-y) var(--reader-pad-x) 0;
+    background: linear-gradient(180deg, var(--surface) 0%, var(--paper) 100%);
   }
 
   /* ---------- Subject block (Outlook-style single row) ---------- */
@@ -1813,11 +1833,6 @@
      into --card) so scrolled text does not show through; themes all
      redefine --card/--ember, so light/dark both stay readable. */
   .search-hit-bar {
-    position: sticky;
-    /* Flush with the reader top when stuck: a floating gap would let
-       half a line of body text peek above the bar while scrolling. */
-    top: 0;
-    z-index: 6;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -2862,7 +2877,10 @@
   }
 
   @media (max-width: 1180px) {
-    .reader-inner,
+    .reader-inner {
+      --reader-pad-y: 24px;
+      --reader-pad-x: 24px;
+    }
     .raw-inner {
       padding: 24px 24px 24px;
     }
@@ -2878,7 +2896,11 @@
   }
 
   @media (max-width: 620px) {
-    .reader-inner,
+    .reader-inner {
+      --reader-pad-y: 20px;
+      --reader-pad-x: 16px;
+      padding-bottom: 22px;
+    }
     .raw-inner {
       padding: 20px 16px 22px;
     }
@@ -3371,7 +3393,9 @@
 
   /* ---------- Compact density (Outlook-like) ---------- */
   :global(html[data-density='compact']) .reader-inner {
-    padding: 10px 26px 20px;
+    --reader-pad-y: 10px;
+    --reader-pad-x: 26px;
+    padding-bottom: 20px;
   }
   :global(html[data-density='compact']) .subject-block {
     padding-bottom: 7px;
