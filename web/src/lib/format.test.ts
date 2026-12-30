@@ -5,6 +5,7 @@ import {
   buildReplyBody,
   formatInviteWhen,
   formatRelative,
+  folderLabel,
   formatShortDate,
   forwardSubject,
   highlightParts,
@@ -17,6 +18,11 @@ import {
 import type { CalendarInvite } from './types'
 
 describe('markdown mail formatting helpers', () => {
+  it('names the trash folder 刪除的郵件 (Outlook), distinct from 垃圾郵件', () => {
+    expect(folderLabel('trash')).toBe('刪除的郵件')
+    expect(folderLabel('junk')).toBe('垃圾郵件')
+  })
+
   it('adds reply and forward prefixes only once', () => {
     expect(replySubject('季度檢討')).toBe('Re: 季度檢討')
     expect(replySubject('Re: 季度檢討')).toBe('Re: 季度檢討')

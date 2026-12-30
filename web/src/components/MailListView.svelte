@@ -372,7 +372,7 @@
       case 'junk':
         return '垃圾郵件'
       case 'trash':
-        return '垃圾桶'
+        return '刪除的郵件'
       case 'all':
         return '所有郵件'
       default:
@@ -666,7 +666,7 @@
       </div>
       <div class="header-meta">
         {#if labelInfo}
-          <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的${displayModeState.mode === 'single' ? '郵件' : '對話'}（所有資料夾，垃圾桶/垃圾郵件除外）`}>
+          <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的${displayModeState.mode === 'single' ? '郵件' : '對話'}（所有資料夾，「刪除的郵件」/垃圾郵件除外）`}>
             <span class="tag-dot" style:background={safeLabelColor(labelInfo.color)}></span>
             <span class="search-chip-text">標籤：{labelInfo.name}</span>
           </span>

@@ -151,7 +151,7 @@
                   ? '封存'
                   : id === 'junk'
                     ? '垃圾郵件'
-                    : '垃圾桶',
+                    : '刪除的郵件',
         icon: FOLDER_ICONS[id],
         hint: id === 'inbox' ? `${unread} 封未讀` : `${unread} 封未讀 · 共 ${total} 封`,
         count: unread,

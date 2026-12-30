@@ -145,7 +145,7 @@ export const FOLDER_META: Record<string, { label: string; description: string }>
   drafts: { label: '草稿', description: '尚未寄出的草稿' },
   archive: { label: '封存', description: '已處理、留待日後查閱' },
   junk: { label: '垃圾郵件', description: '被過濾的郵件' },
-  trash: { label: '垃圾桶', description: '已刪除的郵件' },
+  trash: { label: '刪除的郵件', description: '刪除後暫存於此，可還原或永久刪除' },
   all: { label: '所有郵件', description: '收件匣、封存與已寄出' }
 }
 
@@ -297,7 +297,7 @@ export const KEYBOARD_HINTS: Array<{ keys: string; label: string }> = [
   { keys: 'J / K', label: '下一封 / 上一封' },
   { keys: 'Enter', label: '開啟並標示已讀' },
   { keys: 'E', label: '封存' },
-  { keys: '#', label: '移至垃圾桶' },
+  { keys: '#', label: '移至「刪除的郵件」' },
   { keys: 'R', label: '回覆' },
   { keys: 'S', label: '加星號' },
   { keys: 'C', label: '撰寫新郵件' },

@@ -2037,7 +2037,7 @@ async fn move_to_folder(
         if !standard {
             return error_json(
                 StatusCode::BAD_REQUEST,
-                "目標資料夾不存在或不允許：請先探索伺服器資料夾，或選擇標準資料夾（收件匣/封存/垃圾桶/垃圾郵件/寄件備份/草稿）",
+                "目標資料夾不存在或不允許：請先探索伺服器資料夾，或選擇標準資料夾（收件匣/封存/刪除的郵件/垃圾郵件/寄件備份/草稿）",
             );
         }
         // A standard view may still carry a server path from the UI; it is

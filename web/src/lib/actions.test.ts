@@ -489,7 +489,8 @@ describe('bulk confirm threshold', () => {
   })
   it('message names the count and destination', () => {
     expect(bulkConfirmMessage('trash', 42)).toContain('42')
-    expect(bulkConfirmMessage('trash', 42)).toContain('垃圾桶')
+    expect(bulkConfirmMessage('trash', 42)).toContain('移至「刪除的郵件」')
+    expect(bulkConfirmMessage('trash', 42)).not.toContain('垃圾桶')
     expect(bulkConfirmMessage('archive', 21)).toContain('封存')
     expect(bulkConfirmMessage('trash', 42)).toContain('42 個對話')
     expect(bulkConfirmMessage('trash', 42, 'single')).toContain('42 封郵件')

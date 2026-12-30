@@ -59,7 +59,7 @@
     drafts: '草稿',
     archive: '封存',
     junk: '垃圾郵件',
-    trash: '垃圾桶'
+    trash: '刪除的郵件'
   }
 
   function rowState(path: string, info: ImapFolderInfo | null): { disabled: boolean; note: string } {

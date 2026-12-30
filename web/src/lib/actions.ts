@@ -80,7 +80,7 @@ function folderReason(
       case 'drafts':
         return `草稿不能${verb}，請先寄出或刪除草稿`
       case 'trash':
-        return `垃圾桶裡的郵件不能${verb}，請先還原`
+        return `「刪除的郵件」裡的郵件不能${verb}，請先還原`
       case 'junk':
         return `垃圾郵件不能${verb}，請先標示為不是垃圾郵件`
       case 'archive':
@@ -524,7 +524,7 @@ export function bulkConfirmMessage(
   displayMode: DisplayMode = 'thread'
 ): string {
   const verb =
-    action === 'archive' ? '封存' : action === 'trash' ? '移至垃圾桶' : '移至垃圾郵件'
+    action === 'archive' ? '封存' : action === 'trash' ? '移至「刪除的郵件」' : '移至垃圾郵件'
   const unit = displayMode === 'single' ? `${count} 封郵件` : `${count} 個對話`
   return `確定要將選取的 ${unit}${verb}嗎？完成後可用通知上的「復原」移回原位置。`
 }

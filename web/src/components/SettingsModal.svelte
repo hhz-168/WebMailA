@@ -264,7 +264,7 @@
   const SPECIAL_LABELS: Record<string, string> = {
     sent: '已寄出',
     drafts: '草稿',
-    trash: '垃圾桶',
+    trash: '刪除的郵件',
     junk: '垃圾郵件',
     archive: '封存',
     all: '全部郵件（虛擬）',
