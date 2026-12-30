@@ -29,8 +29,8 @@ const BASE_STYLE: &str = r#"
   body { font-family: "Manrope", "Segoe UI", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif; color: var(--ink); background: var(--ivory); }
   .bar { height: 58px; display: flex; align-items: center; gap: 14px; padding: 0 18px; background: #FFFDF8; border-bottom: 1px solid var(--sand); position: relative; z-index: 5; }
   .brand { display: flex; align-items: center; gap: 9px; font-weight: 750; letter-spacing: -0.02em; font-size: 15px; white-space: nowrap; }
-  .mark { width: 26px; height: 26px; border-radius: 9px; background: var(--forest); display: grid; place-items: center; color: #FFFDF8; }
-  .mark svg { width: 15px; height: 15px; }
+  .mark { width: 26px; height: 26px; display: grid; place-items: center; }
+  .mark svg { width: 26px; height: 26px; display: block; }
   .divider { width: 1px; height: 22px; background: var(--sand); }
   .doc { min-width: 0; display: flex; align-items: center; gap: 10px; flex: 1; }
   .doc-name { font-size: 14px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -44,6 +44,9 @@ const BASE_STYLE: &str = r#"
 "#;
 
 /// Full-page host for an OnlyOffice editing session.
+/// The brand mark is an inline copy of `web/public/favicon.svg`
+/// (chicken logo) — the Docker server build has no `web/` tree,
+/// so it cannot include_str! the file; keep the two in sync.
 pub fn editor_html(session: &EditorSession) -> String {
     let config_json = serde_json::to_string(&session.config)
         .unwrap_or_else(|_| "{}".to_string())
@@ -81,11 +84,12 @@ pub fn editor_html(session: &EditorSession) -> String {
     };
 
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <title>{filename} · OnlyOffice · WebMailA</title>
 <style>
 {BASE_STYLE}
@@ -95,6 +99,10 @@ pub fn editor_html(session: &EditorSession) -> String {
   #office-editor > iframe {{ width: 100% !important; height: 100% !important; border: 0; }}
   .overlay {{ position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; text-align: center; padding: 28px; background: radial-gradient(circle at 30% 20%, #FCF9F2, #EFE9DD); z-index: 2; transition: opacity .25s ease, visibility .25s ease; }}
   .overlay.hidden {{ opacity: 0; visibility: hidden; pointer-events: none; }}
+  .overlay.compact {{ inset: auto 16px 16px auto; flex-direction: row; gap: 10px; padding: 10px 14px; border-radius: 999px; background: rgba(255,253,248,.94); box-shadow: 0 10px 30px rgba(19,32,25,.16); pointer-events: none; }}
+  .overlay.compact .spinner {{ width: 16px; height: 16px; border-width: 2px; flex-shrink: 0; }}
+  .overlay.compact h2 {{ font-size: 13px; white-space: nowrap; }}
+  .overlay.compact p {{ display: none; }}
   .spinner {{ width: 34px; height: 34px; border-radius: 50%; border: 3px solid #D9D1C2; border-top-color: var(--forest); animation: spin 0.8s linear infinite; }}
   @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
   .overlay h2 {{ margin: 0; font-size: 18px; letter-spacing: -0.02em; }}
@@ -112,9 +120,7 @@ pub fn editor_html(session: &EditorSession) -> String {
 <body>
   <header class="bar">
     <div class="brand">
-      <span class="mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg>
-      </span>
+      <span class="mark" aria-hidden="true"><svg viewBox="0 0 1024 1024"><defs><linearGradient id="oo-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FBD020"/><stop offset="1" stop-color="#F59E0B"/></linearGradient><linearGradient id="oo-env" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2B7CD3"/><stop offset="1" stop-color="#1E6EB4"/></linearGradient><clipPath id="oo-round"><rect width="1024" height="1024" rx="236"/></clipPath></defs><g clip-path="url(#oo-round)"><rect width="1024" height="1024" fill="url(#oo-bg)"/><circle cx="880" cy="120" r="260" fill="#FFFFFF" opacity="0.16"/><ellipse cx="512" cy="610" rx="300" ry="340" fill="#FFFDF8"/><circle cx="389" cy="205" r="92" fill="#E12832"/><circle cx="512" cy="143" r="108" fill="#E12832"/><circle cx="635" cy="205" r="92" fill="#E12832"/><ellipse cx="300" cy="604" rx="54" ry="34" fill="#FFC9D4" opacity="0.85"/><ellipse cx="724" cy="604" rx="54" ry="34" fill="#FFC9D4" opacity="0.85"/><ellipse cx="369" cy="492" rx="40" ry="50" fill="#232028"/><ellipse cx="655" cy="492" rx="40" ry="50" fill="#232028"/><circle cx="357" cy="476" r="11" fill="#FFFDF8"/><circle cx="643" cy="476" r="11" fill="#FFFDF8"/><path d="M430 573 L594 573 L512 717 Z" fill="#F98C14" stroke="#F98C14" stroke-width="26" stroke-linejoin="round"/><ellipse cx="478" cy="748" rx="34" ry="72" fill="#E12832"/><ellipse cx="546" cy="748" rx="34" ry="72" fill="#E12832"/><rect x="297" y="799" width="430" height="246" rx="34" fill="url(#oo-env)"/><path d="M315 817 L512 922 L709 817" fill="none" stroke="#FFFDF8" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/></g></svg></span>
       <span>WebMailA</span>
     </div>
     <span class="divider"></span>
@@ -130,15 +136,15 @@ pub fn editor_html(session: &EditorSession) -> String {
     <div id="office-editor"></div>
     <div class="overlay" id="overlay">
       <div class="spinner" id="spinner" aria-hidden="true"></div>
-      <h2>正在啟動 OnlyOffice 編輯器</h2>
-      <p>正在向 Document Server 取得編輯器資源，第一次載入可能需要幾秒鐘。</p>
+      <h2 id="overlay-title">正在啟動 OnlyOffice 編輯器</h2>
+      <p id="overlay-text">正在向 Document Server 取得編輯器資源，第一次載入可能需要幾秒鐘。</p>
     </div>
     <div class="failure" id="failure" role="alert">
       <div class="emoji">!</div>
       <h1>無法載入 OnlyOffice 編輯器</h1>
       <p id="failure-message">瀏覽器無法連線到 Document Server。請確認 OnlyOffice 服務已啟動，且 <code>WEBMAIL_ONLYOFFICE_PUBLIC_URL</code> 是瀏覽器可存取的網址。</p>
       <p class="hint" id="failure-detail"></p>
-      {download_btn}<a class="btn" href="javascript:window.close()">關閉分頁</a>
+      <a class="btn" href="javascript:location.reload()">重新載入</a> {download_btn}<a class="btn" href="javascript:window.close()">關閉分頁</a>
     </div>
   </main>
   <script>
@@ -150,15 +156,73 @@ pub fn editor_html(session: &EditorSession) -> String {
       var failureDetail = document.getElementById('failure-detail');
       var statusEl = document.getElementById('status');
       var failed = false;
+      var started = false;
+      var appReady = false;
+      var ready = false;
+      var t0 = Date.now();
+      var stage = '連線 Document Server';
+      var overlayTitle = document.getElementById('overlay-title');
+      var overlayText = document.getElementById('overlay-text');
+      function elapsed() {{ return Math.round((Date.now() - t0) / 1000); }}
+      function setStage(next, detail) {{
+        stage = next;
+        overlayTitle.textContent = next + '（' + elapsed() + ' 秒）';
+        if (detail) overlayText.textContent = detail;
+        statusEl.textContent = 'OnlyOffice · ' + next + '…';
+      }}
+      var ticker = setInterval(function () {{
+        if (!ready && !failed) setStage(stage);
+      }}, 1000);
       function fail(message) {{
-        if (failed) return;
+        if (failed || ready) return;
         failed = true;
+        clearInterval(ticker);
         overlay.classList.add('hidden');
         failure.classList.add('show');
         if (message) failureDetail.textContent = message;
-        statusEl.textContent = '連線失敗';
+        statusEl.textContent = '載入失敗';
       }}
       window.__webmailOfficeFail = fail;
+      // Editor events are callbacks, not part of the signed config
+      // claims, so they are attached here rather than in the JWT.
+      // Keep the loading overlay up until the document itself is
+      // ready: hiding it as soon as api.js loads left large
+      // presentations sitting on grey slide placeholders with a
+      // misleading "已連線" status, indistinguishable from a broken
+      // editor, and a documentOpen failure never surfaced at all.
+      config.events = {{
+        onAppReady: function () {{
+          // Editor UI is up; document conversion may still be
+          // running server-side. Shrink the overlay to a corner
+          // pill so the editor's own progress / error dialog is
+          // visible instead of being covered by a full-screen
+          // spinner that looks like a hang.
+          appReady = true;
+          window.__webmailOfficeAppReady = true;
+          overlay.classList.add('compact');
+          setStage('文件轉換中', 'Document Server 正在轉換文件，簡報第一次開啟需要較久。');
+        }},
+        onDocumentReady: function () {{
+          ready = true;
+          failed = false;
+          clearInterval(ticker);
+          try {{ sessionStorage.removeItem(retryKey); }} catch (e) {{}}
+          overlay.classList.add('hidden');
+          failure.classList.remove('show');
+          statusEl.textContent = 'OnlyOffice · 已載入';
+          window.__webmailOfficeReady = true;
+        }},
+        onError: function (event) {{
+          var data = (event && event.data) || {{}};
+          var detail = 'OnlyOffice 錯誤';
+          if (data.errorCode) detail += ' ' + data.errorCode;
+          if (data.errorDescription) detail += '：' + data.errorDescription;
+          fail(detail);
+        }},
+        onWarning: function (event) {{
+          if (window.console && console.warn) console.warn('OnlyOffice warning', event && event.data);
+        }}
+      }};
       var script = document.createElement('script');
       script.src = apiUrl;
       script.async = true;
@@ -167,12 +231,25 @@ pub fn editor_html(session: &EditorSession) -> String {
           if (!window.DocsAPI || typeof window.DocsAPI.DocEditor !== 'function') {{
             throw new Error('api.js 已載入，但找不到 DocsAPI.DocEditor');
           }}
-          overlay.classList.add('hidden');
-          failure.classList.remove('show');
-          failed = false;
           new window.DocsAPI.DocEditor('office-editor', config);
-          statusEl.textContent = 'OnlyOffice · 已連線';
-          window.__webmailOfficeReady = true;
+          started = true;
+          window.__webmailOfficeStarted = true;
+          setStage('啟動編輯器', '編輯器資源已載入，正在建立文件工作階段。');
+          // If the editor app itself never comes up (stuck
+          // websocket/auth/session in this browser profile), one
+          // automatic reload with a fresh view session usually
+          // clears it. Only retry once per attachment per 5
+          // minutes so a genuinely down server still surfaces
+          // the failure UI instead of looping.
+          setTimeout(function () {{
+            if (ready || failed || appReady) return;
+            var last = 0;
+            try {{ last = Number(sessionStorage.getItem(retryKey) || 0); }} catch (e) {{}}
+            if (Date.now() - last < 5 * 60 * 1000) return;
+            try {{ sessionStorage.setItem(retryKey, String(Date.now())); }} catch (e) {{}}
+            setStage('自動重新載入', '編輯器未回應，正在以新工作階段重新載入一次。');
+            setTimeout(function () {{ location.reload(); }}, 600);
+          }}, 20000);
         }} catch (err) {{
           fail(err && err.message ? err.message : String(err));
         }}
@@ -180,14 +257,21 @@ pub fn editor_html(session: &EditorSession) -> String {
       script.onerror = function () {{
         fail('無法載入 ' + apiUrl);
       }};
+      var retryKey = 'webmaila-office-retry:' + location.pathname + location.search;
       document.head.appendChild(script);
       setTimeout(function () {{
-        if (!window.__webmailOfficeReady) fail('連線逾時：' + apiUrl);
+        if (!started) fail('連線逾時：' + apiUrl);
       }}, 25000);
+      setTimeout(function () {{
+        if (!appReady && !ready) fail('編輯器啟動逾時：Document Server 未回應（已自動重新載入一次），可重新載入或下載附件。');
+      }}, 50000);
+      setTimeout(function () {{
+        if (!ready) fail('文件載入逾時：Document Server 未在 120 秒內開啟文件（階段：' + stage + '），可重新載入或下載附件。');
+      }}, 120000);
     }})();
   </script>
 </body>
-</html>"#
+</html>"##
     )
 }
 
@@ -264,8 +348,26 @@ mod tests {
         let html = editor_html(&session());
         assert!(html.contains(r#"href="/api/office/download?token=abc.def""#), "{html}");
         assert!(html.contains("下載附件"));
+        assert!(html.contains("重新載入"));
         // A late load after the timeout dismisses the failure UI.
         assert!(html.contains("failure.classList.remove('show')"));
+    }
+
+    #[test]
+    fn editor_waits_for_document_ready_and_surfaces_errors() {
+        // The loading overlay must stay until onDocumentReady (not
+        // just api.js load), and a documentOpen failure must reach
+        // the failure UI instead of leaving grey placeholders.
+        let html = editor_html(&session());
+        assert!(html.contains("onDocumentReady"), "{html}");
+        assert!(html.contains("onAppReady"), "{html}");
+        assert!(html.contains("onError"), "{html}");
+        assert!(html.contains("文件載入逾時"), "{html}");
+        assert!(html.contains("文件轉換中"), "{html}");
+        assert!(html.contains("自動重新載入"), "{html}");
+        // Chicken logo, not the old envelope mark.
+        assert!(html.contains("#FBD020"), "{html}");
+        assert!(!html.contains("m4 7 8 6 8-6"), "{html}");
     }
 
     #[test]

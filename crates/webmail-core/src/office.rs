@@ -6,6 +6,7 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -215,8 +216,34 @@ pub fn build_editor_session(
     let display_name = attachment.name.trim().trim_end_matches([' ', '.']).to_string();
     let can_edit = editable(&ext) && requested_mode != Some("view");
     let mode = if can_edit { "edit" } else { "view" };
+    // Edit sessions keep a deterministic key: two tabs editing the
+    // same attachment must land in the same Document Server session
+    // (co-editing), and the callback reference is bound to that key.
+    // View sessions are read-only and never save, so give each one a
+    // fresh key instead. Reusing the deterministic key for viewing
+    // meant reopening an attachment could rejoin a Document Server
+    // session that was still closing / stuck opening (the editor
+    // then sits on grey placeholders forever, with no error) — most
+    // visible on large presentations (ppt/pptx), whose conversion
+    // takes longest. A fresh view key always starts a clean session.
+    static VIEW_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+    let session_nonce = if can_edit {
+        String::new()
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("|view-{nanos}-{}", VIEW_SESSION_SEQ.fetch_add(1, Ordering::Relaxed))
+    };
     let mut hasher = Sha256::new();
-    hasher.update(format!("{}|{}|{}|{}|{}", email_id, attachment.id, attachment.size, version_stamp, mode).as_bytes());
+    hasher.update(
+        format!(
+            "{}|{}|{}|{}|{}{}",
+            email_id, attachment.id, attachment.size, version_stamp, mode, session_nonce
+        )
+        .as_bytes(),
+    );
     let key = hex::encode(&hasher.finalize()[..16]);
 
     let dl_token = cfg.sign_ref("download", email_id, &attachment.id, DOWNLOAD_TTL_SECS, None)?;
@@ -333,6 +360,31 @@ mod tests {
         assert_eq!(s.config["editorConfig"]["mode"], "view");
         let s = build_editor_session(&cfg(), "m-1", &attachment("old.doc"), "v1", None, "Alex", "a@b.c").unwrap();
         assert!(!s.can_edit);
+    }
+
+    #[test]
+    fn presentation_sessions_use_slide_type_and_fresh_view_keys() {
+        // pptx in view mode (the attachment-chip / OnlyOffice-button
+        // path) and legacy ppt (always view-only) must both map to
+        // the presentation editor, and each view open must get a
+        // fresh document key so it cannot rejoin a stuck/closing
+        // Document Server session for the same attachment.
+        for (name, ext) in [("deck.pptx", "pptx"), ("deck.ppt", "ppt")] {
+            let a = build_editor_session(&cfg(), "m-1", &attachment(name), "v1", Some("view"), "Alex", "a@b.c").unwrap();
+            let b = build_editor_session(&cfg(), "m-1", &attachment(name), "v1", Some("view"), "Alex", "a@b.c").unwrap();
+            assert_eq!(a.doc_type, "slide", "{name}");
+            assert_eq!(a.file_type, ext, "{name}");
+            assert_eq!(a.config["documentType"], "slide", "{name}");
+            assert_eq!(a.config["document"]["fileType"], ext, "{name}");
+            assert!(!a.can_edit, "{name}");
+            assert_ne!(a.doc_key, b.doc_key, "{name} view sessions must not reuse a document key");
+        }
+        // Edit sessions stay deterministic so two editing tabs share
+        // one Document Server session (co-editing / callback binding).
+        let a = build_editor_session(&cfg(), "m-1", &attachment("deck.pptx"), "v1", Some("edit"), "Alex", "a@b.c").unwrap();
+        let b = build_editor_session(&cfg(), "m-1", &attachment("deck.pptx"), "v1", Some("edit"), "Alex", "a@b.c").unwrap();
+        assert!(a.can_edit);
+        assert_eq!(a.doc_key, b.doc_key);
     }
 
     #[test]
