@@ -11,6 +11,27 @@
  */
 export type ReaderView = 'markdown' | 'html'
 
+/** Reader surface: normal message cards vs the raw .md file on disk. */
+export type ReaderTab = 'message' | 'markdown'
+
+/**
+ * The one merged display switch in the subject row. HTML/Markdown are
+ * rendered-body views; 'raw' is the .md file itself (front matter
+ * included). They are three distinct presentations, not two toggles.
+ */
+export type ReaderDisplayMode = 'html' | 'markdown' | 'raw'
+
+export function resolveReaderDisplayMode(
+  tab: ReaderTab,
+  view: ReaderView,
+  htmlAvailable: boolean
+): ReaderDisplayMode {
+  if (tab === 'markdown') return 'raw'
+  // Plain-text mail has no HTML part: Markdown is the effective view
+  // even when the global preference is HTML.
+  return view === 'html' && htmlAvailable ? 'html' : 'markdown'
+}
+
 export const READER_VIEW_STORAGE_KEY = 'webmaila.readerView'
 
 export function parseReaderView(raw: string | null | undefined): ReaderView {

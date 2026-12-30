@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    Archive,
     CalendarDays,
     Check,
     Clock,
@@ -9,35 +8,25 @@
     ChevronUp,
     Copy,
     Download,
-    Flag,
-    Forward,
     Inbox,
-    Mail,
-    MailOpen,
     MapPin,
     Paperclip,
     Pencil,
     Send,
     ShieldAlert,
-    Reply,
-    ReplyAll,
-    RotateCcw,
     RotateCw,
     Search,
-    Star,
-    Trash2,
     Users,
     X
   } from '@lucide/svelte'
   import Avatar from './Avatar.svelte'
   import MarkdownView from './MarkdownView.svelte'
   import AttachmentCard from './AttachmentCard.svelte'
-  import type { AppInfo, Attachment, AuthResults, BulkAction, CalendarInvite, Email, LabelInfo, ThreadDetail, ThreadSummary } from '@/lib/types'
+  import type { AppInfo, Attachment, AuthResults, CalendarInvite, Email, LabelInfo, ThreadDetail, ThreadSummary } from '@/lib/types'
   import {
     KEYBOARD_HINTS,
     contactLabel,
     contactName,
-    firstName,
     folderLabel,
     formatFullDate,
     highlightParts,
@@ -47,10 +36,16 @@
   } from '@/lib/format'
   import { api, attachmentUrl, copyText, ApiError } from '@/lib/api'
   import { ATTACHMENT_CHIP_LIMIT, collapsedAttachments, visibleAttachments } from '@/lib/attachments'
-  import { readerViewState, setReaderViewPref, type ReaderView } from '@/lib/readerView.svelte'
+  import {
+    readerViewState,
+    resolveReaderDisplayMode,
+    setReaderViewPref,
+    type ReaderDisplayMode,
+    type ReaderTab,
+    type ReaderView
+  } from '@/lib/readerView.svelte'
   import { densityState } from '@/lib/density.svelte'
   import { displayModeState } from '@/lib/displayMode.svelte'
-  import { threadQuickActions } from '@/lib/actions'
   import { safeLabelColor } from '@/lib/labels'
   import { pushToast } from '@/lib/toast.svelte'
   import { isImeComposing } from '@/lib/ime'
@@ -77,13 +72,7 @@
     appInfo: AppInfo | null
     accountEmail: string
     accountName: string
-    onReply: (email: Email) => void
-    onReplyAll: (email: Email) => void
-    onForward: (email: Email) => void
     onEditDraft: (email: Email) => void
-    onToggleStar: (summary: ThreadSummary) => void
-    onToggleImportant: (summary: ThreadSummary) => void
-    onQuickAction: (summary: ThreadSummary, action: BulkAction) => void
     onRemoveLabel: (summary: ThreadSummary, labelId: string) => void
     onViewAttachment: (emailId: string, attachment: Attachment) => void
     onOpenOffice: (emailId: string, attachment: Attachment, mode: 'edit' | 'view') => void
@@ -103,13 +92,7 @@
     appInfo,
     accountEmail,
     accountName,
-    onReply,
-    onReplyAll,
-    onForward,
     onEditDraft,
-    onToggleStar,
-    onToggleImportant,
-    onQuickAction,
     onRemoveLabel,
     onViewAttachment,
     onOpenOffice,
@@ -126,7 +109,7 @@
   // expands to the per-message list and folds back the same way.
   let showOlder = $state(false)
   let detailIds = $state<Set<string>>(new Set())
-  let tab = $state<'message' | 'markdown'>('message')
+  let tab = $state<ReaderTab>('message')
   let scrollEl: HTMLDivElement | undefined = $state()
   let markdownText = $state('')
   let markdownLoading = $state(false)
@@ -143,10 +126,6 @@
   const messages = $derived(thread?.messages ?? [])
   const latest = $derived(messages.length > 0 ? messages[messages.length - 1] : null)
   const latestFolder = $derived(latest?.folder ?? summary?.latestFolder ?? 'inbox')
-  const qa = $derived(
-    threadQuickActions(messages.length > 0 ? messages.map((m) => m.folder) : latestFolder)
-  )
-  const busyTitle = '上一項操作處理中，請稍候'
   const olderMessages = $derived(messages.slice(0, -1))
   // One older message keeps its own collapsed card (a group row
   // would just add a click); two or more fold into one row.
@@ -452,12 +431,56 @@
     return !noHtmlIds.has(email.id) && Boolean(email.hasHtml || hasOriginal(email))
   }
 
-  // The HTML/Markdown switch lives once in the subject row (not a
-  // row per message body); it targets the first expanded message
-  // that actually has an HTML part. The preference itself is global.
+  // One merged display switch lives in the subject row (right side):
+  // HTML / Markdown are the rendered-body views (the old HTML/Markdown
+  // toggle; preference is global), 原始檔 is the raw .md file on disk
+  // (the old 信件/Markdown tab's Markdown side, latest message only).
+  // HTML targets the first expanded message that actually has an
+  // HTML part; without one it is disabled and Markdown is effective.
   const viewToggleMsg = $derived(
     messages.find((m) => expandedIds.has(m.id) && canShowHtml(m)) ?? null
   )
+
+  const displayMode = $derived(
+    resolveReaderDisplayMode(tab, readerView, Boolean(viewToggleMsg))
+  )
+
+  function setDisplayMode(mode: ReaderDisplayMode) {
+    if (mode === 'raw') {
+      // Keep the HTML/Markdown preference: leaving 原始檔 returns to it.
+      tab = 'markdown'
+      return
+    }
+    tab = 'message'
+    if (mode === 'html') {
+      if (viewToggleMsg) setReaderView('html', viewToggleMsg)
+    } else if (viewToggleMsg) {
+      setReaderViewPref('markdown')
+    }
+    // No HTML part: Markdown is already the effective view, and
+    // clicking it must not overwrite the global HTML preference
+    // that other mail still uses.
+  }
+
+  function displayToggleKeydown(event: KeyboardEvent) {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    const modes: ReaderDisplayMode[] = viewToggleMsg
+      ? ['html', 'markdown', 'raw']
+      : ['markdown', 'raw']
+    const current = modes.indexOf(displayMode)
+    const next =
+      event.key === 'Home'
+        ? modes[0]
+        : event.key === 'End'
+          ? modes[modes.length - 1]
+          : modes[(current + (event.key === 'ArrowRight' ? 1 : -1) + modes.length) % modes.length]
+    event.preventDefault()
+    setDisplayMode(next)
+    const group = (event.currentTarget as HTMLElement).closest('.reader-view-toggle')
+    requestAnimationFrame(() =>
+      group?.querySelector<HTMLButtonElement>(`[data-display-mode="${next}"]`)?.focus()
+    )
+  }
 
   function setReaderView(view: ReaderView, email: Email) {
     setReaderViewPref(view)
@@ -829,7 +852,126 @@
 
 </script>
 
+{#snippet subjectHead(currentThread: ThreadDetail, showSearch: boolean)}
+  <div class="reader-sticky-head">
+    <header class="subject-block">
+      <h1 class="thread-subject" title={currentThread.subject}>{#each highlightParts(currentThread.subject, searchQuery, 'subject') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</h1>
+      {#if summary}
+        {#each summary.labels as lid (lid)}
+          {@const lm = labelMeta(lid)}
+          <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={`標籤：${lm.name}`}>
+            <span class="subject-label-dot" style:background={safeLabelColor(lm.color)}></span>
+            {lm.name}
+            <button
+              type="button"
+              class="subject-label-remove"
+              disabled={busy}
+              title={`移除標籤「${lm.name}」`}
+              aria-label={`移除標籤「${lm.name}」`}
+              onclick={() => summary && onRemoveLabel(summary, lm.id)}
+            >
+              <X size={10} strokeWidth={2.8} />
+            </button>
+          </span>
+        {/each}
+        {#if summary.draft}<span class="subject-chip draft">草稿</span>{/if}
+        {#if summary.important}<span class="subject-chip important">重要</span>{/if}
+      {/if}
+      {#if messages.length > 1}
+        <span class="subject-chip thread-count" title={`共 ${messages.length} 封郵件`}>{messages.length} 封</span>
+      {/if}
+      <div class="reader-view-toggle" role="tablist" aria-label="閱讀顯示方式">
+        <button
+          type="button"
+          role="tab"
+          data-display-mode="html"
+          aria-selected={displayMode === 'html'}
+          aria-label="HTML 內文"
+          tabindex={displayMode === 'html' ? 0 : -1}
+          class:active={displayMode === 'html'}
+          disabled={!viewToggleMsg}
+          title={viewToggleMsg ? '以原始 HTML 顯示內文' : '這封信沒有 HTML 內文，只能以 Markdown 顯示'}
+          onclick={() => setDisplayMode('html')}
+          onkeydown={displayToggleKeydown}
+        >HTML</button>
+        <button
+          type="button"
+          role="tab"
+          data-display-mode="markdown"
+          aria-selected={displayMode === 'markdown'}
+          aria-label="Markdown 內文"
+          tabindex={displayMode === 'markdown' ? 0 : -1}
+          class:active={displayMode === 'markdown'}
+          title="以 Markdown 顯示內文（渲染後）"
+          onclick={() => setDisplayMode('markdown')}
+          onkeydown={displayToggleKeydown}
+        >Markdown</button>
+        <button
+          type="button"
+          role="tab"
+          data-display-mode="raw"
+          aria-selected={displayMode === 'raw'}
+          aria-label="Markdown 原始檔"
+          tabindex={displayMode === 'raw' ? 0 : -1}
+          class:active={displayMode === 'raw'}
+          title={messages.length > 1
+            ? '查看磁碟上最新一封的 Markdown 原始檔（.md，含 YAML front matter）'
+            : '查看磁碟上的 Markdown 原始檔（.md，含 YAML front matter）'}
+          onclick={() => setDisplayMode('raw')}
+          onkeydown={displayToggleKeydown}
+        ><span class="md-tab-mark">.md</span>原始檔</button>
+      </div>
+    </header>
+
+    {#if showSearch && bodyTerms.length > 0}
+        <div class="search-hit-bar" role="status" aria-label="搜尋命中導覽">
+        <Search size={14} strokeWidth={2.2} />
+        {#if hitTotal > 0}
+          <span class="search-hit-count">
+            內文命中 {hitTotal} 處 · 第 {currentHit + 1} / {hitTotal} 處
+          </span>
+        {:else}
+          <span class="search-hit-count">內文無命中（可能命中主旨、寄件人或附件名稱）</span>
+        {/if}
+        {#if summary?.searchMatchCounts && summary.searchMatchCounts.total > 0}
+          <span
+            class="search-hit-breakdown"
+            title="搜尋結果列表的命中分計（符合搜尋的郵件）"
+          >
+            {[summary.searchMatchCounts.subject > 0 ? `主旨 ${summary.searchMatchCounts.subject}` : '', summary.searchMatchCounts.sender > 0 ? `寄件人 ${summary.searchMatchCounts.sender}` : '', summary.searchMatchCounts.body > 0 ? `內文 ${summary.searchMatchCounts.body}` : ''].filter(Boolean).join(' · ')}
+          </span>
+        {/if}
+        <span class="search-hit-nav">
+          <button
+            type="button"
+            disabled={hitTotal === 0}
+            onclick={() => goHit(-1)}
+            title="上一處命中"
+            aria-label="上一處命中"
+          >
+            <ChevronUp size={15} />
+            上一處
+          </button>
+          <button
+            type="button"
+            disabled={hitTotal === 0}
+            onclick={() => goHit(1)}
+            title="下一處命中"
+            aria-label="下一處命中"
+          >
+            下一處
+            <ChevronDown size={15} />
+          </button>
+        </span>
+        </div>
+    {/if}
+  </div>
+{/snippet}
+
 <section class="reader" aria-label="閱讀窗格">
+  <!-- Folder context only: reply/reply-all/forward and archive/delete/
+       junk/read/star/important/move/labels live once in the top
+       CommandBar; only original-mail actions stay on each card. -->
   <div class="reader-bar">
     <button type="button" class="icon-btn reader-back" onclick={onBack} title="回到郵件列表（Esc）" aria-label="回到郵件列表">
       <ChevronLeft size={19} />
@@ -845,113 +987,6 @@
       {:else if summary}
         <span class="crumb-sep">/</span>
         <span class="crumb-thread">對話</span>
-      {/if}
-    </div>
-
-    {#if thread}
-      <div class="reader-tabs" role="tablist" aria-label="閱讀模式">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'message'}
-          class:active={tab === 'message'}
-          onclick={() => (tab = 'message')}
-        >
-          <Mail size={14} strokeWidth={2.1} />
-          信件
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'markdown'}
-          class:active={tab === 'markdown'}
-          onclick={() => (tab = 'markdown')}
-          title="查看磁碟上的 Markdown 原始檔"
-        >
-          <span class="md-tab-mark">.md</span>
-          Markdown
-        </button>
-      </div>
-    {/if}
-
-    <div class="reader-actions">
-      {#if summary}
-        {#if qa.canStar}
-          <button
-            type="button"
-            class="icon-btn"
-            class:is-starred={summary.starred}
-            disabled={busy}
-            onclick={() => onToggleStar(summary)}
-            title={busy ? busyTitle : summary.starred ? '移除星號' : '加上星號 (S)'}
-            aria-label={summary.starred ? '移除星號' : '加上星號'}
-            aria-pressed={summary.starred}
-          >
-            <Star size={17} strokeWidth={2} fill={summary.starred ? 'currentColor' : 'none'} />
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            class:is-important={summary.important}
-            disabled={busy}
-            onclick={() => onToggleImportant(summary)}
-            title={busy ? busyTitle : summary.important ? '取消重要標記' : '標示為重要'}
-            aria-label={summary.important ? '取消重要標記' : '標示為重要'}
-            aria-pressed={summary.important}
-          >
-            <Flag size={16} strokeWidth={2} fill={summary.important ? 'currentColor' : 'none'} />
-          </button>
-        {/if}
-        {#if qa.canMarkReadToggle}
-          <button
-            type="button"
-            class="icon-btn"
-            disabled={busy}
-            onclick={() => onQuickAction(summary, summary.unread ? 'markRead' : 'markUnread')}
-            title={busy ? busyTitle : summary.unread ? '標示為已讀' : '標示為未讀 (U)'}
-            aria-label={summary.unread ? '標示為已讀' : '標示為未讀'}
-          >
-            {#if summary.unread}
-              <MailOpen size={16} />
-            {:else}
-              <Mail size={16} />
-            {/if}
-          </button>
-        {/if}
-        {#if qa.archiveAction}
-          <button
-            type="button"
-            class="icon-btn"
-            disabled={busy}
-            onclick={() => onQuickAction(summary, qa.archiveAction!)}
-            title={busy ? busyTitle : `${qa.archiveLabel}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
-            aria-label={qa.archiveLabel}
-          >
-            {#if qa.archiveAction === 'inbox'}<RotateCcw size={16} />{:else}<Archive size={16} />{/if}
-          </button>
-        {/if}
-        {#if qa.canJunk}
-          <button
-            type="button"
-            class="icon-btn"
-            disabled={busy}
-            onclick={() => onQuickAction(summary, 'junk')}
-            title={busy ? busyTitle : '回報為垃圾郵件'}
-            aria-label="回報為垃圾郵件"
-          >
-            <ShieldAlert size={16} />
-          </button>
-        {/if}
-        <button
-          type="button"
-          class="icon-btn"
-          disabled={busy}
-          onclick={() => onQuickAction(summary, qa.deleteAction)}
-          title={busy ? busyTitle : `${qa.deleteLabel}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
-          aria-label={qa.deleteLabel}
-        >
-          <Trash2 size={16} />
-        </button>
       {/if}
     </div>
   </div>
@@ -1019,6 +1054,7 @@
   {:else if tab === 'markdown'}
     <div class="raw-view scroll-area">
       <div class="raw-inner">
+        {@render subjectHead(thread, false)}
         <div class="raw-card">
           <div class="raw-head">
             <div class="raw-head-left">
@@ -1064,98 +1100,7 @@
   {:else}
     <div class="reader-scroll scroll-area" bind:this={scrollEl}>
       <div class="reader-inner">
-        <div class="reader-sticky-head">
-        <header class="subject-block">
-          <h1 class="thread-subject" title={thread.subject}>{#each highlightParts(thread.subject, searchQuery, 'subject') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</h1>
-          {#if summary}
-            {#each summary.labels as lid (lid)}
-              {@const lm = labelMeta(lid)}
-              <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={`標籤：${lm.name}`}>
-                <span class="subject-label-dot" style:background={safeLabelColor(lm.color)}></span>
-                {lm.name}
-                <button
-                  type="button"
-                  class="subject-label-remove"
-                  disabled={busy}
-                  title={`移除標籤「${lm.name}」`}
-                  aria-label={`移除標籤「${lm.name}」`}
-                  onclick={() => summary && onRemoveLabel(summary, lm.id)}
-                >
-                  <X size={10} strokeWidth={2.8} />
-                </button>
-              </span>
-            {/each}
-            {#if summary.draft}<span class="subject-chip draft">草稿</span>{/if}
-            {#if summary.important}<span class="subject-chip important">重要</span>{/if}
-          {/if}
-          {#if messages.length > 1}
-            <span class="subject-chip thread-count" title={`共 ${messages.length} 封郵件`}>{messages.length} 封</span>
-          {/if}
-          {#if viewToggleMsg}
-            <div class="reader-view-toggle" role="tablist" aria-label="內文檢視方式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={readerView === 'html'}
-                class:active={readerView === 'html'}
-                title="以原始 HTML 顯示內文"
-                onclick={() => viewToggleMsg && setReaderView('html', viewToggleMsg)}
-              >HTML</button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={readerView === 'markdown'}
-                class:active={readerView === 'markdown'}
-                title="以 Markdown 顯示內文"
-                onclick={() => viewToggleMsg && setReaderView('markdown', viewToggleMsg)}
-              >Markdown</button>
-            </div>
-          {/if}
-        </header>
-
-        {#if bodyTerms.length > 0}
-          <div class="search-hit-bar" role="status" aria-label="搜尋命中導覽">
-            <Search size={14} strokeWidth={2.2} />
-            {#if hitTotal > 0}
-              <span class="search-hit-count">
-                內文命中 {hitTotal} 處 · 第 {currentHit + 1} / {hitTotal} 處
-              </span>
-            {:else}
-              <span class="search-hit-count">內文無命中（可能命中主旨、寄件人或附件名稱）</span>
-            {/if}
-            {#if summary?.searchMatchCounts && summary.searchMatchCounts.total > 0}
-              <span
-                class="search-hit-breakdown"
-                title="搜尋結果列表的命中分計（符合搜尋的郵件）"
-              >
-                {[summary.searchMatchCounts.subject > 0 ? `主旨 ${summary.searchMatchCounts.subject}` : '', summary.searchMatchCounts.sender > 0 ? `寄件人 ${summary.searchMatchCounts.sender}` : '', summary.searchMatchCounts.body > 0 ? `內文 ${summary.searchMatchCounts.body}` : ''].filter(Boolean).join(' · ')}
-              </span>
-            {/if}
-            <span class="search-hit-nav">
-              <button
-                type="button"
-                disabled={hitTotal === 0}
-                onclick={() => goHit(-1)}
-                title="上一處命中"
-                aria-label="上一處命中"
-              >
-                <ChevronUp size={15} />
-                上一處
-              </button>
-              <button
-                type="button"
-                disabled={hitTotal === 0}
-                onclick={() => goHit(1)}
-                title="下一處命中"
-                aria-label="下一處命中"
-              >
-                下一處
-                <ChevronDown size={15} />
-              </button>
-            </span>
-          </div>
-        {/if}
-        </div>
+        {@render subjectHead(thread, true)}
 
         <div class="messages">
           {#if groupOlder}
@@ -1237,16 +1182,7 @@
                   <div class="msg-head-right">
                     <span class="msg-date" title={formatFullDate(msg.date)}>{formatShortDate(msg.date)}</span>
                     {#if msg.folder !== 'drafts'}
-                      <div class="msg-actions" role="group" aria-label="郵件動作">
-                        <button type="button" class="msg-action-btn primary" onclick={() => onReply(msg)} title="回覆" aria-label={`回覆 ${contactName(msg.from)} 的郵件「${msg.subject}」`}>
-                          <Reply size={15} strokeWidth={2.1} />
-                        </button>
-                        <button type="button" class="msg-action-btn" onclick={() => onReplyAll(msg)} title="全部回覆" aria-label={`全部回覆 ${contactName(msg.from)} 的郵件「${msg.subject}」`}>
-                          <ReplyAll size={15} strokeWidth={2.1} />
-                        </button>
-                        <button type="button" class="msg-action-btn" onclick={() => onForward(msg)} title="轉寄" aria-label={`轉寄 ${contactName(msg.from)} 的郵件「${msg.subject}」`}>
-                          <Forward size={15} strokeWidth={2.1} />
-                        </button>
+                      <div class="msg-actions" role="group" aria-label="原始郵件動作">
                         {#if hasOriginal(msg)}
                           <button
                             type="button"
@@ -1495,25 +1431,6 @@
           {/each}
         </div>
 
-        {#if latest && latest.folder !== 'drafts'}
-          <div class="quick-reply">
-            <Avatar name={accountName} email={accountEmail} size={34} />
-            <button type="button" class="quick-reply-box" onclick={() => onReply(latest)}>
-              <span class="quick-reply-placeholder">回覆 {firstName(latest.from)}…</span>
-              <span class="quick-reply-hint">
-                <span class="kbd">R</span>
-                以 Markdown 撰寫
-              </span>
-            </button>
-            <button type="button" class="icon-btn quick-reply-icon" onclick={() => onReplyAll(latest)} title="全部回覆" aria-label="全部回覆">
-              <ReplyAll size={17} />
-            </button>
-            <button type="button" class="icon-btn quick-reply-icon" onclick={() => onForward(latest)} title="轉寄" aria-label="轉寄">
-              <Forward size={17} />
-            </button>
-          </div>
-        {/if}
-
         <footer class="reader-foot">
           <span class="foot-dot"></span>
           {displayModeState.mode === 'single' ? '這封郵件已存成 Markdown 檔案' : '此對話的每一封郵件都已存成 Markdown 檔案'}（{rawPath(latest)}）
@@ -1646,44 +1563,6 @@
     opacity: 0.4;
   }
 
-  .reader-tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    margin: 0 auto;
-    padding: 3px;
-    border-radius: 11px;
-    background: rgba(var(--ink-rgb), 0.055);
-  }
-
-  .reader-tabs button {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 27px;
-    padding: 0 11px;
-    border-radius: 8px;
-    font-size: 12px;
-    font-weight: 650;
-    color: var(--muted);
-    white-space: nowrap;
-    transition:
-      background-color 0.16s var(--ease),
-      color 0.16s var(--ease),
-      box-shadow 0.16s var(--ease);
-  }
-
-  .reader-tabs button:hover {
-    color: var(--ink);
-  }
-
-  .reader-tabs button.active {
-    color: var(--forest);
-    font-weight: 750;
-    background: var(--card-strong);
-    box-shadow: 0 2px 8px -3px rgba(var(--ink-rgb), 0.22);
-  }
-
   .md-tab-mark {
     display: inline-flex;
     align-items: center;
@@ -1699,22 +1578,9 @@
     background: var(--ember-soft);
   }
 
-  .reader-tabs button.active .md-tab-mark {
+  .reader-view-toggle button.active .md-tab-mark {
     color: #fffaf2;
     background: var(--ember-solid);
-  }
-
-  .reader-actions :global(.icon-btn:disabled) {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-
-  .reader-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-left: auto;
-    flex: none;
   }
 
   .reader-scroll,
@@ -1724,7 +1590,8 @@
     overflow-y: auto;
   }
 
-  .reader-inner {
+  .reader-inner,
+  .raw-inner {
     --reader-pad-y: 16px;
     --reader-pad-x: 34px;
     max-width: 840px;
@@ -2062,15 +1929,6 @@
     background: rgba(var(--ink-rgb), 0.08);
   }
 
-  .msg-action-btn.primary {
-    color: var(--forest);
-  }
-
-  .msg-action-btn.primary:hover:not(:disabled) {
-    color: var(--forest);
-    background: rgba(var(--forest-rgb), 0.12);
-  }
-
   .msg-action-btn:disabled,
   .msg-action-btn.is-disabled {
     opacity: 0.38;
@@ -2357,67 +2215,6 @@
     border-top: 1px solid var(--line);
   }
 
-  /* ---------- Quick reply ---------- */
-  .quick-reply {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 20px;
-    padding: 9px 10px;
-    border-radius: 18px;
-    background: var(--card-strong);
-    border: 1px solid var(--line);
-    box-shadow: 0 14px 30px -24px rgba(20, 40, 30, 0.42);
-  }
-
-  .quick-reply-box {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    height: 38px;
-    padding: 0 13px;
-    border-radius: 12px;
-    background: rgba(var(--ink-rgb), 0.045);
-    border: 1px solid transparent;
-    color: var(--muted);
-    text-align: left;
-    min-width: 0;
-    transition:
-      background-color 0.16s var(--ease),
-      border-color 0.16s var(--ease);
-  }
-
-  .quick-reply-box:hover {
-    background: var(--paper);
-    border-color: rgba(var(--forest-rgb), 0.24);
-  }
-
-  .quick-reply-placeholder {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--ink-3);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .quick-reply-hint {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex: none;
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--faint);
-    white-space: nowrap;
-  }
-
-  .quick-reply-icon {
-    background: rgba(var(--ink-rgb), 0.045);
-  }
-
   .reader-foot {
     display: flex;
     align-items: center;
@@ -2442,11 +2239,12 @@
   .raw-inner {
     max-width: 840px;
     margin: 0 auto;
-    padding: 26px 34px 32px;
+    padding: var(--reader-pad-y) var(--reader-pad-x) 32px;
     animation: fade-up 0.28s var(--ease-out);
   }
 
   .raw-card {
+    margin-top: 12px;
     border-radius: 18px;
     overflow: hidden;
     background: linear-gradient(165deg, var(--code-1) 0%, var(--code-2) 100%);
@@ -2877,15 +2675,10 @@
   }
 
   @media (max-width: 1180px) {
-    .reader-inner {
+    .reader-inner,
+    .raw-inner {
       --reader-pad-y: 24px;
       --reader-pad-x: 24px;
-    }
-    .raw-inner {
-      padding: 24px 24px 24px;
-    }
-    .quick-reply-hint {
-      display: none;
     }
   }
 
@@ -2896,13 +2689,11 @@
   }
 
   @media (max-width: 620px) {
-    .reader-inner {
+    .reader-inner,
+    .raw-inner {
       --reader-pad-y: 20px;
       --reader-pad-x: 16px;
       padding-bottom: 22px;
-    }
-    .raw-inner {
-      padding: 20px 16px 22px;
     }
     .reader-bar {
       padding: 0 10px;
@@ -2912,37 +2703,19 @@
     .crumb-sep {
       display: none;
     }
-    /* Phone width: back + folder crumb + tabs + 5 action icons must
-       fit without clipping the folder name (「收件匣」was cut off).
-       Tabs collapse to icon/.md mark and actions shrink. */
     .reader-crumb {
       flex: 1 1 auto;
       min-width: 0;
     }
-    .reader-tabs {
-      margin: 0;
-      flex: none;
-    }
-    .reader-tabs button {
-      padding: 0 7px;
-      gap: 0;
-      font-size: 0;
-    }
-    .reader-tabs button :global(svg) {
-      width: 15px;
-      height: 15px;
-    }
-    .reader-tabs .md-tab-mark {
-      font-size: 9.5px;
-    }
-    .reader-actions {
-      gap: 1px;
-    }
-    .reader-actions :global(.icon-btn),
     .reader-back {
       width: 30px;
       height: 30px;
       padding: 0;
+    }
+    /* Merged display switch wraps under the subject (see below);
+       tighten it so HTML/Markdown/原始檔 fits one 390px row. */
+    .reader-view-toggle button {
+      padding: 2px 6px;
     }
     /* Subject gets its own full row; labels/toggle wrap below
        instead of squeezing it to a few characters. */
@@ -2971,9 +2744,6 @@
     }
     .shortcut-sheet {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .quick-reply-icon {
-      display: none;
     }
     /* Narrow: sticky hit bar must stay one compact row — drop the
        breakdown (still in the list chip hover), tighten spacing so
@@ -3324,6 +3094,9 @@
     background: var(--card);
   }
   .reader-view-toggle button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     min-height: 24px;
     padding: 2px 8px;
     border-radius: 6px;
@@ -3335,6 +3108,10 @@
   .reader-view-toggle button.active {
     color: var(--forest);
     background: var(--forest-mist);
+  }
+  .reader-view-toggle button:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
   }
   .html-view-frame {
     width: 100%;
@@ -3392,7 +3169,8 @@
   }
 
   /* ---------- Compact density (Outlook-like) ---------- */
-  :global(html[data-density='compact']) .reader-inner {
+  :global(html[data-density='compact']) .reader-inner,
+  :global(html[data-density='compact']) .raw-inner {
     --reader-pad-y: 10px;
     --reader-pad-x: 26px;
     padding-bottom: 20px;

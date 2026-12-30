@@ -305,6 +305,44 @@
     return out
   })
 
+  // Toolbar reply/reply-all/forward (Outlook-style split button) acts on
+  // the same single target as every other toolbar action: the checked
+  // mail when exactly one is checked, else the opened one. A
+  // conversation replies to its latest message; multi-select cannot
+  // reply, and the reason is shown instead of guessing a target.
+  const replyTarget = $derived.by(() => {
+    if (actionTargets.ids.length !== 1) {
+      return {
+        id: null as string | null,
+        label: '',
+        reason:
+          actionTargets.ids.length === 0
+            ? displayMode === 'single'
+              ? '先點選或選取一封郵件，才能回覆或轉寄'
+              : '先點選或選取一個對話，才能回覆或轉寄'
+            : `已選取 ${actionTargets.ids.length} ${displayMode === 'single' ? '封郵件' : '個對話'}，回覆或轉寄一次只能針對一封，請只選取一封`
+      }
+    }
+    const summary = targetSummaries[0] ?? null
+    if (summary?.draft) {
+      return {
+        id: null as string | null,
+        label: '',
+        reason: '這是草稿，不能回覆或轉寄，請先繼續編輯草稿'
+      }
+    }
+    const opened = actionTargets.ids[0] === selectedThreadId
+    const subject = summary?.subject?.trim() ? `「${summary.subject.trim()}」` : ''
+    return {
+      id: actionTargets.ids[0] as string | null,
+      label:
+        displayMode === 'single'
+          ? `${opened ? '目前開啟的郵件' : '選取的郵件'}${subject}`
+          : `${opened ? '目前開啟對話' : '選取對話'}的最新一封${subject}`,
+      reason: null as string | null
+    }
+  })
+
   // Every selection change except Shift+click also redefines the base.
   function setChecked(summaries: ThreadSummary[], updateBase = true) {
     checkedSummaries = summaries
@@ -322,7 +360,7 @@
   const allHints = $derived([
     ...KEYBOARD_HINTS.map((h) => ({ ...h, keys: h.keys.replace('⌘', MOD_KEY) })),
     { keys: 'A', label: '全部回覆' },
-    { keys: 'Del', label: '移至垃圾桶／刪除' },
+    { keys: 'Del', label: '移至「刪除的郵件」／刪除' },
     { keys: 'U', label: '切換已讀／未讀' },
     { keys: '↑ / ↓', label: '上一封 / 下一封（同 K / J）' },
     { keys: 'PgUp / PgDn', label: '上／下翻十封' },
@@ -1229,7 +1267,7 @@
         pushToast(`已封存 ${unitCount(displayMode, n)}`, 'success', '郵件已移至「封存」，Markdown 檔仍在郵件庫中', undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'trash':
-        pushToast(`已將 ${unitCount(displayMode, n)}移至垃圾桶`, 'success', '需要時可以從垃圾桶還原', undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(`已將 ${unitCount(displayMode, n)}移至「刪除的郵件」`, 'success', '需要時可以從「刪除的郵件」還原', undefined, undo ? { label: '復原', run: undo } : undefined)
         break
       case 'delete':
         pushToast(`已永久刪除 ${unitCount(displayMode, n)}`, 'success', '相關 Markdown 檔已從郵件庫移除')
@@ -1345,7 +1383,7 @@
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
     if (bulkBusy) {
-      pushToast('復原未完成', 'error', '上一項操作仍在處理中，請到垃圾桶／封存手動移回')
+      pushToast('復原未完成', 'error', '上一項操作仍在處理中，請到「刪除的郵件」／封存手動移回')
       return
     }
     startBulkProgress('undo', count)
@@ -1382,7 +1420,7 @@
             ? `只復原了 ${restored} 封，其餘 ${failed} 封未移回`
             : `復原失敗，${failed} 封未移回`,
           'error',
-          firstError || '請到垃圾桶／封存手動移回'
+          firstError || '請到「刪除的郵件」／封存手動移回'
         )
       } else {
         pushToast(`已復原 ${unitCount(displayMode, count)}`, 'success', '郵件已移回原位置')
@@ -1454,9 +1492,9 @@
               : (action === 'addLabel' || action === 'removeLabel') && !caps.canLabel
                 ? caps.labelReason
                 : action === 'delete' && !caps.canDeletePermanently
-                  ? '只有垃圾桶／垃圾郵件／草稿中的郵件可以永久刪除'
+                  ? '只有「刪除的郵件」／垃圾郵件／草稿中的郵件可以永久刪除'
                   : action === 'trash' && !caps.canTrash
-                    ? '垃圾桶／垃圾郵件／草稿中的郵件請用永久刪除'
+                    ? '「刪除的郵件」／垃圾郵件／草稿中的郵件請用永久刪除'
                     : ''
         if (blocked) {
           pushToast(blocked, 'info')
@@ -2174,10 +2212,6 @@
     void performBulk([thread.id], thread, thread.starred ? 'unstar' : 'star', undefined, { toast: false })
   }
 
-  function handleToggleImportant(summary: ThreadSummary) {
-    void performBulk([summary.id], summary, summary.important ? 'unimportant' : 'important', undefined, { toast: false })
-  }
-
   function handleQuickAction(thread: ThreadSummary, action: BulkAction) {
     const quiet = action === 'markRead' || action === 'markUnread'
     void performBulk([thread.id], thread, action, undefined, { toast: !quiet })
@@ -2599,22 +2633,34 @@
   }
 
   async function replySelected(kind: 'reply' | 'replyAll' | 'forward') {
-    if (!selectedThreadId) {
-      pushToast('先點選一封郵件開啟，才能回覆或轉寄', 'info')
+    const targetId = replyTarget.id
+    if (!targetId) {
+      pushToast(replyTarget.reason ?? '先點選一封郵件，才能回覆或轉寄', 'info')
       return
     }
-    const id = selectedThreadId
-    const detail = await ensureDetail(id)
-    if (!detail || selectedThreadId !== id) return
+    let detail: ThreadDetail | null = null
+    if (targetId === selectedThreadId) {
+      detail = await ensureDetail(targetId)
+    } else {
+      // Checked-but-not-opened target: fetch without disturbing the
+      // reader's detail sequence/state.
+      try {
+        detail = await api.getThread(targetId, displayMode)
+      } catch (err) {
+        pushToast(displayMode === 'single' ? '無法載入郵件' : '無法載入對話', 'error', (err as Error).message)
+        return
+      }
+    }
+    // Selection moved on while loading: do not reply to a stale target.
+    if (!detail || replyTarget.id !== targetId) return
     const latest = detail.messages[detail.messages.length - 1]
     if (!latest) return
     if (latest.folder === 'drafts') {
-      editDraft(latest)
+      pushToast('這是草稿，不能回覆或轉寄，請先繼續編輯草稿', 'info')
       return
     }
     startReply(latest, kind)
   }
-
   function handleGlobalKeydown(event: KeyboardEvent) {
     // A context menu / move menu / folder dialog owns the keyboard
     // while open: single-key shortcuts (J/K/E/#…) must not fire behind
@@ -2883,6 +2929,9 @@
             actionTargets.ids[0] === selectedThreadId
           }
           capabilities={targetCaps}
+          replyTargetLabel={replyTarget.label}
+          replyDisabledReason={replyTarget.reason}
+          onReplyAction={(kind) => void replySelected(kind)}
           {labelStates}
           busy={bulkBusy}
           busyKind={bulkProgress?.kind ?? null}
@@ -2985,13 +3034,7 @@
             appInfo={boot.app}
             {accountEmail}
             {accountName}
-            onReply={(email) => startReply(email, 'reply')}
-            onReplyAll={(email) => startReply(email, 'replyAll')}
-            onForward={(email) => startReply(email, 'forward')}
             onEditDraft={editDraft}
-            onToggleStar={handleToggleStar}
-            onToggleImportant={handleToggleImportant}
-            onQuickAction={handleQuickAction}
             onRemoveLabel={handleRemoveLabel}
             onViewAttachment={handleViewAttachment}
             onOpenOffice={handleOpenOffice}

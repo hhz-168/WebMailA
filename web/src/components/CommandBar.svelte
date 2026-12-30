@@ -11,7 +11,10 @@
     Mail,
     MailOpen,
     Minus,
+    Forward,
     Plus,
+    Reply,
+    ReplyAll,
     RotateCcw,
     RotateCw,
     ShieldAlert,
@@ -39,6 +42,10 @@
     /** Selection is exactly the opened thread (plain-click state). */
     targetIsOpened?: boolean
     capabilities: TargetCapabilities
+    /** What 回覆/全部回覆/轉寄 will act on (single checked/opened mail). */
+    replyTargetLabel?: string
+    replyDisabledReason?: string | null
+    onReplyAction: (kind: 'reply' | 'replyAll' | 'forward') => void
     labelStates: Record<string, LabelState>
     busy?: boolean
     /** In-flight bulk kind; its toolbar button spins with 處理中… */
@@ -62,6 +69,9 @@
     targetCount,
     targetIsOpened = false,
     capabilities: caps,
+    replyTargetLabel = '',
+    replyDisabledReason = null,
+    onReplyAction,
     labelStates,
     busy = false,
     busyKind = null,
@@ -82,6 +92,10 @@
   let newLabelColor = $state<string>(LABEL_COLORS[0])
   let creatingLabel = $state(false)
   let labelSearchEl: HTMLInputElement | undefined = $state()
+  let replyMenuOpen = $state(false)
+  let replyMenuEl: HTMLDivElement | undefined = $state()
+  let replyChevronEl: HTMLButtonElement | undefined = $state()
+  let replyPopoverEl: HTMLDivElement | undefined = $state()
 
   const visibleLabels = $derived(filterLabels(labels, labelQuery))
   const exact = $derived(exactLabel(labels, labelQuery))
@@ -118,6 +132,86 @@
         event.preventDefault()
         event.stopPropagation()
         labelMenuOpen = false
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  })
+
+  const replyBlocked = $derived(busy ? BUSY_REASON : replyDisabledReason)
+
+  function closeReplyMenu(refocus = false) {
+    replyMenuOpen = false
+    if (refocus) requestAnimationFrame(() => replyChevronEl?.focus())
+  }
+
+  function toggleReplyMenu() {
+    if (replyBlocked) {
+      pushToast(replyBlocked, 'info')
+      return
+    }
+    replyMenuOpen = !replyMenuOpen
+    if (replyMenuOpen) {
+      // Double rAF: the popover action portals + unhides the menu on
+      // its own first frame; focusing before that silently fails.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() =>
+          replyPopoverEl?.querySelector<HTMLButtonElement>('.reply-option')?.focus()
+        )
+      )
+    }
+  }
+
+  function runReplyAction(kind: 'reply' | 'replyAll' | 'forward') {
+    if (replyBlocked) {
+      pushToast(replyBlocked, 'info')
+      return
+    }
+    closeReplyMenu()
+    onReplyAction(kind)
+  }
+
+  function replyMenuKeydown(event: KeyboardEvent) {
+    if (isImeComposing(event)) return
+    const options = Array.from(
+      replyPopoverEl?.querySelectorAll<HTMLButtonElement>('.reply-option') ?? []
+    )
+    const index = options.indexOf(document.activeElement as HTMLButtonElement)
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const next =
+        index < 0
+          ? 0
+          : (index + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length
+      options[next]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      options[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      options[options.length - 1]?.focus()
+    } else if (event.key === 'Tab') {
+      closeReplyMenu()
+    }
+  }
+
+  $effect(() => {
+    if (!replyMenuOpen) return
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (!replyMenuEl?.contains(target) && !replyPopoverEl?.contains(target)) {
+        replyMenuOpen = false
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isImeComposing(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        closeReplyMenu(true)
       }
     }
     window.addEventListener('mousedown', onDown)
@@ -261,6 +355,63 @@
       <span class="divider-v"></span>
     {/if}
 
+    <div class="reply-split" bind:this={replyMenuEl}>
+      <button
+        type="button"
+        class="cmd-btn reply-main"
+        class:is-disabled={replyBlocked !== null}
+        aria-disabled={replyBlocked !== null}
+        onclick={() => runReplyAction('reply')}
+        title={replyBlocked ?? `回覆${replyTargetLabel} (R)`}
+        aria-label={replyBlocked ? `回覆（${replyBlocked}）` : `回覆${replyTargetLabel}`}
+      >
+        <Reply size={16} />
+        <span class="action-text">回覆</span>
+      </button>
+      <button
+        type="button"
+        class="cmd-btn reply-chevron"
+        bind:this={replyChevronEl}
+        class:menu-open={replyMenuOpen}
+        class:is-disabled={replyBlocked !== null}
+        aria-disabled={replyBlocked !== null}
+        aria-haspopup="menu"
+        aria-expanded={replyMenuOpen}
+        onclick={toggleReplyMenu}
+        title={replyBlocked ?? '回覆選項：回覆／全部回覆／轉寄'}
+        aria-label="回覆選項"
+      >
+        <ChevronDown size={13} class="chev" />
+      </button>
+      {#if replyMenuOpen}
+        <div
+          class="reply-popover"
+          role="menu"
+          aria-label="回覆選項"
+          data-shortcut-shield
+          bind:this={replyPopoverEl}
+          use:popover={{ anchor: replyChevronEl }}
+        >
+          <div class="popover-title">作用於{replyTargetLabel}</div>
+          <button type="button" class="reply-option" role="menuitem" onclick={() => runReplyAction('reply')} onkeydown={replyMenuKeydown}>
+            <Reply size={15} />
+            <span>回覆</span>
+            <span class="reply-shortcut">R</span>
+          </button>
+          <button type="button" class="reply-option" role="menuitem" onclick={() => runReplyAction('replyAll')} onkeydown={replyMenuKeydown}>
+            <ReplyAll size={15} />
+            <span>全部回覆</span>
+            <span class="reply-shortcut">A</span>
+          </button>
+          <button type="button" class="reply-option" role="menuitem" onclick={() => runReplyAction('forward')} onkeydown={replyMenuKeydown}>
+            <Forward size={15} />
+            <span>轉寄</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+    <span class="divider-v"></span>
+
     {#if caps.canRestoreToInbox}
       {@render actionBtn('inbox', caps.restoreLabel, true, '', `${caps.restoreLabel} (E)`)}
     {:else}
@@ -270,7 +421,7 @@
     {#if caps.canDeletePermanently}
       {@render actionBtn('delete', caps.deleteLabel, true, '', caps.deleteLabel, true)}
     {:else}
-      {@render actionBtn('trash', '刪除', caps.canTrash, displayModeState.mode === 'single' ? '選取的郵件來自不同資料夾，不能一起刪除；請分開處理' : '選取的對話來自不同資料夾，不能一起刪除；請分開處理', '移至垃圾桶 (#)', true)}
+      {@render actionBtn('trash', '刪除', caps.canTrash, displayModeState.mode === 'single' ? '選取的郵件來自不同資料夾，不能一起刪除；請分開處理' : '選取的對話來自不同資料夾，不能一起刪除；請分開處理', '移至「刪除的郵件」 (#)', true)}
     {/if}
 
     {@render actionBtn('junk', '垃圾郵件', caps.canJunk, caps.junkReason, '回報為垃圾郵件')}
@@ -591,6 +742,63 @@
     background: var(--forest-soft);
   }
 
+  .reply-split {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    border-radius: 10px;
+    background: var(--forest-soft);
+  }
+  .reply-split .cmd-btn {
+    color: var(--forest);
+    font-weight: 750;
+  }
+  .reply-split .reply-main {
+    padding-right: 4px;
+    border-radius: 10px 0 0 10px;
+  }
+  .reply-split .reply-chevron {
+    padding: 0 5px 0 1px;
+    border-radius: 0 10px 10px 0;
+  }
+  .reply-popover {
+    width: 230px;
+    max-width: calc(100vw - 16px);
+    padding: 7px;
+    border-radius: 15px;
+    background: var(--card-strong);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-md);
+    animation: pop-in 0.16s var(--ease-out);
+  }
+  .reply-option {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-height: 36px;
+    padding: 0 9px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--ink-2);
+    text-align: left;
+  }
+  .reply-option:hover,
+  .reply-option:focus-visible {
+    background: var(--paper);
+    color: var(--ink);
+    outline: none;
+  }
+  .reply-option span:nth-child(2) {
+    flex: 1;
+  }
+  .reply-shortcut {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--faint);
+  }
+
   .cmd-btn.is-active {
     color: var(--ember-deep);
     background: var(--ember-soft);
@@ -814,28 +1022,37 @@
   }
 
   @container (max-width: 1180px) {
+    /* Reply split button joined the bar: tighten further so the
+       longest state (還原/永久刪除 in 刪除的郵件) still fits icon+text
+       at a 1440px window instead of clipping 標籤. */
     .selection-chip {
-      gap: 5px;
-      padding-left: 8px;
-      font-size: 11.5px;
+      gap: 4px;
+      padding-left: 7px;
+      font-size: 11px;
     }
     .cmd-btn {
-      gap: 5px;
-      padding: 0 7px;
-      font-size: 12px;
+      gap: 4px;
+      padding: 0 5px;
+      font-size: 11.5px;
+    }
+    .reply-split .reply-main {
+      padding-right: 2px;
+    }
+    .reply-split .reply-chevron {
+      padding: 0 3px 0 0;
     }
     .view-toggle button {
-      width: 54px;
+      width: 48px;
     }
     .sort-select {
-      padding: 0 6px 0 7px;
+      padding: 0 4px 0 5px;
     }
     .sort-select select {
-      width: 74px;
-      font-size: 12px;
+      width: 64px;
+      font-size: 11.5px;
     }
     .cmd-right {
-      gap: 6px;
+      gap: 5px;
     }
   }
 
