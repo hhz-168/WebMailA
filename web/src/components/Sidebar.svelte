@@ -1158,7 +1158,7 @@
   }
 
   .nav-count.total {
-    color: rgba(255, 244, 230, 0.78);
+    color: rgba(255, 244, 230, 0.94);
     background: rgba(255, 255, 255, 0.1);
   }
 
@@ -1167,9 +1167,13 @@
     background: var(--ember-solid);
   }
 
+  /* Fixed dark-on-cream, NOT var(--ink-2)/var(--ink-rgb): the active row
+     is a light cream pill in every theme, while the ink variables flip
+     to near-white in dark-scheme themes (badge was ~1.2:1 there).
+     Locked by lib/sidebarBadgeContrast.test.ts. */
   .nav-item.active .nav-count.total {
-    color: var(--ink-2);
-    background: rgba(var(--ink-rgb), 0.09);
+    color: #2f4238;
+    background: rgba(22, 40, 31, 0.1);
   }
 
   .tree-row {
@@ -1274,6 +1278,12 @@
     background: var(--ember-solid);
   }
 
+  .nav-item.drop-target .nav-count,
+  .tree-row.drop-target .nav-count {
+    color: #fff8ef;
+    background: var(--ember-solid);
+  }
+
   .label-dot {
     width: 9px;
     height: 9px;
@@ -1290,12 +1300,12 @@
   .label-total {
     font-size: 11px;
     font-weight: 650;
-    color: rgba(244, 238, 226, 0.56);
+    color: rgba(244, 238, 226, 0.8);
     font-variant-numeric: tabular-nums;
   }
 
   .nav-item.active .label-total {
-    color: var(--muted);
+    color: #42544a;
   }
 
   .side-divider {
