@@ -8,8 +8,10 @@ import { initTheme } from './lib/theme.svelte'
 import { initDensity } from './lib/density.svelte'
 import { initReaderView } from './lib/readerView.svelte'
 import { initDisplayMode } from './lib/displayMode.svelte'
+import { initLocale } from './lib/i18n.svelte'
 
 async function boot() {
+  initLocale()
   initTheme()
   initDensity()
   initReaderView()

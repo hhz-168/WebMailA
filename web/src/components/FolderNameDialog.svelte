@@ -3,10 +3,11 @@
   import { validateFolderName } from '@/lib/folderOps'
   import { isImeComposing } from '@/lib/ime'
   import { modalTrap } from '@/lib/modal'
+  import { t, translateServerError } from '@/lib/i18n.svelte'
 
   interface Props {
     title: string
-    /** e.g. 建立在「專案」底下 / 目前路徑：專案/曜星 */
+    /** Caller-localized context line, e.g. where the folder will be created. */
     subtitle: string
     initialName?: string
     delimiter: string
@@ -67,7 +68,7 @@
       const ok = await onSubmit(name.trim())
       if (ok) onClose()
     } catch (err) {
-      serverError = (err as Error).message
+      serverError = translateServerError((err as Error).message)
     } finally {
       busy = false
     }
@@ -92,8 +93,8 @@
       bind:value={name}
       class="fnd-input"
       type="text"
-      placeholder="資料夾名稱"
-      aria-label="資料夾名稱"
+      placeholder={t('資料夾名稱')}
+      aria-label={t('資料夾名稱')}
       maxlength="100"
       onkeydown={(e) => {
         // Enter confirming an IME composition is typing, not submit.
@@ -104,19 +105,19 @@
       }}
     />
     {#if localError}
-      <p class="fnd-error">{localError}</p>
+      <p class="fnd-error">{translateServerError(localError)}</p>
     {:else if serverError}
       <p class="fnd-error">{serverError}</p>
     {/if}
     <div class="fnd-actions">
-      <button type="button" class="fnd-btn" disabled={busy} onclick={onClose}>取消</button>
+      <button type="button" class="fnd-btn" disabled={busy} onclick={onClose}>{t('取消')}</button>
       <button
         type="button"
         class="fnd-btn primary"
         disabled={!canSubmit}
         onclick={() => void submit()}
       >
-        {busy ? '處理中…' : submitLabel}
+        {busy ? t('處理中…') : submitLabel}
       </button>
     </div>
   </div>

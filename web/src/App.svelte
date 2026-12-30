@@ -85,6 +85,7 @@
   import { modalTrap } from './lib/modal'
   import { deriveSyncUi } from './lib/syncUi'
   import { displayModeState, unitCount } from './lib/displayMode.svelte'
+  import { t, translateServerError } from './lib/i18n.svelte'
   import {
     bulkActionVerb,
     bulkProgressText,
@@ -318,9 +319,11 @@
         reason:
           actionTargets.ids.length === 0
             ? displayMode === 'single'
-              ? '先點選或選取一封郵件，才能回覆或轉寄'
-              : '先點選或選取一個對話，才能回覆或轉寄'
-            : `已選取 ${actionTargets.ids.length} ${displayMode === 'single' ? '封郵件' : '個對話'}，回覆或轉寄一次只能針對一封，請只選取一封`
+              ? t('先點選或選取一封郵件，才能回覆或轉寄')
+              : t('先點選或選取一個對話，才能回覆或轉寄')
+            : t('已選取 {units}，回覆或轉寄一次只能針對一封，請只選取一封', {
+                units: unitCount(displayMode, actionTargets.ids.length)
+              })
       }
     }
     const summary = targetSummaries[0] ?? null
@@ -328,17 +331,23 @@
       return {
         id: null as string | null,
         label: '',
-        reason: '這是草稿，不能回覆或轉寄，請先繼續編輯草稿'
+        reason: t('這是草稿，不能回覆或轉寄，請先繼續編輯草稿')
       }
     }
     const opened = actionTargets.ids[0] === selectedThreadId
-    const subject = summary?.subject?.trim() ? `「${summary.subject.trim()}」` : ''
+    const subject = summary?.subject?.trim()
+      ? t('「{subject}」', { subject: summary.subject.trim() })
+      : ''
     return {
       id: actionTargets.ids[0] as string | null,
       label:
         displayMode === 'single'
-          ? `${opened ? '目前開啟的郵件' : '選取的郵件'}${subject}`
-          : `${opened ? '目前開啟對話' : '選取對話'}的最新一封${subject}`,
+          ? opened
+            ? t('目前開啟的郵件{subject}', { subject })
+            : t('選取的郵件{subject}', { subject })
+          : opened
+            ? t('目前開啟對話的最新一封{subject}', { subject })
+            : t('選取對話的最新一封{subject}', { subject }),
       reason: null as string | null
     }
   })
@@ -359,18 +368,18 @@
 
   const allHints = $derived([
     ...KEYBOARD_HINTS.map((h) => ({ ...h, keys: h.keys.replace('⌘', MOD_KEY) })),
-    { keys: 'A', label: '全部回覆' },
-    { keys: 'Del', label: '移至「刪除的郵件」／刪除' },
-    { keys: 'U', label: '切換已讀／未讀' },
-    { keys: '↑ / ↓', label: '上一封 / 下一封（同 K / J）' },
-    { keys: 'PgUp / PgDn', label: '上／下翻十封' },
-    { keys: 'Home / End', label: '跳到第一封 / 最後一封' },
-    { keys: 'G', label: '切換清單／格狀檢視' },
-    { keys: '單擊', label: '單選並開啟' },
-    { keys: `${MOD_KEY}+點`, label: '加選／取消選取（不開啟）' },
-    { keys: 'Shift+點', label: '從錨點連續選取（保留先前選取）' },
-    { keys: `${MOD_KEY}+A`, label: displayMode === 'single' ? '全選已載入的郵件' : '全選已載入的對話' },
-    { keys: '/', label: '搜尋郵件' }
+    { keys: 'A', label: t('全部回覆') },
+    { keys: 'Del', label: t('移至「刪除的郵件」／刪除') },
+    { keys: 'U', label: t('切換已讀／未讀') },
+    { keys: '↑ / ↓', label: t('上一封 / 下一封（同 K / J）') },
+    { keys: 'PgUp / PgDn', label: t('上／下翻十封') },
+    { keys: 'Home / End', label: t('跳到第一封 / 最後一封') },
+    { keys: 'G', label: t('切換清單／格狀檢視') },
+    { keys: t('單擊'), label: t('單選並開啟') },
+    { keys: t('{key}+點', { key: MOD_KEY }), label: t('加選／取消選取（不開啟）') },
+    { keys: t('Shift+點'), label: t('從錨點連續選取（保留先前選取）') },
+    { keys: `${MOD_KEY}+A`, label: displayMode === 'single' ? t('全選已載入的郵件') : t('全選已載入的對話') },
+    { keys: '/', label: t('搜尋郵件') }
   ])
 
   $effect(() => {
@@ -478,7 +487,7 @@
       !boot.labels.some((l) => l.id === activeLabel)
     ) {
       selectFolder('inbox')
-      pushToast('正在檢視的標籤已在其他分頁被刪除，已回到收件匣', 'info')
+      pushToast(t('正在檢視的標籤已在其他分頁被刪除，已回到收件匣'), 'info')
       return
     }
     if (
@@ -487,7 +496,7 @@
       !boot.folders.some((f) => f.id === activeFolder)
     ) {
       selectFolder('inbox')
-      pushToast('正在檢視的資料夾已在其他分頁被刪除或改名，已回到收件匣', 'info')
+      pushToast(t('正在檢視的資料夾已在其他分頁被刪除或改名，已回到收件匣'), 'info')
       return
     }
     if (openedId && selectedThreadId === openedId) {
@@ -513,7 +522,7 @@
           ) {
             closeReader()
             setChecked(checkedSummaries.filter((t) => t.id !== openedId))
-            pushToast('這封信已在其他分頁被搬移', 'info', '閱讀窗格已關閉，清單已更新')
+            pushToast(t('這封信已在其他分頁被搬移'), 'info', t('閱讀窗格已關閉，清單已更新'))
             return
           }
           threadDetail = detail
@@ -522,9 +531,9 @@
             closeReader()
             setChecked(checkedSummaries.filter((t) => t.id !== openedId))
             pushToast(
-              '這封信已在其他分頁被刪除或搬移',
+              t('這封信已在其他分頁被刪除或搬移'),
               'info',
-              '閱讀窗格已關閉，清單已更新'
+              t('閱讀窗格已關閉，清單已更新')
             )
           }
         }
@@ -532,9 +541,9 @@
     }
     if (kinds.includes('settings') && settingsOpen) {
       pushToast(
-        '設定已在其他分頁更新',
+        t('設定已在其他分頁更新'),
         'info',
-        '這個設定視窗仍是開啟時的內容；關閉後重新開啟可看到最新設定'
+        t('這個設定視窗仍是開啟時的內容；關閉後重新開啟可看到最新設定')
       )
     }
   }
@@ -556,7 +565,7 @@
       if (ui.kind === 'error' || ui.kind === 'offline') {
         pushNotification({
           kind: 'sync-error',
-          title: ui.kind === 'offline' ? '無法連線到 WebMailA 後端' : '郵件同步發生錯誤',
+          title: ui.kind === 'offline' ? t('無法連線到 WebMailA 後端') : t('郵件同步發生錯誤'),
           detail: ui.detail,
           action: 'settings',
           dedupeKey: `sync-error:${ui.detail}`
@@ -568,7 +577,7 @@
     if (ui.kind === 'error' || ui.kind === 'offline') {
       pushNotification({
         kind: 'sync-error',
-        title: ui.kind === 'offline' ? '無法連線到 WebMailA 後端' : '郵件同步發生錯誤',
+        title: ui.kind === 'offline' ? t('無法連線到 WebMailA 後端') : t('郵件同步發生錯誤'),
         detail: ui.detail,
         action: 'settings',
         dedupeKey: `sync-error:${ui.detail}`
@@ -576,8 +585,8 @@
     } else if ((prev === 'error' || prev === 'offline') && (ui.kind === 'ok' || ui.kind === 'local')) {
       pushNotification({
         kind: 'sync-recovered',
-        title: '郵件同步已恢復',
-        detail: '與郵件伺服器的同步回到正常狀態',
+        title: t('郵件同步已恢復'),
+        detail: t('與郵件伺服器的同步回到正常狀態'),
         dedupeKey: `sync-recovered:${status?.lastSyncAt ?? ''}`
       })
     }
@@ -605,8 +614,8 @@
         if (invite) {
           pushNotification({
             kind: 'calendar',
-            title: `行事曆邀請：${invite.summary || thread.subject || '（無主旨）'}`,
-            detail: `${thread.from.name || thread.from.email} 邀請你參加，點擊開啟信件回覆`,
+            title: t('行事曆邀請：{summary}', { summary: invite.summary || thread.subject || t('（無主旨）') }),
+            detail: t('{sender} 邀請你參加，點擊開啟信件回覆', { sender: thread.from.name || thread.from.email }),
             threadId: thread.id,
             folder: 'inbox',
             dedupeKey: `calendar:${thread.latestEmailId}`
@@ -614,7 +623,7 @@
         } else {
           pushNotification({
             kind: 'mail',
-            title: thread.subject || '（無主旨）',
+            title: thread.subject || t('（無主旨）'),
             detail: `${thread.from.name || thread.from.email}${thread.snippet ? ` — ${thread.snippet}` : ''}`,
             threadId: thread.id,
             folder: 'inbox',
@@ -625,8 +634,8 @@
       if (added > shown.length && shown.length > 0) {
         pushNotification({
           kind: 'mail',
-          title: `另外還有 ${added - shown.length} 封新信`,
-          detail: '點擊前往收件匣查看',
+          title: t('另外還有 {n} 封新信', { n: added - shown.length }),
+          detail: t('點擊前往收件匣查看'),
           folder: 'inbox'
         })
       }
@@ -636,16 +645,16 @@
         if (fresh.length === 0 && page.threads.every((t) => t.from.email.toLowerCase() === me)) return
         pushNotification({
           kind: 'mail',
-          title: `收到 ${added} 封新信`,
-          detail: '點擊前往收件匣查看',
+          title: t('收到 {n} 封新信', { n: added }),
+          detail: t('點擊前往收件匣查看'),
           folder: 'inbox'
         })
       }
     } catch {
       pushNotification({
         kind: 'mail',
-        title: `收到 ${added} 封新信`,
-        detail: '點擊前往收件匣查看',
+        title: t('收到 {n} 封新信', { n: added }),
+        detail: t('點擊前往收件匣查看'),
         folder: 'inbox'
       })
     }
@@ -672,7 +681,7 @@
       } catch {
         // fall through to the toast below
       }
-      pushToast('這封信已不在收件匣', 'info', '可能已被搬移、封存或刪除')
+      pushToast(t('這封信已不在收件匣'), 'info', t('可能已被搬移、封存或刪除'))
       return
     }
     if (notification.folder) selectFolder(notification.folder)
@@ -724,7 +733,7 @@
             lastTotalAddedInbox = status.totalAddedInbox ?? lastTotalAddedInbox
             lastTotalChanged = status.totalChanged ?? lastTotalChanged
             if (addedInbox > 0) {
-              pushToast(`收到 ${addedInbox} 封新信`, 'success', '已透過即時推播自動同步')
+              pushToast(t('收到 {n} 封新信', { n: addedInbox }), 'success', t('已透過即時推播自動同步'))
               void noteNewMail(addedInbox)
             }
           }
@@ -754,7 +763,7 @@
       for (const warning of data.vaultHealth?.warnings ?? []) {
         pushNotification({
           kind: 'system',
-          title: '郵件庫警告',
+          title: t('郵件庫警告'),
           detail: warning,
           action: 'settings',
           dedupeKey: `vault:${warning}`
@@ -764,7 +773,7 @@
       // A stale failure must not overwrite a newer successful bootstrap.
       if (!bootGate.isCurrent(seq)) return
       connection = 'offline'
-      bootError = (err as Error).message || '無法連線到 WebMailA 後端服務'
+      bootError = (err as Error).message || t('無法連線到 WebMailA 後端服務')
     }
   }
 
@@ -876,7 +885,7 @@
     } catch (err) {
       if (!listGate.isCurrent(seq)) return
       connection = 'offline'
-      listError = (err as Error).message || '無法連線到 WebMailA 後端服務'
+      listError = (err as Error).message || t('無法連線到 WebMailA 後端服務')
     } finally {
       if (listGate.isCurrent(seq)) threadsLoading = false
     }
@@ -930,7 +939,7 @@
     } catch (err) {
       if (!listGate.isCurrent(seq)) return false
       connection = 'offline'
-      listError = (err as Error).message || '無法連線到 WebMailA 後端服務'
+      listError = (err as Error).message || t('無法連線到 WebMailA 後端服務')
       return false
     } finally {
       if (listGate.isCurrent(seq)) {
@@ -967,7 +976,7 @@
       return detail
     } catch (err) {
       if (seq === detailSeq) threadLoading = false
-      pushToast(displayMode === 'single' ? '無法載入郵件' : '無法載入對話', 'error', (err as Error).message)
+      pushToast(displayMode === 'single' ? t('無法載入郵件') : t('無法載入對話'), 'error', translateServerError((err as Error).message))
       return null
     }
   }
@@ -1009,7 +1018,7 @@
     } catch (err) {
       if (seq !== detailSeq) return
       threadLoading = false
-      pushToast(displayMode === 'single' ? '無法開啟郵件' : '無法開啟對話', 'error', (err as Error).message)
+      pushToast(displayMode === 'single' ? t('無法開啟郵件') : t('無法開啟對話'), 'error', translateServerError((err as Error).message))
       closeReader()
     }
   }
@@ -1132,9 +1141,9 @@
     const missing = size - range.length
     if (missing > 0) {
       pushToast(
-        `範圍中有 ${unitCount(displayMode, missing)}尚未載入，只選取已載入的 ${unitCount(displayMode, range.length)}（先前選取保留）`,
+        t('範圍中有 {missing}尚未載入，只選取已載入的 {selected}（先前選取保留）', { missing: unitCount(displayMode, missing), selected: unitCount(displayMode, range.length) }),
         'info',
-        '捲動載入更多後可再 Shift 點選補齊'
+        t('捲動載入更多後可再 Shift 點選補齊')
       )
     }
   }
@@ -1264,43 +1273,43 @@
     const n = Math.max(1, count)
     switch (action) {
       case 'archive':
-        pushToast(`已封存 ${unitCount(displayMode, n)}`, 'success', '郵件已移至「封存」，Markdown 檔仍在郵件庫中', undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(t('已封存 {units}', { units: unitCount(displayMode, n) }), 'success', t('郵件已移至「封存」，Markdown 檔仍在郵件庫中'), undefined, undo ? { label: t('復原'), run: undo } : undefined)
         break
       case 'trash':
-        pushToast(`已將 ${unitCount(displayMode, n)}移至「刪除的郵件」`, 'success', '需要時可以從「刪除的郵件」還原', undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(t('已將 {units}移至「刪除的郵件」', { units: unitCount(displayMode, n) }), 'success', t('需要時可以從「刪除的郵件」還原'), undefined, undo ? { label: t('復原'), run: undo } : undefined)
         break
       case 'delete':
-        pushToast(`已永久刪除 ${unitCount(displayMode, n)}`, 'success', '相關 Markdown 檔已從郵件庫移除')
+        pushToast(t('已永久刪除 {units}', { units: unitCount(displayMode, n) }), 'success', t('相關 Markdown 檔已從郵件庫移除'))
         break
       case 'junk':
-        pushToast(`已將 ${unitCount(displayMode, n)}移至垃圾郵件`, 'info', undefined, undefined, undo ? { label: '復原', run: undo } : undefined)
+        pushToast(t('已將 {units}移至垃圾郵件', { units: unitCount(displayMode, n) }), 'info', undefined, undefined, undo ? { label: t('復原'), run: undo } : undefined)
         break
       case 'inbox':
-        pushToast(`已將 ${unitCount(displayMode, n)}移至收件匣`, 'success')
+        pushToast(t('已將 {units}移至收件匣', { units: unitCount(displayMode, n) }), 'success')
         break
       case 'markRead':
-        pushToast(`已將 ${unitCount(displayMode, n)}標示為已讀`, 'info')
+        pushToast(t('已將 {units}標示為已讀', { units: unitCount(displayMode, n) }), 'info')
         break
       case 'markUnread':
-        pushToast(`已將 ${unitCount(displayMode, n)}標示為未讀`, 'info')
+        pushToast(t('已將 {units}標示為未讀', { units: unitCount(displayMode, n) }), 'info')
         break
       case 'star':
-        pushToast(`已為 ${unitCount(displayMode, n)}加上星號`, 'info')
+        pushToast(t('已為 {units}加上星號', { units: unitCount(displayMode, n) }), 'info')
         break
       case 'unstar':
-        pushToast(`已移除 ${unitCount(displayMode, n)}的星號`, 'info')
+        pushToast(t('已移除 {units}的星號', { units: unitCount(displayMode, n) }), 'info')
         break
       case 'important':
-        pushToast(`已將 ${unitCount(displayMode, n)}標示為重要`, 'info')
+        pushToast(t('已將 {units}標示為重要', { units: unitCount(displayMode, n) }), 'info')
         break
       case 'unimportant':
-        pushToast(`已取消 ${unitCount(displayMode, n)}的重要標記`, 'info')
+        pushToast(t('已取消 {units}的重要標記', { units: unitCount(displayMode, n) }), 'info')
         break
       case 'addLabel':
-        if (label) pushToast(`已加上標籤「${labelName(label)}」`, 'success', `${unitCount(displayMode, n)}已更新`)
+        if (label) pushToast(t('已加上標籤「{name}」', { name: labelName(label) }), 'success', t('{units}已更新', { units: unitCount(displayMode, n) }))
         break
       case 'removeLabel':
-        if (label) pushToast(`已移除標籤「${labelName(label)}」`, 'info', `${unitCount(displayMode, n)}已更新`)
+        if (label) pushToast(t('已移除標籤「{name}」', { name: labelName(label) }), 'info', t('{units}已更新', { units: unitCount(displayMode, n) }))
         break
       default:
         break
@@ -1362,7 +1371,7 @@
       baseSummaries.find((t) => t.id === next.ids[0]) ??
       next.summaryHint
     if (!fresh) {
-      pushToast('排隊的操作對象已不存在，已略過', 'info')
+      pushToast(t('排隊的操作對象已不存在，已略過'), 'info')
       drainQueuedToggles()
       return
     }
@@ -1383,7 +1392,7 @@
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
     if (bulkBusy) {
-      pushToast('復原未完成', 'error', '上一項操作仍在處理中，請到「刪除的郵件」／封存手動移回')
+      pushToast(t('復原未完成'), 'error', t('上一項操作仍在處理中，請到「刪除的郵件」／封存手動移回'))
       return
     }
     startBulkProgress('undo', count)
@@ -1417,13 +1426,13 @@
       if (failed > 0) {
         pushToast(
           restored > 0
-            ? `只復原了 ${restored} 封，其餘 ${failed} 封未移回`
-            : `復原失敗，${failed} 封未移回`,
+            ? t('只復原了 {restored} 封，其餘 {failed} 封未移回', { restored, failed })
+            : t('復原失敗，{failed} 封未移回', { failed }),
           'error',
-          firstError || '請到「刪除的郵件」／封存手動移回'
+          translateServerError(firstError) || t('請到「刪除的郵件」／封存手動移回')
         )
       } else {
-        pushToast(`已復原 ${unitCount(displayMode, count)}`, 'success', '郵件已移回原位置')
+        pushToast(t('已復原 {units}', { units: unitCount(displayMode, count) }), 'success', t('郵件已移回原位置'))
       }
     } finally {
       endBulkProgress()
@@ -1438,18 +1447,18 @@
     opts?: { consumeSelection?: boolean; toast?: boolean }
   ) {
     if (ids.length === 0) {
-      pushToast(displayMode === 'single' ? '先點選或選取要處理的郵件' : '先點選一封郵件，或選取要處理的對話', 'info')
+      pushToast(displayMode === 'single' ? t('先點選或選取要處理的郵件') : t('先點選一封郵件，或選取要處理的對話'), 'info')
       return
     }
     if (bulkBusy) {
       const family = toggleFamilyOf(action)
       if (family && canQueueToggle(queuedToggles.length)) {
         queuedToggles.push({ ids: [...ids], summaryHint, family, opts })
-        pushToast('上一項操作處理中，這次切換已排隊，馬上接著執行', 'info')
+        pushToast(t('上一項操作處理中，這次切換已排隊，馬上接著執行'), 'info')
       } else if (family) {
-        pushToast('排隊的操作太多，請稍候再按', 'info')
+        pushToast(t('排隊的操作太多，請稍候再按'), 'info')
       } else {
-        pushToast('上一項操作處理中，請稍候', 'info')
+        pushToast(t('上一項操作處理中，請稍候'), 'info')
       }
       return
     }
@@ -1461,9 +1470,9 @@
       // Stale selection: some threads have no known email ids. Sending
       // the thread ids instead would update nothing yet look successful.
       pushToast(
-        displayMode === 'single' ? '選取的郵件資料已過期，無法確認要處理的郵件' : '選取的對話資料已過期，無法確認要處理的郵件',
+        displayMode === 'single' ? t('選取的郵件資料已過期，無法確認要處理的郵件') : t('選取的對話資料已過期，無法確認要處理的郵件'),
         'error',
-        '請重新整理清單後再選取一次'
+        t('請重新整理清單後再選取一次')
       )
       drainQueuedToggles()
       return
@@ -1492,9 +1501,9 @@
               : (action === 'addLabel' || action === 'removeLabel') && !caps.canLabel
                 ? caps.labelReason
                 : action === 'delete' && !caps.canDeletePermanently
-                  ? '只有「刪除的郵件」／垃圾郵件／草稿中的郵件可以永久刪除'
+                  ? t('只有「刪除的郵件」／垃圾郵件／草稿中的郵件可以永久刪除')
                   : action === 'trash' && !caps.canTrash
-                    ? '「刪除的郵件」／垃圾郵件／草稿中的郵件請用永久刪除'
+                    ? t('「刪除的郵件」／垃圾郵件／草稿中的郵件請用永久刪除')
                     : ''
         if (blocked) {
           pushToast(blocked, 'info')
@@ -1504,7 +1513,7 @@
       }
     }
     if (shouldConfirmBulk(action, count)) {
-      const ok = await confirmDialog({ title: '批次操作確認', message: bulkConfirmMessage(action, count, displayMode), confirmLabel: '繼續' })
+      const ok = await confirmDialog({ title: t('批次操作確認'), message: bulkConfirmMessage(action, count, displayMode), confirmLabel: t('繼續') })
       if (!ok) {
         drainQueuedToggles()
         return
@@ -1512,9 +1521,9 @@
     }
     if (action === 'delete') {
       const ok = await confirmDialog({
-        title: displayMode === 'single' ? '永久刪除郵件' : '永久刪除對話',
-        message: `確定要永久刪除這 ${unitCount(displayMode, count)}嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。`,
-        confirmLabel: '永久刪除',
+        title: displayMode === 'single' ? t('永久刪除郵件') : t('永久刪除對話'),
+        message: t('確定要永久刪除這 {units}嗎？相關的 Markdown 檔與附件將從郵件庫移除，已同步的郵件也會從伺服器刪除，無法復原。', { units: unitCount(displayMode, count) }),
+        confirmLabel: t('永久刪除'),
         danger: true
       })
       if (!ok) {
@@ -1573,22 +1582,22 @@
         // Backend counts deleted within updated; do not double-count.
         const done = Math.min(bulkResult.updated, emailIds.length)
         const detail = [
-          localErrors[0] ? `本機：${localErrors[0]}` : '',
-          syncErrors[0] ? `伺服器同步：${syncErrors[0]}` : ''
+          localErrors[0] ? t('本機：{error}', { error: translateServerError(localErrors[0]) }) : '',
+          syncErrors[0] ? t('伺服器同步：{error}', { error: translateServerError(syncErrors[0]) }) : ''
         ]
           .filter(Boolean)
-          .join('；')
+          .join(t('；'))
         pushToast(
           outcome === 'failed'
-            ? `操作未完成，${emailIds.length} 封郵件保留原位置`
-            : `只有 ${done}／${emailIds.length} 封完成，其餘保留原位置`,
+            ? t('操作未完成，{n} 封郵件保留原位置', { n: emailIds.length })
+            : t('只有 {done}／{total} 封完成，其餘保留原位置', { done, total: emailIds.length }),
           'error',
-          detail || '請重新整理後再試一次',
+          detail || t('請重新整理後再試一次'),
           undefined,
           // Partial success still gets undo: restoring every group
           // to its origin returns the succeeded mail and leaves the
           // failed mail where it already is.
-          done > 0 && undo ? { label: '復原已完成的部分', run: undo } : undefined
+          done > 0 && undo ? { label: t('復原已完成的部分'), run: undo } : undefined
         )
         return
       }
@@ -1623,9 +1632,9 @@
       await refreshAll({ closeIfMissing: false })
       reconcileSelectionSummaries()
       pushToast(
-        `${bulkActionVerb(action)}失敗（共 ${unitCount(displayMode, count)}）`,
+        t('{verb}失敗（共 {units}）', { verb: bulkActionVerb(action), units: unitCount(displayMode, count) }),
         'error',
-        (err as Error).message
+        translateServerError((err as Error).message)
       )
     } finally {
       endBulkProgress()
@@ -1661,11 +1670,11 @@
     try {
       const created = await api.createLabel(name, color)
       if (boot) boot = { ...boot, labels: [...boot.labels, created] }
-      pushToast(`已建立標籤「${created.name}」`, 'success')
+      pushToast(t('已建立標籤「{name}」', { name: created.name }), 'success')
       void refreshLabels()
       return created
     } catch (err) {
-      pushToast('建立標籤失敗', 'error', (err as Error).message)
+      pushToast(t('建立標籤失敗'), 'error', translateServerError((err as Error).message))
       return null
     }
   }
@@ -1677,28 +1686,28 @@
         boot = { ...boot, labels: boot.labels.map((l) => (l.id === updated.id ? updated : l)) }
       }
       if (updated.syncError) {
-        pushToast(`標籤已更新為「${updated.name}」`, 'info', updated.syncError)
+        pushToast(t('標籤已更新為「{name}」', { name: updated.name }), 'info', translateServerError(updated.syncError))
       } else {
-        pushToast(`標籤已更新為「${updated.name}」`, 'success')
+        pushToast(t('標籤已更新為「{name}」', { name: updated.name }), 'success')
       }
       void refreshLabels()
       return true
     } catch (err) {
-      pushToast('更新標籤失敗', 'error', (err as Error).message)
+      pushToast(t('更新標籤失敗'), 'error', translateServerError((err as Error).message))
       return false
     }
   }
 
   async function handleDeleteLabel(label: LabelInfo): Promise<boolean> {
     const ok = await confirmDialog({
-      title: '刪除標籤',
-      message: `刪除標籤「${label.name}」？將從 ${unitCount(displayMode, displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total)}移除這個標記，郵件本身不會被刪除。`,
-      confirmLabel: '刪除標籤',
+      title: t('刪除標籤'),
+      message: t('刪除標籤「{name}」？將從 {units}移除這個標記，郵件本身不會被刪除。', { name: label.name, units: unitCount(displayMode, displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total) }),
+      confirmLabel: t('刪除標籤'),
       danger: true
     })
     if (!ok) return false
     if (bulkBusy) {
-      pushToast('上一項操作處理中，請稍候', 'info')
+      pushToast(t('上一項操作處理中，請稍候'), 'info')
       return false
     }
     startBulkProgress(
@@ -1712,17 +1721,17 @@
       if (activeLabel === label.id) selectFolder('inbox')
       await refreshAll({ closeIfMissing: false })
       pushToast(
-        `已刪除標籤「${label.name}」`,
+        t('已刪除標籤「{name}」', { name: label.name }),
         'info',
-        result.syncError ??
-          `已從 ${unitCount(displayMode, displayMode === 'single' ? result.affectedEmails : result.affectedThreads)}移除標記，郵件未刪除`
+        translateServerError(result.syncError ?? '') ||
+          t('已從 {units}移除標記，郵件未刪除', { units: unitCount(displayMode, displayMode === 'single' ? result.affectedEmails : result.affectedThreads) })
       )
       return true
     } catch (err) {
       pushToast(
-        `刪除標籤「${label.name}」失敗（影響 ${unitCount(displayMode, displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total)}）`,
+        t('刪除標籤「{name}」失敗（影響 {units}）', { name: label.name, units: unitCount(displayMode, displayMode === 'single' ? (label.emailTotal ?? label.total) : label.total) }),
         'error',
-        (err as Error).message
+        translateServerError((err as Error).message)
       )
       return false
     } finally {
@@ -1813,15 +1822,15 @@
   ) {
     if (threadIds.length === 0) return
     if (bulkBusy || folderBusy) {
-      pushToast('上一項操作處理中，請稍候', 'info')
+      pushToast(t('上一項操作處理中，請稍候'), 'info')
       return
     }
     const { emailIds, unresolvedIds } = resolveEmailIds(threadIds, summaries)
     if (unresolvedIds.length > 0 || emailIds.length === 0) {
       pushToast(
-        displayMode === 'single' ? '選取的郵件資料已過期，無法確認要搬移的郵件' : '選取的對話資料已過期，無法確認要搬移的郵件',
+        displayMode === 'single' ? t('選取的郵件資料已過期，無法確認要搬移的郵件') : t('選取的對話資料已過期，無法確認要搬移的郵件'),
         'error',
-        '請重新整理清單後再選取一次'
+        t('請重新整理清單後再選取一次')
       )
       return
     }
@@ -1858,18 +1867,18 @@
         const partialCovered = partialGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
         pushToast(
           outcome === 'failed'
-            ? `搬移未完成，${emailIds.length} 封郵件保留原位置`
-            : `只有 ${Math.min(result.updated, emailIds.length)}／${emailIds.length} 封已搬移，其餘保留原位置`,
+            ? t('搬移未完成，{n} 封郵件保留原位置', { n: emailIds.length })
+            : t('只有 {done}／{total} 封已搬移，其餘保留原位置', { done: Math.min(result.updated, emailIds.length), total: emailIds.length }),
           'error',
           [
-            result.errors?.[0] ? `本機：${result.errors[0]}` : '',
-            result.syncErrors?.[0] ? `伺服器同步：${result.syncErrors[0]}` : ''
+            result.errors?.[0] ? t('本機：{error}', { error: translateServerError(result.errors[0]) }) : '',
+            result.syncErrors?.[0] ? t('伺服器同步：{error}', { error: translateServerError(result.syncErrors[0]) }) : ''
           ]
             .filter(Boolean)
-            .join('；') || '請重新整理後再試一次',
+            .join(t('；')) || t('請重新整理後再試一次'),
           undefined,
           result.updated > 0 && partialGroups.length > 0 && partialCovered >= emailIds.length
-            ? { label: '復原已搬移的部分', run: () => undoMove(partialGroups, threadIds.length) }
+            ? { label: t('復原已搬移的部分'), run: () => undoMove(partialGroups, threadIds.length) }
             : undefined
         )
         void loadServerFolders()
@@ -1888,16 +1897,16 @@
       const moveGroups = undoGroups(threadIds, summaries)
       const moveCovered = moveGroups.reduce((sum, g) => sum + g.emailIds.length, 0)
       pushToast(
-        `已將 ${result.updated} 封郵件移至「${targetLabel}」`,
+        t('已將 {n} 封郵件移至「{folder}」', { n: result.updated, folder: targetLabel }),
         'success',
         result.addedToSync
-          ? '目標資料夾原本未同步，已自動加入同步清單並完成首次同步'
+          ? t('目標資料夾原本未同步，已自動加入同步清單並完成首次同步')
           : result.serverMoved
-            ? '已同步搬移伺服器上的郵件，標籤與已讀/星號不受影響'
+            ? t('已同步搬移伺服器上的郵件，標籤與已讀/星號不受影響')
             : undefined,
         undefined,
         moveGroups.length > 0 && moveCovered >= emailIds.length
-          ? { label: '復原', run: () => undoMove(moveGroups, threadIds.length) }
+          ? { label: t('復原'), run: () => undoMove(moveGroups, threadIds.length) }
           : undefined
       )
       void loadServerFolders()
@@ -1905,9 +1914,9 @@
       await refreshAll({ closeIfMissing: false })
       reconcileSelectionSummaries()
       pushToast(
-        `搬移失敗，${unitCount(displayMode, threadIds.length)}保留原位置`,
+        t('搬移失敗，{units}保留原位置', { units: unitCount(displayMode, threadIds.length) }),
         'error',
-        (err as Error).message
+        translateServerError((err as Error).message)
       )
     } finally {
       endBulkProgress()
@@ -1921,7 +1930,7 @@
     summaries: ThreadSummary[]
   ) {
     if (threadIds.length === 0) {
-      pushToast(displayMode === 'single' ? '先點選或選取要搬移的郵件' : '先點選一封郵件，或選取要搬移的對話', 'info')
+      pushToast(displayMode === 'single' ? t('先點選或選取要搬移的郵件') : t('先點選一封郵件，或選取要搬移的對話'), 'info')
       return
     }
     moveMenu = { anchor, point, threadIds, summaries }
@@ -1938,7 +1947,7 @@
       summaries.length > 0 &&
       summaries.every((t) => t.latestFolder === target.localId)
     ) {
-      pushToast('郵件已經在這個資料夾裡了', 'info')
+      pushToast(t('郵件已經在這個資料夾裡了'), 'info')
       return
     }
     const label =
@@ -1952,7 +1961,7 @@
     const result = await api.createFolder(parentPath, name)
     await refreshAll({ closeIfMissing: false })
     void loadServerFolders()
-    pushToast(result.message, 'success')
+    pushToast(translateServerError(result.message), 'success')
     return true
   }
 
@@ -1966,7 +1975,7 @@
     }
     await refreshAll({ closeIfMissing: false })
     void loadServerFolders()
-    pushToast(result.message, 'success')
+    pushToast(translateServerError(result.message), 'success')
     return true
   }
 
@@ -1974,11 +1983,11 @@
     if (folderBusy) return
     const currentParent = parentPath(sourcePath, folderDelimiter)
     if ((currentParent ?? null) === (targetParentPath ?? null)) {
-      pushToast('資料夾已經在這個位置了', 'info')
+      pushToast(t('資料夾已經在這個位置了'), 'info')
       return
     }
     if (targetParentPath && isInSubtree(targetParentPath, sourcePath, folderDelimiter)) {
-      pushToast('不能把資料夾搬到它自己的子資料夾底下', 'error')
+      pushToast(t('不能把資料夾搬到它自己的子資料夾底下'), 'error')
       return
     }
     const newPath = joinPath(
@@ -1988,7 +1997,7 @@
     )
     folderBusy = true
     doRenameFolder(sourcePath, newPath)
-      .catch((err) => pushToast('搬移資料夾失敗', 'error', (err as Error).message))
+      .catch((err) => pushToast(t('搬移資料夾失敗'), 'error', translateServerError((err as Error).message)))
       .finally(() => (folderBusy = false))
   }
 
@@ -2003,29 +2012,28 @@
         // Without trustworthy subtree stats the confirm would show
         // "0 messages" for a folder that may hold mail. Abort instead.
         pushToast(
-          '無法讀取伺服器資料夾統計，已取消刪除',
+          t('無法讀取伺服器資料夾統計，已取消刪除'),
           'error',
-          serverFoldersError || '請確認連線後再試一次'
+          translateServerError(serverFoldersError) || t('請確認連線後再試一次')
         )
         return
       }
       const stats = subtreeStats(folders, ref.path, folderDelimiter)
       if (stats.folders === 0) {
         pushToast(
-          '在伺服器上找不到這個資料夾，已取消刪除',
+          t('在伺服器上找不到這個資料夾，已取消刪除'),
           'error',
-          '資料夾清單可能已過期，請重新整理後再試一次'
+          t('資料夾清單可能已過期，請重新整理後再試一次')
         )
         return
       }
       const ok = await confirmDialog({
-        title: '刪除伺服器資料夾',
-        message:
-          `確定要刪除伺服器資料夾「${ref.path}」嗎？\n\n` +
-          `・子資料夾：${stats.children} 個（會一併刪除）\n` +
-          `・伺服器上的郵件：共 ${stats.messages} 封，將從伺服器永久刪除，無法復原\n` +
-          `・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響`,
-        confirmLabel: '刪除資料夾',
+        title: t('刪除伺服器資料夾'),
+        message: t(
+          '確定要刪除伺服器資料夾「{path}」嗎？\n\n・子資料夾：{children} 個（會一併刪除）\n・伺服器上的郵件：共 {messages} 封，將從伺服器永久刪除，無法復原\n・本機只存在這個資料夾的郵件副本也會一併移除；同時存在其他資料夾的郵件不受影響',
+          { path: ref.path, children: stats.children, messages: stats.messages }
+        ),
+        confirmLabel: t('刪除資料夾'),
         danger: true
       })
       if (!ok) return
@@ -2038,9 +2046,9 @@
       }
       await refreshAll({ closeIfMissing: false })
       void loadServerFolders()
-      pushToast(result.message, 'success')
+      pushToast(translateServerError(result.message), 'success')
     } catch (err) {
-      pushToast('刪除資料夾失敗', 'error', (err as Error).message)
+      pushToast(t('刪除資料夾失敗'), 'error', translateServerError((err as Error).message))
       await refreshAll({ closeIfMissing: false })
     } finally {
       folderBusy = false
@@ -2051,34 +2059,34 @@
     const isStarred = ref.localId === 'starred'
     const isSpecial = !ref.custom
     const protectedReason = isStarred
-      ? '不是伺服器資料夾'
+      ? t('不是伺服器資料夾')
       : isSpecial
-        ? '系統資料夾'
+        ? t('系統資料夾')
         : !ref.exists
-          ? '伺服器上不存在'
+          ? t('伺服器上不存在')
           : undefined
     return [
       {
         id: 'create-child',
-        label: '新增子資料夾',
+        label: t('新增子資料夾'),
         disabled: isStarred || !ref.path,
-        reason: isStarred ? '不是伺服器資料夾' : !ref.path ? '資料夾尚未建立' : undefined
+        reason: isStarred ? t('不是伺服器資料夾') : !ref.path ? t('資料夾尚未建立') : undefined
       },
       {
         id: 'rename',
-        label: '重新命名',
+        label: t('重新命名'),
         disabled: Boolean(protectedReason),
         reason: protectedReason
       },
       {
         id: 'move',
-        label: '搬移到…',
+        label: t('搬移到…'),
         disabled: Boolean(protectedReason),
         reason: protectedReason
       },
       {
         id: 'delete',
-        label: '刪除資料夾',
+        label: t('刪除資料夾'),
         danger: true,
         separatorBefore: true,
         disabled: Boolean(protectedReason),
@@ -2109,20 +2117,20 @@
     const count = inSelection ? selectedIds.length : 1
     const qa = threadQuickActions(summaryFolders(thread))
     const items: ContextMenuItem[] = [
-      { id: 'move-to', label: count > 1 ? `移動 ${unitCount(displayMode, count)}到資料夾…` : '移動到資料夾…' }
+      { id: 'move-to', label: count > 1 ? t('移動 {units}到資料夾…', { units: unitCount(displayMode, count) }) : t('移動到資料夾…') }
     ]
     if (qa.archiveAction) {
       items.push({ id: qa.archiveAction, label: qa.archiveLabel, separatorBefore: true })
     }
-    if (qa.canJunk) items.push({ id: 'junk', label: '回報為垃圾郵件' })
+    if (qa.canJunk) items.push({ id: 'junk', label: t('回報為垃圾郵件') })
     if (qa.canMarkReadToggle) {
       items.push({
         id: thread.unread ? 'markRead' : 'markUnread',
-        label: thread.unread ? '標示為已讀' : '標示為未讀'
+        label: thread.unread ? t('標示為已讀') : t('標示為未讀')
       })
     }
     if (qa.canStar) {
-      items.push({ id: thread.starred ? 'unstar' : 'star', label: thread.starred ? '移除星號' : '加上星號' })
+      items.push({ id: thread.starred ? 'unstar' : 'star', label: thread.starred ? t('移除星號') : t('加上星號') })
     }
     items.push({ id: qa.deleteAction, label: qa.deleteLabel, danger: true, separatorBefore: true })
     return items
@@ -2219,11 +2227,11 @@
 
   async function markAllRead() {
     if (totalThreads === 0) {
-      pushToast(displayMode === 'single' ? '目前沒有可標示的郵件' : '目前沒有可標示的對話', 'info')
+      pushToast(displayMode === 'single' ? t('目前沒有可標示的郵件') : t('目前沒有可標示的對話'), 'info')
       return
     }
     if (bulkBusy) {
-      pushToast('上一項操作處理中，請稍候', 'info')
+      pushToast(t('上一項操作處理中，請稍候'), 'info')
       return
     }
     startBulkProgress('markAllRead', totalThreads)
@@ -2235,23 +2243,23 @@
       if (errors.length > 0) {
         pushToast(
           result.updated > 0
-            ? `已將 ${result.updated} 封標示為已讀，但有 ${errors.length} 封失敗`
-            : `全部標示已讀失敗，${errors.length} 封未完成`,
+            ? t('已將 {n} 封標示為已讀，但有 {failed} 封失敗', { n: result.updated, failed: errors.length })
+            : t('全部標示已讀失敗，{n} 封未完成', { n: errors.length }),
           'error',
-          errors[0]
+          translateServerError(errors[0])
         )
       } else {
         pushToast(
-          result.updated > 0 ? `已將 ${result.updated} 封郵件標示為已讀` : '目前篩選範圍沒有未讀郵件',
+          result.updated > 0 ? t('已將 {n} 封郵件標示為已讀', { n: result.updated }) : t('目前篩選範圍沒有未讀郵件'),
           'info'
         )
       }
     } catch (err) {
       await refreshAll({ closeIfMissing: false })
       pushToast(
-        `全部標示已讀失敗（共 ${unitCount(displayMode, totalThreads)}）`,
+        t('全部標示已讀失敗（共 {units}）', { units: unitCount(displayMode, totalThreads) }),
         'error',
-        (err as Error).message
+        translateServerError((err as Error).message)
       )
     } finally {
       endBulkProgress()
@@ -2265,14 +2273,14 @@
       // The list refreshed from the local vault, but IMAP sync is
       // still failing: say so and offer the recovery path instead of
       // claiming everything is up to date.
-      pushToast('本機清單已重新整理，但伺服器同步仍失敗', 'error', syncUi.detail, undefined, {
-        label: '開啟帳號設定',
+      pushToast(t('本機清單已重新整理，但伺服器同步仍失敗'), 'error', translateServerError(syncUi.detail), undefined, {
+        label: t('開啟帳號設定'),
         run: () => { settingsOpen = true }
       })
     } else if (connection === 'online') {
-      pushToast('信箱已重新整理', 'info', displayMode === 'single' ? '清單、統計與目前郵件都是最新狀態' : '清單、統計與目前對話都是最新狀態')
+      pushToast(t('信箱已重新整理'), 'info', displayMode === 'single' ? t('清單、統計與目前郵件都是最新狀態') : t('清單、統計與目前對話都是最新狀態'))
     } else {
-      pushToast('無法連線到 WebMailA 後端', 'error', listError)
+      pushToast(t('無法連線到 WebMailA 後端'), 'error', translateServerError(listError))
     }
   }
 
@@ -2377,15 +2385,15 @@
             .split(`/api/emails/${source.id}/attachments/${att.id}`)
             .join(`/api/uploads/${info.id}`)
         } catch (err) {
-          failures.push(`${att.name}：${(err as Error).message}`)
+          failures.push(t('{name}：{error}', { name: att.name, error: translateServerError((err as Error).message) }))
         }
       }
       initialAttachments = staged
       if (failures.length > 0) {
         pushToast(
-          `有 ${failures.length} 個附件無法帶入轉寄`,
+          t('有 {n} 個附件無法帶入轉寄', { n: failures.length }),
           'error',
-          failures.join('；')
+          failures.join(t('；'))
         )
       }
     }
@@ -2412,7 +2420,7 @@
       initialTo: email.to.map(formatRecipient),
       initialCc: email.cc.map(formatRecipient),
       initialBcc: email.bcc.map(formatRecipient),
-      initialSubject: email.subject === '（無主旨）' ? '' : email.subject,
+      initialSubject: email.subject === '（無主旨）' || email.subject === t('（無主旨）') ? '' : email.subject,
       initialBody: email.bodyMd,
       replyToThreadId: null,
       replyToEmailId: null,
@@ -2463,9 +2471,9 @@
   async function handleDownload(emailId: string, attachment: Attachment) {
     try {
       await downloadAttachment(emailId, attachment.id, attachment.name)
-      pushToast('已下載附件', 'success', attachment.name)
+      pushToast(t('已下載附件'), 'success', attachment.name)
     } catch (err) {
-      pushToast('下載附件失敗', 'error', (err as Error).message)
+      pushToast(t('下載附件失敗'), 'error', translateServerError((err as Error).message))
     }
   }
 
@@ -2578,7 +2586,7 @@
   }
 
   function noTargetToast() {
-    pushToast(displayMode === 'single' ? '先點選或選取要處理的郵件' : '先點選一封郵件，或選取要處理的對話', 'info')
+    pushToast(displayMode === 'single' ? t('先點選或選取要處理的郵件') : t('先點選一封郵件，或選取要處理的對話'), 'info')
   }
 
   function archiveSelected() {
@@ -2607,13 +2615,13 @@
         consumeSelection: actionTargets.mode === 'checked'
       })
     } else {
-      pushToast(displayMode === 'single' ? '選取的郵件來自不同資料夾，不能一起刪除；請分開處理' : '選取的對話來自不同資料夾，不能一起刪除；請分開處理', 'info')
+      pushToast(displayMode === 'single' ? t('選取的郵件來自不同資料夾，不能一起刪除；請分開處理') : t('選取的對話來自不同資料夾，不能一起刪除；請分開處理'), 'info')
     }
   }
 
   function toggleStarSelected() {
     if (actionTargets.mode === 'none') return noTargetToast()
-    if (!targetCaps.canStar) return pushToast('草稿不能加星號', 'info')
+    if (!targetCaps.canStar) return pushToast(t('草稿不能加星號'), 'info')
     void performBulk(
       actionTargets.ids,
       targetSummaries[0] ?? null,
@@ -2635,7 +2643,7 @@
   async function replySelected(kind: 'reply' | 'replyAll' | 'forward') {
     const targetId = replyTarget.id
     if (!targetId) {
-      pushToast(replyTarget.reason ?? '先點選一封郵件，才能回覆或轉寄', 'info')
+      pushToast(replyTarget.reason ?? t('先點選一封郵件，才能回覆或轉寄'), 'info')
       return
     }
     let detail: ThreadDetail | null = null
@@ -2647,7 +2655,7 @@
       try {
         detail = await api.getThread(targetId, displayMode)
       } catch (err) {
-        pushToast(displayMode === 'single' ? '無法載入郵件' : '無法載入對話', 'error', (err as Error).message)
+        pushToast(displayMode === 'single' ? t('無法載入郵件') : t('無法載入對話'), 'error', translateServerError((err as Error).message))
         return
       }
     }
@@ -2656,7 +2664,7 @@
     const latest = detail.messages[detail.messages.length - 1]
     if (!latest) return
     if (latest.folder === 'drafts') {
-      pushToast('這是草稿，不能回覆或轉寄，請先繼續編輯草稿', 'info')
+      pushToast(t('這是草稿，不能回覆或轉寄，請先繼續編輯草稿'), 'info')
       return
     }
     startReply(latest, kind)
@@ -2842,25 +2850,25 @@
       <BrandMark size={62} />
     </div>
     <h1>WebMail<span>A</span></h1>
-    <p>正在打開你的 Markdown 郵件庫…</p>
+    <p>{t('正在打開你的 Markdown 郵件庫…')}</p>
     <div class="boot-progress" aria-hidden="true"><span></span></div>
     <div class="boot-tags" aria-hidden="true">
-      <span>純 Markdown 儲存</span>
-      <span>虛擬清單／網格</span>
-      <span>OnlyOffice 整合</span>
+      <span>{t('純 Markdown 儲存')}</span>
+      <span>{t('虛擬清單／網格')}</span>
+      <span>{t('OnlyOffice 整合')}</span>
     </div>
   </div>
 {:else if !boot}
   <div class="boot-screen boot-error-screen" role="alert">
     <div class="boot-art error-art"><BrandMark size={56} /></div>
     <h1>WebMail<span>A</span></h1>
-    <p class="boot-error-title">無法連線到郵件後端</p>
-    <p class="boot-error-detail">{bootError}</p>
+    <p class="boot-error-title">{t('無法連線到郵件後端')}</p>
+    <p class="boot-error-detail">{translateServerError(bootError)}</p>
     <button type="button" class="btn btn-primary" onclick={retryBoot}>
       <RotateCw size={15} />
-      重試連線
+      {t('重試連線')}
     </button>
-    <p class="boot-hint">Web 版請確認 Axum 服務已啟動；桌面版會在背景自動啟動內嵌後端。</p>
+    <p class="boot-hint">{t('Web 版請確認 Axum 服務已啟動；桌面版會在背景自動啟動內嵌後端。')}</p>
   </div>
 {:else}
   <div class="app">
@@ -2895,8 +2903,8 @@
       <button
         type="button"
         class="pane-handle"
-        aria-label="拖拉調整左欄寬度（雙擊恢復預設，方向鍵微調）"
-        title="拖拉調整左欄寬度，雙擊恢復預設"
+        aria-label={t('拖拉調整左欄寬度（雙擊恢復預設，方向鍵微調）')}
+        title={t('拖拉調整左欄寬度，雙擊恢復預設')}
         onpointerdown={(e) => startPaneDrag('sidebar', e)}
         ondblclick={() => resetPane('sidebar')}
         onkeydown={(e) => paneHandleKeydown('sidebar', e)}
@@ -2966,18 +2974,18 @@
         {#if boot.vaultHealth && boot.vaultHealth.warnings.length > 0 && !vaultWarningsDismissed}
           <div class="offline-strip vault-strip" role="alert">
             <CircleAlert size={15} />
-            <span title={boot.vaultHealth.warnings.join('\n')}>
-              郵件庫警告：{boot.vaultHealth.warnings.join('；')}
+            <span title={boot.vaultHealth.warnings.map((w) => translateServerError(w)).join('\n')}>
+              {t('郵件庫警告：{warnings}', { warnings: boot.vaultHealth.warnings.map((w) => translateServerError(w)).join(t('；')) })}
             </span>
-            <button type="button" onclick={() => (vaultWarningsDismissed = true)}>知道了</button>
+            <button type="button" onclick={() => (vaultWarningsDismissed = true)}>{t('知道了')}</button>
           </div>
         {/if}
 
         {#if listError}
           <div class="offline-strip" role="alert">
             <CircleAlert size={15} />
-            <span>無法載入郵件：{listError}</span>
-            <button type="button" onclick={() => void manualRefresh()}>重試</button>
+            <span>{t('無法載入郵件：{error}', { error: translateServerError(listError) })}</span>
+            <button type="button" onclick={() => void manualRefresh()}>{t('重試')}</button>
           </div>
         {/if}
 
@@ -3019,8 +3027,8 @@
           <button
             type="button"
             class="pane-handle"
-            aria-label="拖拉調整郵件列表寬度（雙擊恢復預設，方向鍵微調）"
-            title="拖拉調整郵件列表寬度，雙擊恢復預設"
+            aria-label={t('拖拉調整郵件列表寬度（雙擊恢復預設，方向鍵微調）')}
+            title={t('拖拉調整郵件列表寬度，雙擊恢復預設')}
             onpointerdown={(e) => startPaneDrag('list', e)}
             ondblclick={() => resetPane('list')}
             onkeydown={(e) => paneHandleKeydown('list', e)}
@@ -3052,7 +3060,7 @@
       <button
         type="button"
         class="sidebar-scrim"
-        aria-label="關閉導覽選單"
+        aria-label={t('關閉導覽選單')}
         onclick={() => (sidebarOpen = false)}
       ></button>
     {/if}
@@ -3156,12 +3164,12 @@
     <FolderTreeMenu
       folders={serverFolders}
       title={moveMenu.threadIds.length > 1
-        ? `移動 ${unitCount(displayMode, moveMenu.threadIds.length)}到…`
-        : '移動到資料夾…'}
+        ? t('移動 {units}到…', { units: unitCount(displayMode, moveMenu.threadIds.length) })
+        : t('移動到資料夾…')}
       mode="move"
       currentLocalId={moveMenuCurrentLocalId}
       loading={serverFoldersLoading}
-      error={serverFoldersError}
+      error={translateServerError(serverFoldersError)}
       anchor={moveMenu.anchor}
       point={moveMenu.point}
       onPick={(path, info) => {
@@ -3184,13 +3192,13 @@
   {#if parentMenu}
     <FolderTreeMenu
       folders={serverFolders}
-      title={`搬移「${parentMenu.path}」到…`}
+      title={t('搬移「{path}」到…', { path: parentMenu.path })}
       mode="parent"
       excludeSubtreePath={parentMenu.path}
       currentParentPath={parentPath(parentMenu.path, folderDelimiter)}
       allowRoot
       loading={serverFoldersLoading}
-      error={serverFoldersError}
+      error={translateServerError(serverFoldersError)}
       point={parentMenu.point}
       onPick={(path) => {
         const menu = parentMenu
@@ -3205,12 +3213,12 @@
     {#if nameDialog.mode === 'create'}
       {@const parent = nameDialog.parentPath}
       <FolderNameDialog
-        title="新增伺服器資料夾"
+        title={t('新增伺服器資料夾')}
         subtitle={parent
-          ? `建立在「${parent}」底下，建立後自動加入同步。`
-          : '建立在根目錄，建立後自動加入同步。'}
+          ? t('建立在「{parent}」底下，建立後自動加入同步。', { parent })
+          : t('建立在根目錄，建立後自動加入同步。')}
         delimiter={folderDelimiter}
-        submitLabel="建立"
+        submitLabel={t('建立')}
         validate={(name) =>
           folderPathExists(
             serverFolders,
@@ -3218,7 +3226,7 @@
             undefined,
             folderDelimiter
           )
-            ? '已經有同名資料夾'
+            ? t('已經有同名資料夾')
             : null}
         onSubmit={(name) => doCreateFolder(parent, name)}
         onClose={() => (nameDialog = null)}
@@ -3226,16 +3234,16 @@
     {:else}
       {@const path = nameDialog.path}
       <FolderNameDialog
-        title="重新命名資料夾"
-        subtitle={`目前路徑：${path}（子資料夾與郵件位置會跟著更新）`}
+        title={t('重新命名資料夾')}
+        subtitle={t('目前路徑：{path}（子資料夾與郵件位置會跟著更新）', { path })}
         initialName={leafName(path, folderDelimiter)}
         delimiter={folderDelimiter}
-        submitLabel="儲存"
+        submitLabel={t('儲存')}
         validate={(name) => {
           const newPath = joinPath(parentPath(path, folderDelimiter), name, folderDelimiter)
-          if (folderPathsEqual(newPath, path, folderDelimiter)) return '新名稱與目前相同'
+          if (folderPathsEqual(newPath, path, folderDelimiter)) return t('新名稱與目前相同')
           return folderPathExists(serverFolders, newPath, path, folderDelimiter)
-            ? '已經有同名資料夾'
+            ? t('已經有同名資料夾')
             : null
         }}
         onSubmit={(name) =>
@@ -3256,16 +3264,16 @@
         if (e.target === e.currentTarget) shortcutsOpen = false
       }}
     >
-      <section class="shortcut-modal" role="dialog" aria-modal="true" aria-label="鍵盤快捷鍵" use:modalTrap={{ initialFocus: '.shortcut-close' }}>
+      <section class="shortcut-modal" role="dialog" aria-modal="true" aria-label={t('鍵盤快捷鍵')} use:modalTrap={{ initialFocus: '.shortcut-close' }}>
         <header class="shortcut-head">
           <div class="shortcut-head-text">
             <span class="shortcut-head-icon"><Command size={16} strokeWidth={2.2} /></span>
             <div>
-              <h2>鍵盤快捷鍵</h2>
-              <p>像 Hotmail 一樣快，但更順手。先按 J／K 選取{displayMode === 'single' ? '郵件' : '對話'}，再直接用單鍵操作。</p>
+              <h2>{t('鍵盤快捷鍵')}</h2>
+              <p>{displayMode === 'single' ? t('像 Hotmail 一樣快，但更順手。先按 J／K 選取郵件，再直接用單鍵操作。') : t('像 Hotmail 一樣快，但更順手。先按 J／K 選取對話，再直接用單鍵操作。')}</p>
             </div>
           </div>
-          <button type="button" class="shortcut-close" onclick={() => (shortcutsOpen = false)} aria-label="關閉快捷鍵說明">
+          <button type="button" class="shortcut-close" onclick={() => (shortcutsOpen = false)} aria-label={t('關閉快捷鍵說明')}>
             <X size={17} />
           </button>
         </header>
@@ -3277,13 +3285,13 @@
                   <kbd>{part}</kbd>
                 {/each}
               </span>
-              <span class="shortcut-label">{hint.label}</span>
+              <span class="shortcut-label">{t(hint.label)}</span>
             </div>
           {/each}
         </div>
         <footer class="shortcut-foot">
-          <span>在輸入框內打字時，快捷鍵會自動暫停。</span>
-          <span><kbd>Esc</kbd> 關閉</span>
+          <span>{t('在輸入框內打字時，快捷鍵會自動暫停。')}</span>
+          <span><kbd>Esc</kbd> {t('關閉')}</span>
         </footer>
       </section>
     </div>

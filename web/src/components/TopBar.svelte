@@ -11,6 +11,7 @@
   import { isImeComposing } from '@/lib/ime'
   import { searchQueryWarnings } from '@/lib/searchQuery'
   import type { SyncUi } from '@/lib/syncUi'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     account: Contact
@@ -31,7 +32,7 @@
     appInfo,
     searchQuery = $bindable(''),
     connection = 'online',
-    syncUi = { kind: 'local', label: 'Markdown 已同步', detail: '' },
+    syncUi: syncUiProp,
     onOpenPalette,
     onOpenSidebar,
     sidebarExpanded = false,
@@ -39,16 +40,20 @@
     onOpenNotification
   }: Props = $props()
 
+  const syncUi = $derived(
+    syncUiProp ?? { kind: 'local' as const, label: t('Markdown 已同步'), detail: '' }
+  )
+
   // Theme quick switch: every catalog theme plus 跟隨系統 (same
   // preference as Settings → 外觀， persisted by lib/theme.svelte.ts).
-  const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; accent: string }> = [
+  const THEME_OPTIONS = $derived<Array<{ mode: ThemeMode; label: string; accent: string }>>([
     ...THEME_CATALOG.map((theme) => ({
       mode: theme.id as ThemeMode,
-      label: theme.label,
+      label: t(theme.label),
       accent: theme.swatch.accent
     })),
-    { mode: 'system' as ThemeMode, label: '跟隨系統', accent: '#8a9a8f' }
-  ]
+    { mode: 'system' as ThemeMode, label: t('跟隨系統'), accent: '#8a9a8f' }
+  ])
   let themeMenuOpen = $state(false)
   let themeBtnEl: HTMLButtonElement | undefined = $state()
   let themeMenuEl: HTMLDivElement | undefined = $state()
@@ -56,7 +61,7 @@
     themeState.mode === 'system' ? Monitor : themeState.scheme === 'dark' ? Moon : Sun
   )
   const themeLabel = $derived(
-    THEME_OPTIONS.find((o) => o.mode === themeState.mode)?.label ?? '跟隨系統'
+    THEME_OPTIONS.find((o) => o.mode === themeState.mode)?.label ?? t('跟隨系統')
   )
 
   function closeThemeMenu(restoreFocus = true) {
@@ -126,17 +131,17 @@
     <button
       class="icon-btn topbar-menu"
       onclick={onOpenSidebar}
-      aria-label="折疊或展開左欄"
+      aria-label={t('折疊或展開左欄')}
       aria-expanded={sidebarExpanded}
-      title="折疊／展開左欄"
+      title={t('折疊／展開左欄')}
     >
       <Menu size={20} />
     </button>
-    <div class="brand" title="WebMailA — Markdown 郵件客戶端">
+    <div class="brand" title={t('WebMailA — Markdown 郵件客戶端')}>
       <BrandMark size={36} />
       <div class="brand-text">
         <span class="brand-name">WebMail<span class="brand-a">A</span></span>
-        <span class="brand-sub">Markdown 郵件工作台</span>
+        <span class="brand-sub">{t('Markdown 郵件工作台')}</span>
       </div>
     </div>
   </div>
@@ -157,8 +162,8 @@
             settledQuery = searchQuery
           }
         }}
-        placeholder={narrow ? '搜尋郵件…' : '搜尋所有郵件、寄件人、標籤…  試試 is:unread from:maya'}
-        aria-label="搜尋郵件"
+        placeholder={narrow ? t('搜尋郵件…') : t('搜尋所有郵件、寄件人、標籤…  試試 is:unread from:maya')}
+        aria-label={t('搜尋郵件')}
         autocomplete="off"
         spellcheck="false"
       />
@@ -170,17 +175,17 @@
             searchQuery = ''
             inputEl?.focus()
           }}
-          aria-label="清除搜尋"
-          title="清除搜尋"
+          aria-label={t('清除搜尋')}
+          title={t('清除搜尋')}
         >
           <X size={14} strokeWidth={2.4} />
         </button>
       {:else}
         <span class="search-hint" aria-hidden="true">
-          <span class="search-op">from:</span> <span class="search-op">is:unread</span> <span class="search-op">has:附件</span>
+          <span class="search-op">from:</span> <span class="search-op">is:unread</span> <span class="search-op">{t('has:附件')}</span>
         </span>
       {/if}
-      <button type="button" class="search-palette" onclick={onOpenPalette} title={`命令面板（${MOD_KEY} K）`}>
+      <button type="button" class="search-palette" onclick={onOpenPalette} title={t('命令面板（{key} K）', { key: MOD_KEY })}>
         <Command size={11} strokeWidth={2.4} />
         <span>{MOD_KEY === '⌘' ? 'K' : 'Ctrl K'}</span>
       </button>
@@ -202,7 +207,7 @@
         class:sync-error={syncUi.kind === 'error'}
         class:syncing={syncUi.kind === 'syncing'}
         title={syncUi.kind === 'error'
-          ? `${syncUi.detail}（點擊開啟帳號設定檢查伺服器/密碼）`
+          ? t('{detail}（點擊開啟帳號設定檢查伺服器/密碼）', { detail: syncUi.detail })
           : syncUi.detail || appInfo.vaultDir}
         role="status"
         aria-live="polite"
@@ -218,29 +223,29 @@
         {:else}
           <CheckCircle2 size={13} />
         {/if}
-        {syncUi.label}
+        {t(syncUi.label)}
       </button>
       <span
         class="status-pill office-pill"
         class:is-on={appInfo.onlyofficeEnabled}
         title={appInfo.onlyofficeEnabled
           ? `OnlyOffice Document Server：${appInfo.onlyofficePublicUrl ?? ''}`
-          : '尚未設定 OnlyOffice；請先於 ../onlyoffice-lite 啟動共用容器再啟動 WebMailA'}
+          : t('尚未設定 OnlyOffice；請先於 ../onlyoffice-lite 啟動共用容器再啟動 WebMailA')}
       >
         <span class="office-dot"></span>
-        OnlyOffice {appInfo.onlyofficeEnabled ? '已連線' : '未設定'}
+        OnlyOffice {appInfo.onlyofficeEnabled ? t('已連線') : t('未設定')}
       </span>
       <button
         type="button"
         class="status-pill mail-pill"
         class:is-on={appInfo.imapConfigured}
         title={appInfo.imapConfigured
-          ? 'IMAP 收信與 SMTP 寄信已設定，點擊開啟帳號設定'
-          : '尚未設定 IMAP／SMTP 伺服器，點擊開啟帳號設定'}
+          ? t('IMAP 收信與 SMTP 寄信已設定，點擊開啟帳號設定')
+          : t('尚未設定 IMAP／SMTP 伺服器，點擊開啟帳號設定')}
         onclick={onOpenSettings}
       >
         <span class="office-dot"></span>
-        {appInfo.imapConfigured ? 'IMAP 已連線' : 'IMAP 未設定'}
+        {appInfo.imapConfigured ? t('IMAP 已連線') : t('IMAP 未設定')}
       </button>
     </div>
     <div class="theme-wrap">
@@ -249,10 +254,10 @@
         class="icon-btn theme-btn"
         bind:this={themeBtnEl}
         onclick={() => (themeMenuOpen = !themeMenuOpen)}
-        aria-label={`外觀主題：${themeLabel}，點擊切換`}
+        aria-label={t('外觀主題：{theme}，點擊切換', { theme: themeLabel })}
         aria-haspopup="menu"
         aria-expanded={themeMenuOpen}
-        title={`外觀主題：${themeLabel}`}
+        title={t('外觀主題：{theme}', { theme: themeLabel })}
       >
         {#if themeIcon === Moon}
           <Moon size={18} strokeWidth={2} />
@@ -266,7 +271,7 @@
         <div
           class="theme-menu"
           role="menu"
-          aria-label="外觀主題"
+          aria-label={t('外觀主題')}
           data-shortcut-shield
           bind:this={themeMenuEl}
           use:popover={{ anchor: themeBtnEl, align: 'end', zIndex: 90 }}
@@ -297,7 +302,7 @@
     <button
       type="button"
       class="account"
-      title={`${account.name} · ${account.email} — 點擊開啟帳號與伺服器設定`}
+      title={t('{name} · {email} — 點擊開啟帳號與伺服器設定', { name: account.name, email: account.email })}
       onclick={onOpenSettings}
     >
       <Avatar name={account.name} email={account.email} size={36} />

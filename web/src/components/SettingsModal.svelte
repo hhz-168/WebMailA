@@ -6,8 +6,10 @@
     CircleAlert,
     Eye,
     EyeOff,
+    Globe,
     Inbox,
     KeyRound,
+    Languages,
     LayoutTemplate,
     Mail,
     MessagesSquare,
@@ -56,15 +58,16 @@
   } from '@/lib/settingsFolders'
   import { applyRemoteImageSettings } from '@/lib/remoteImages.svelte'
   import { SYNC_WAIT_TIMEOUT_MS, syncTimeoutMessage, syncWaitText } from '@/lib/syncUi'
+  import { LOCALES, intlLocale, localeState, setLocaleMode, t, translateServerError, type LocaleMode } from '@/lib/i18n.svelte'
 
   type SettingsCategory = 'account' | 'sync' | 'appearance' | 'security' | 'data'
-  const CATEGORIES: Array<{ id: SettingsCategory; label: string; hint: string }> = [
-    { id: 'account', label: '帳號', hint: 'preset、登入、IMAP/SMTP' },
-    { id: 'sync', label: '同步', hint: '資料夾、封數、自動同步' },
-    { id: 'appearance', label: '外觀與閱讀', hint: '主題、密度、顯示方式' },
-    { id: 'security', label: '遠端圖片與安全', hint: '圖片模式、安全清單' },
-    { id: 'data', label: '資料', hint: '郵件庫、匯入、備份' }
-  ]
+  const CATEGORIES = $derived<Array<{ id: SettingsCategory; label: string; hint: string }>>([
+    { id: 'account', label: t('帳號'), hint: t('preset、登入、IMAP/SMTP') },
+    { id: 'sync', label: t('同步'), hint: t('資料夾、封數、自動同步') },
+    { id: 'appearance', label: t('外觀與閱讀'), hint: t('語言、主題、密度、顯示方式') },
+    { id: 'security', label: t('遠端圖片與安全'), hint: t('圖片模式、安全清單') },
+    { id: 'data', label: t('資料'), hint: t('郵件庫、匯入、備份') }
+  ])
   let activeCategory = $state<SettingsCategory>('account')
   // ≤720px the nav becomes a horizontal strip (see CSS); keep the
   // tablist orientation truthful for assistive tech.
@@ -120,20 +123,36 @@
   // Theme picker: every catalog theme plus 跟隨系統 (resolves to the
   // default 暖紙淺色 / 深綠夜 pair). Cards show a mini preview built
   // from the theme's swatch colours.
-  const THEME_OPTIONS: Array<{
-    mode: ThemeMode
-    label: string
-    hint: string
-    swatch: { sidebar: string; paper: string; card: string; accent: string; ink: string }
-  }> = [
-    ...THEME_CATALOG.map((t) => ({ mode: t.id as ThemeMode, label: t.label, hint: t.hint, swatch: t.swatch })),
+  const THEME_OPTIONS = $derived<
+    Array<{
+      mode: ThemeMode
+      label: string
+      hint: string
+      swatch: { sidebar: string; paper: string; card: string; accent: string; ink: string }
+    }>
+  >([
+    ...THEME_CATALOG.map((theme) => ({
+      mode: theme.id as ThemeMode,
+      label: t(theme.label),
+      hint: t(theme.hint),
+      swatch: theme.swatch
+    })),
     {
       mode: 'system' as ThemeMode,
-      label: '跟隨系統',
-      hint: '淺色用暖紙、深色用深綠夜',
+      label: t('跟隨系統'),
+      hint: t('淺色用暖紙、深色用深綠夜'),
       swatch: { sidebar: '#11241c', paper: '#f6f2ea', card: '#fffefb', accent: '#1e5b48', ink: '#14211a' }
     }
-  ]
+  ])
+
+  // Language labels stay bilingual on purpose: whichever language is
+  // active, every option remains recognizable.
+  const LANGUAGE_OPTIONS = $derived<
+    Array<{ mode: LocaleMode; label: string; hint: string; icon: typeof Sun }>
+  >([
+    { mode: 'auto', label: '跟隨瀏覽器 (Auto)', hint: t('依瀏覽器語言自動選擇'), icon: Globe },
+    ...LOCALES.map((l) => ({ mode: l.id as LocaleMode, label: l.label, hint: l.hint, icon: Languages }))
+  ])
 
   // Radiogroup arrow-key navigation: arrows move focus and select,
   // Home/End jump to the ends (buttons stay Tab-reachable too).
@@ -156,20 +175,26 @@
     buttons[next].click()
   }
 
-  const DENSITY_OPTIONS: Array<{ mode: DensityMode; label: string; hint: string; icon: typeof Sun }> = [
-    { mode: 'normal', label: '一般', hint: '目前的寬鬆間距', icon: Rows2 },
-    { mode: 'compact', label: '緊湊', hint: '比照 Outlook，間距更密', icon: Rows3 }
-  ]
+  const DENSITY_OPTIONS = $derived<
+    Array<{ mode: DensityMode; label: string; hint: string; icon: typeof Sun }>
+  >([
+    { mode: 'normal', label: t('一般'), hint: t('目前的寬鬆間距'), icon: Rows2 },
+    { mode: 'compact', label: t('緊湊'), hint: t('比照 Outlook，間距更密'), icon: Rows3 }
+  ])
 
-  const DISPLAY_MODE_OPTIONS: Array<{ mode: DisplayMode; label: string; hint: string; icon: typeof Sun }> = [
-    { mode: 'thread', label: '會話', hint: '同串郵件合併成一列（預設）', icon: MessagesSquare },
-    { mode: 'single', label: '逐封', hint: '每封郵件獨立一列，計數以封數計', icon: Mail }
-  ]
+  const DISPLAY_MODE_OPTIONS = $derived<
+    Array<{ mode: DisplayMode; label: string; hint: string; icon: typeof Sun }>
+  >([
+    { mode: 'thread', label: t('會話'), hint: t('同串郵件合併成一列（預設）'), icon: MessagesSquare },
+    { mode: 'single', label: t('逐封'), hint: t('每封郵件獨立一列，計數以封數計'), icon: Mail }
+  ])
 
-  const READER_VIEW_OPTIONS: Array<{ view: ReaderView; label: string; hint: string; icon: typeof Sun }> = [
-    { view: 'html', label: '原始 HTML', hint: '原版排版（預設）', icon: LayoutTemplate },
-    { view: 'markdown', label: 'Markdown', hint: '純文字版面，搜尋/AI 資料層', icon: FileText }
-  ]
+  const READER_VIEW_OPTIONS = $derived<
+    Array<{ view: ReaderView; label: string; hint: string; icon: typeof Sun }>
+  >([
+    { view: 'html', label: t('原始 HTML'), hint: t('原版排版（預設）'), icon: LayoutTemplate },
+    { view: 'markdown', label: 'Markdown', hint: t('純文字版面，搜尋/AI 資料層'), icon: FileText }
+  ])
 
   interface Props {
     onClose: () => void
@@ -190,23 +215,23 @@
     try {
       const result = await api.importEml(file)
       if (result.added > 0) {
-        pushToast('已匯入 .eml 郵件', 'success', result.warnings.join('；') || '已存入收件匣（本機郵件，不會同步回伺服器）')
+        pushToast(t('已匯入 .eml 郵件'), 'success', result.warnings.join(t('；')) || t('已存入收件匣（本機郵件，不會同步回伺服器）'))
         onImported?.()
       } else {
-        pushToast('這封郵件已存在', 'info', '相同郵件已在郵件庫中，未重複匯入')
+        pushToast(t('這封郵件已存在'), 'info', t('相同郵件已在郵件庫中，未重複匯入'))
       }
     } catch (err) {
-      pushToast('匯入 .eml 失敗', 'error', err instanceof Error ? err.message : String(err))
+      pushToast(t('匯入 .eml 失敗'), 'error', translateServerError(err instanceof Error ? err.message : String(err)))
     } finally {
       importingEml = false
     }
   }
 
-  const SECURITY_OPTIONS = [
-    { value: 'tls', label: 'SSL/TLS（隱式加密）' },
-    { value: 'starttls', label: 'STARTTLS（連線後升級）' },
-    { value: 'none', label: '無加密（僅限內網）' }
-  ]
+  const SECURITY_OPTIONS = $derived([
+    { value: 'tls', label: t('SSL/TLS（隱式加密）') },
+    { value: 'starttls', label: t('STARTTLS（連線後升級）') },
+    { value: 'none', label: t('無加密（僅限內網）') }
+  ])
 
   let loading = $state(true)
   let loadError = $state('')
@@ -261,15 +286,15 @@
     (baselineJson !== '' && formJson() !== baselineJson) || newSafeSender.trim() !== ''
   )
 
-  const SPECIAL_LABELS: Record<string, string> = {
-    sent: '已寄出',
-    drafts: '草稿',
-    trash: '刪除的郵件',
-    junk: '垃圾郵件',
-    archive: '封存',
-    all: '全部郵件（虛擬）',
-    flagged: '已加星號（虛擬）'
-  }
+  const SPECIAL_LABELS = $derived<Record<string, string>>({
+    sent: t('已寄出'),
+    drafts: t('草稿'),
+    trash: t('刪除的郵件'),
+    junk: t('垃圾郵件'),
+    archive: t('封存'),
+    all: t('全部郵件（虛擬）'),
+    flagged: t('已加星號（虛擬）')
+  })
 
   async function loadServerFolders(options?: { adoptDefaults?: boolean }) {
     if (foldersLoading || !form.imapHost.trim()) return
@@ -303,7 +328,7 @@
         baselineJson = foldFoldersIntoBaseline(baselineJson, form.imapFolders)
       }
     } catch (err) {
-      foldersError = (err as Error).message || '無法列出伺服器資料夾'
+      foldersError = (err as Error).message || t('無法列出伺服器資料夾')
     } finally {
       foldersLoading = false
     }
@@ -382,12 +407,12 @@
   const activePreset = $derived(resolveActivePreset(selectedPresetId, form))
   const microsoft365Blocked = $derived(isMicrosoft365Hosts(form.imapHost, form.smtpHost))
   const footerDisabledReason = $derived.by(() => {
-    if (microsoft365Blocked) return M365_UNSUPPORTED_MESSAGE
-    if (loading) return '設定載入中，請稍候'
-    if (microsoftWaiting) return '等待 Microsoft 登入完成中；可先關閉設定，授權完成後重新開啟確認'
-    if (busy) return '目前有設定作業進行中，請等它完成'
-    if (loadError) return `設定載入失敗：${loadError}`
-    if (!imapReady) return '請先填寫 IMAP 伺服器'
+    if (microsoft365Blocked) return t(M365_UNSUPPORTED_MESSAGE)
+    if (loading) return t('設定載入中，請稍候')
+    if (microsoftWaiting) return t('等待 Microsoft 登入完成中；可先關閉設定，授權完成後重新開啟確認')
+    if (busy) return t('目前有設定作業進行中，請等它完成')
+    if (loadError) return t('設定載入失敗：{error}', { error: translateServerError(loadError) })
+    if (!imapReady) return t('請先填寫 IMAP 伺服器')
     return ''
   })
   const credentialReadyNow = $derived(
@@ -439,8 +464,8 @@
   const testRows = $derived(
     testResult
       ? [
-          { key: 'imap', label: 'IMAP 收信連線', icon: Inbox, res: testResult.imap },
-          { key: 'smtp', label: 'SMTP 寄信連線', icon: Send, res: testResult.smtp }
+          { key: 'imap', label: t('IMAP 收信連線'), icon: Inbox, res: testResult.imap },
+          { key: 'smtp', label: t('SMTP 寄信連線'), icon: Send, res: testResult.smtp }
         ]
       : []
   )
@@ -469,21 +494,24 @@
   }
 
   const idleStatusText = $derived.by(() => {
-    if (!idleStatus) return '正在查詢即時推播狀態…'
-    if (!idleStatus.enabled || idleStatus.state === 'disabled') return '即時推播已停用'
+    if (!idleStatus) return t('正在查詢即時推播狀態…')
+    if (!idleStatus.enabled || idleStatus.state === 'disabled') return t('即時推播已停用')
     switch (idleStatus.state) {
-      case 'idle':
+      case 'idle': {
         const watched = idleStatus.folders?.filter((f) => f.mode === 'idle').length ?? 1
         const polled = idleStatus.folders?.filter((f) => f.mode === 'poll').length ?? 0
-        return `已連線即時推播（${watched} 個資料夾${polled > 0 ? `，另 ${polled} 個定期輪詢` : ''}），新信會自動同步`
+        return polled > 0
+          ? t('已連線即時推播（{watched} 個資料夾，另 {polled} 個定期輪詢），新信會自動同步', { watched, polled })
+          : t('已連線即時推播（{watched} 個資料夾），新信會自動同步', { watched })
+      }
       case 'syncing':
-        return '正在同步收信…'
+        return t('正在同步收信…')
       case 'connecting':
-        return '正在連線即時推播…'
+        return t('正在連線即時推播…')
       case 'backoff':
-        return '即時推播連線失敗，稍後自動重連'
+        return t('即時推播連線失敗，稍後自動重連')
       default:
-        return `即時推播狀態：${idleStatus.state}`
+        return t('即時推播狀態：{state}', { state: idleStatus.state })
     }
   })
 
@@ -491,22 +519,25 @@
     if (!idleStatus) return ''
     const pending =
       (idleStatus.pendingFlagOps ?? 0) > 0
-        ? `（${idleStatus.pendingFlagOps} 項待同步）`
+        ? t('（{n} 項待同步）', { n: idleStatus.pendingFlagOps ?? 0 })
         : ''
     if (idleStatus.labelSyncSupported === false) {
-      return `伺服器不支援標籤同步，標籤僅存本機；已讀/星號仍會同步${pending}`
+      return t('伺服器不支援標籤同步，標籤僅存本機；已讀/星號仍會同步{pending}', { pending })
     }
     if (idleStatus.labelSyncSupported === true) {
-      return `標籤、已讀、星號會同步到伺服器（IMAP keyword），換電腦同步後標籤自動重建${pending}`
+      return t('標籤、已讀、星號會同步到伺服器（IMAP keyword），換電腦同步後標籤自動重建{pending}', { pending })
     }
-    return `標籤同步支援將於下次同步時確認${pending}`
+    return t('標籤同步支援將於下次同步時確認{pending}', { pending })
   })
 
   const idleLastSyncText = $derived.by(() => {
     if (!idleStatus?.lastSyncAt) return ''
     const when = new Date(idleStatus.lastSyncAt)
     if (Number.isNaN(when.getTime())) return ''
-    return `上次同步 ${when.toLocaleString()}${idleStatus.lastAdded > 0 ? `（新增 ${idleStatus.lastAdded} 封）` : ''}`
+    return t('上次同步 {when}{added}', {
+      when: when.toLocaleString(intlLocale()),
+      added: idleStatus.lastAdded > 0 ? t('（新增 {n} 封）', { n: idleStatus.lastAdded }) : ''
+    })
   })
 
   function hydrate(s: SettingsPublic, options?: { preserveDirty?: boolean }) {
@@ -559,7 +590,7 @@
         void loadServerFolders({ adoptDefaults: true })
       }
     } catch (err) {
-      loadError = (err as Error).message || '無法載入帳號設定'
+      loadError = (err as Error).message || t('無法載入帳號設定')
     } finally {
       loading = false
     }
@@ -601,9 +632,12 @@
     // a hand-entered server config matches no chip and would be lost.
     if (presetWouldOverwriteManualConfig(form, preset)) {
       const ok = await confirmDialog({
-        title: '覆寫手動伺服器設定',
-        message: `目前的 IMAP/SMTP 伺服器是手動填寫的（${form.imapHost || '—'} / ${form.smtpHost || '—'}），套用「${preset.label}」會覆寫主機、連接埠與加密方式，且無法復原。電子郵件、顯示名稱、密碼與 client ID 不會被更動。確定套用？`,
-        confirmLabel: '套用 preset',
+        title: t('覆寫手動伺服器設定'),
+        message: t(
+          '目前的 IMAP/SMTP 伺服器是手動填寫的（{imapHost} / {smtpHost}），套用「{preset}」會覆寫主機、連接埠與加密方式，且無法復原。電子郵件、顯示名稱、密碼與 client ID 不會被更動。確定套用？',
+          { imapHost: form.imapHost || '—', smtpHost: form.smtpHost || '—', preset: t(preset.label) }
+        ),
+        confirmLabel: t('套用 preset'),
         danger: true
       })
       if (!ok) return
@@ -656,7 +690,7 @@
   function addSafeSender() {
     const entry = normalizeSafeImageSender(newSafeSender)
     if (!entry) {
-      safeSenderError = '請輸入有效的寄件人地址或網域（例如 bank@example.com 或 example.com）'
+      safeSenderError = t('請輸入有效的寄件人地址或網域（例如 bank@example.com 或 example.com）')
       return
     }
     safeSenderError = ''
@@ -686,9 +720,9 @@
     })
     if (!warning) return true
     const ok = await confirmDialog({
-      title: '連線測試未通過',
-      message: warning,
-      confirmLabel: '仍要儲存',
+      title: t('連線測試未通過'),
+      message: t(warning),
+      confirmLabel: t('仍要儲存'),
       danger: true
     })
     if (!ok) return false
@@ -723,9 +757,9 @@
       await openExternal(authorizeUrl)
       microsoftWaiting = true
       pushToast(
-        '已開啟 Microsoft 登入頁',
+        t('已開啟 Microsoft 登入頁'),
         'info',
-        '請在瀏覽器完成登入與同意；完成後這裡會自動更新狀態（逾時 5 分鐘）'
+        t('請在瀏覽器完成登入與同意；完成後這裡會自動更新狀態（逾時 5 分鐘）')
       )
       const startedAt = Date.now()
       stopMicrosoftPolling()
@@ -739,15 +773,16 @@
               hydrate(settings, { preserveDirty: true })
               await onSaved(settings)
               pushToast(
-                'Microsoft 登入成功',
+                t('Microsoft 登入成功'),
                 'success',
-                `已連結 ${settings.microsoftAccountEmail || settings.email}，可以開始同步`
+                t('已連結 {email}，可以開始同步', { email: settings.microsoftAccountEmail || settings.email })
               )
               void loadServerFolders({ adoptDefaults: true })
             } else if (Date.now() - startedAt > 5 * 60 * 1000) {
               stopMicrosoftPolling()
-              errorMessage =
+              errorMessage = t(
                 '等待 Microsoft 登入逾時。若已在瀏覽器完成登入，請關閉並重新開啟設定確認狀態；否則請重新點「使用 Microsoft 帳號登入」。'
+              )
             }
           } catch {
             // polling is best-effort; keep waiting until timeout
@@ -756,7 +791,7 @@
       }, 2000)
     } catch (err) {
       stopMicrosoftPolling()
-      errorMessage = (err as Error).message || '無法開始 Microsoft 登入'
+      errorMessage = (err as Error).message || t('無法開始 Microsoft 登入')
     } finally {
       microsoftStarting = false
     }
@@ -765,12 +800,12 @@
   async function handleMicrosoftDisconnect() {
     if (busy || microsoftWaiting) return
     const ok = await confirmDialog({
-      title: '解除 Microsoft 授權',
-      message:
-        '將清除本機儲存的 Microsoft 授權 token，之後需重新登入才能收發信。Microsoft 個人帳號沒有撤銷端點；若要完全撤銷同意，還需到 Microsoft 帳號「隱私權 → 應用程式與服務」移除此應用程式。' +
-        (isDirty ? '表單中未儲存的變更會保留，不會被清除。' : '') +
-        '確定解除？',
-      confirmLabel: '解除授權',
+      title: t('解除 Microsoft 授權'),
+      message: t(
+        '將清除本機儲存的 Microsoft 授權 token，之後需重新登入才能收發信。Microsoft 個人帳號沒有撤銷端點；若要完全撤銷同意，還需到 Microsoft 帳號「隱私權 → 應用程式與服務」移除此應用程式。{dirtyNote}確定解除？',
+        { dirtyNote: isDirty ? t('表單中未儲存的變更會保留，不會被清除。') : '' }
+      ),
+      confirmLabel: t('解除授權'),
       danger: true
     })
     if (!ok) return
@@ -779,9 +814,9 @@
       const { settings, message } = await api.microsoftOAuthDisconnect()
       hydrate(settings, { preserveDirty: true })
       await onSaved(settings)
-      pushToast('已解除 Microsoft 授權', 'success', message)
+      pushToast(t('已解除 Microsoft 授權'), 'success', translateServerError(message))
     } catch (err) {
-      errorMessage = (err as Error).message || '解除授權失敗'
+      errorMessage = (err as Error).message || t('解除授權失敗')
     } finally {
       microsoftDisconnecting = false
     }
@@ -789,8 +824,8 @@
 
   function rejectMicrosoft365(): boolean {
     if (!microsoft365Blocked) return false
-    errorMessage = M365_UNSUPPORTED_MESSAGE
-    pushToast('Microsoft 365 商務帳號無法使用', 'error', M365_UNSUPPORTED_MESSAGE)
+    errorMessage = t(M365_UNSUPPORTED_MESSAGE)
+    pushToast(t('Microsoft 365 商務帳號無法使用'), 'error', t(M365_UNSUPPORTED_MESSAGE))
     return true
   }
 
@@ -810,7 +845,7 @@
       // test, but presets/folder toggles race the same way): a result
       // for the old payload must not pose as current.
       if (version !== editVersion) {
-        testError = '設定在測試期間已變更，請重新測試連線'
+        testError = t('設定在測試期間已變更，請重新測試連線')
         testStale = true
         errorMessage = testError
         return
@@ -818,7 +853,7 @@
       testResult = result
       if (result.imap.ok) void loadServerFolders({ adoptDefaults: true })
     } catch (err) {
-      testError = (err as Error).message || '連線測試失敗'
+      testError = (err as Error).message || t('連線測試失敗')
       errorMessage = testError
     } finally {
       testing = false
@@ -838,11 +873,11 @@
       await onSaved(saved)
       void refreshIdleStatus()
       if (!options?.silent) {
-        pushToast('帳號設定已儲存', 'success', imapReady && smtpReady ? 'IMAP 與 SMTP 設定已寫入 data/settings.json' : '已更新帳號顯示資訊')
+        pushToast(t('帳號設定已儲存'), 'success', imapReady && smtpReady ? t('IMAP 與 SMTP 設定已寫入 data/settings.json') : t('已更新帳號顯示資訊'))
       }
       return saved
     } catch (err) {
-      errorMessage = (err as Error).message || '儲存設定失敗'
+      errorMessage = (err as Error).message || t('儲存設定失敗')
       return null
     } finally {
       saving = false
@@ -887,17 +922,26 @@
       await onSynced(report)
       void refreshIdleStatus()
       const addedText =
-        (report.added > 0 ? `新增 ${report.added} 封郵件` : '沒有新郵件') +
-        (report.backfilled ? `，補抓舊信 ${report.backfilled} 封` : '')
-      pushToast(`同步完成：${addedText}`, 'success', `${report.folders?.length ?? 1} 個資料夾共 ${report.totalInMailbox} 封，檢查 ${report.fetched} 封，略過 ${report.skipped} 封已存在郵件`)
+        (report.added > 0 ? t('新增 {n} 封郵件', { n: report.added }) : t('沒有新郵件')) +
+        (report.backfilled ? t('，補抓舊信 {n} 封', { n: report.backfilled }) : '')
+      pushToast(
+        t('同步完成：{added}', { added: addedText }),
+        'success',
+        t('{folders} 個資料夾共 {total} 封，檢查 {fetched} 封，略過 {skipped} 封已存在郵件', {
+          folders: report.folders?.length ?? 1,
+          total: report.totalInMailbox,
+          fetched: report.fetched,
+          skipped: report.skipped
+        })
+      )
     } catch (err) {
       if (timedOut) {
         syncTimeoutNotice = syncTimeoutMessage(Math.round(SYNC_WAIT_TIMEOUT_MS / 1000))
-        pushToast('同步等待逾時', 'info', syncTimeoutNotice)
+        pushToast(t('同步等待逾時'), 'info', t(syncTimeoutNotice))
         void refreshIdleStatus()
       } else {
-        errorMessage = (err as Error).message || '同步郵件失敗'
-        pushToast('同步郵件失敗', 'error', errorMessage)
+        errorMessage = (err as Error).message || t('同步郵件失敗')
+        pushToast(t('同步郵件失敗'), 'error', translateServerError(errorMessage))
       }
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer)
@@ -910,19 +954,20 @@
     if (busy) return
     if (microsoftWaiting) {
       const ok = await confirmDialog({
-        title: 'Microsoft 授權進行中',
-        message:
-          '正在等待瀏覽器完成 Microsoft 登入。關閉設定不會取消瀏覽器那邊的授權，但這裡會停止等待；完成登入後重新開啟設定即可看到連結狀態。確定關閉？',
-        confirmLabel: '關閉設定',
+        title: t('Microsoft 授權進行中'),
+        message: t(
+          '正在等待瀏覽器完成 Microsoft 登入。關閉設定不會取消瀏覽器那邊的授權，但這裡會停止等待；完成登入後重新開啟設定即可看到連結狀態。確定關閉？'
+        ),
+        confirmLabel: t('關閉設定'),
         danger: true
       })
       if (!ok) return
     }
     if (isDirty) {
       const ok = await confirmDialog({
-        title: '捨棄未儲存的變更',
-        message: '設定有未儲存的變更，確定要關閉並捨棄嗎？',
-        confirmLabel: '捨棄變更',
+        title: t('捨棄未儲存的變更'),
+        message: t('設定有未儲存的變更，確定要關閉並捨棄嗎？'),
+        confirmLabel: t('捨棄變更'),
         danger: true
       })
       if (!ok) return
@@ -947,8 +992,8 @@
     // otherwise do nothing because the scroll container is a plain div.
     if (!scrollEl || isImeComposing(event)) return
     if (event.metaKey || event.ctrlKey || event.altKey) return
-    const t = event.target as HTMLElement | null
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
+    const target = event.target as HTMLElement | null
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
     const page = Math.max(120, scrollEl.clientHeight * 0.9)
     const delta =
       event.key === 'PageDown' ? page
@@ -978,16 +1023,16 @@
     if (e.target === e.currentTarget) void requestClose()
   }}
 >
-  <section class="settings-panel" role="dialog" aria-modal="true" aria-label="帳號與 IMAP/SMTP 設定" use:modalTrap={{ initialFocus: '.settings-body input:not([disabled])' }}>
+  <section class="settings-panel" role="dialog" aria-modal="true" aria-label={t('帳號與 IMAP/SMTP 設定')} use:modalTrap={{ initialFocus: '.settings-body input:not([disabled])' }}>
     <header class="settings-head">
       <div class="head-left">
         <span class="head-icon"><Settings size={17} strokeWidth={2.1} /></span>
         <div class="head-text">
-          <h2>帳號與郵件伺服器</h2>
-          <span>IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼與授權只存在本機</span>
+          <h2>{t('帳號與郵件伺服器')}</h2>
+          <span>{t('IMAP 收信轉 Markdown · SMTP 真正寄出 · 密碼與授權只存在本機')}</span>
         </div>
       </div>
-      <button type="button" class="head-close" onclick={requestClose} disabled={busy} aria-label="關閉設定">
+      <button type="button" class="head-close" onclick={requestClose} disabled={busy} aria-label={t('關閉設定')}>
         <X size={18} />
       </button>
     </header>
@@ -1001,7 +1046,7 @@
         class="settings-nav"
         role="tablist"
         aria-orientation={narrowNav ? 'horizontal' : 'vertical'}
-        aria-label="設定分類"
+        aria-label={t('設定分類')}
         bind:this={categoryNavEl}
         onkeydown={handleCategoryKeydown}
       >
@@ -1018,12 +1063,12 @@
             class:active={activeCategory === cat.id}
             onclick={() => selectCategory(cat.id)}
           >
-            <span class="nav-label">{cat.label}{#if categoryDirty(cat.id)}<span class="dirty-dot" title="有未儲存變更"></span>{/if}</span>
+            <span class="nav-label">{cat.label}{#if categoryDirty(cat.id)}<span class="dirty-dot" title={t('有未儲存變更')}></span>{/if}</span>
             <span class="nav-hint">{cat.hint}</span>
           </button>
         {/each}
         {#if isDirty}
-          <p class="nav-dirty-note">有未儲存變更，儲存會一次套用所有分類。</p>
+          <p class="nav-dirty-note">{t('有未儲存變更，儲存會一次套用所有分類。')}</p>
         {/if}
       </nav>
     <div
@@ -1037,17 +1082,17 @@
       {#if loading}
         <div class="state-box" role="status">
           <RotateCw size={20} class="spinning" />
-          <span>正在載入帳號設定…</span>
+          <span>{t('正在載入帳號設定…')}</span>
         </div>
       {:else if loadError}
         <div class="state-box error" role="alert">
           <CircleAlert size={20} />
           <div>
-            <strong>無法載入設定</strong>
-            <p>{loadError}</p>
+            <strong>{t('無法載入設定')}</strong>
+            <p>{translateServerError(loadError)}</p>
             <button type="button" class="btn btn-soft" onclick={() => void loadSettings()}>
               <RefreshCw size={14} />
-              重試
+              {t('重試')}
             </button>
           </div>
         </div>
@@ -1057,45 +1102,45 @@
           <div class="status-chip" class:ready={imapReady}>
             <span class="status-icon"><Inbox size={15} /></span>
             <div class="status-text">
-              <strong>IMAP 收信</strong>
-              <span>{imapReady ? `${form.imapHost.trim()}:${form.imapPort}` : '尚未設定伺服器'}</span>
+              <strong>{t('IMAP 收信')}</strong>
+              <span>{imapReady ? `${form.imapHost.trim()}:${form.imapPort}` : t('尚未設定伺服器')}</span>
             </div>
-            <span class="badge" class:on={imapReady}>{imapReady ? '已設定' : '未設定'}</span>
+            <span class="badge" class:on={imapReady}>{imapReady ? t('已設定') : t('未設定')}</span>
           </div>
           <div class="status-chip" class:ready={smtpReady}>
             <span class="status-icon"><Send size={15} /></span>
             <div class="status-text">
-              <strong>SMTP 寄信</strong>
-              <span>{smtpReady ? `${form.smtpHost.trim()}:${form.smtpPort}` : '尚未設定伺服器'}</span>
+              <strong>{t('SMTP 寄信')}</strong>
+              <span>{smtpReady ? `${form.smtpHost.trim()}:${form.smtpPort}` : t('尚未設定伺服器')}</span>
             </div>
-            <span class="badge" class:on={smtpReady}>{smtpReady ? '已設定' : '未設定'}</span>
+            <span class="badge" class:on={smtpReady}>{smtpReady ? t('已設定') : t('未設定')}</span>
           </div>
           {#if isMicrosoftOAuth}
             <div class="status-chip" class:ready={microsoftConnected && !microsoftNeedsRelogin}>
               <span class="status-icon"><KeyRound size={15} /></span>
               <div class="status-text">
-                <strong>Microsoft 授權</strong>
+                <strong>{t('Microsoft 授權')}</strong>
                 <span>
                   {microsoftNeedsRelogin
-                    ? '授權已過期或被撤銷，請重新登入'
+                    ? t('授權已過期或被撤銷，請重新登入')
                     : microsoftConnected
-                      ? `已連結 ${microsoftAccountEmail || form.email}`
-                      : '尚未使用 Microsoft 帳號登入'}
+                      ? t('已連結 {email}', { email: microsoftAccountEmail || form.email })
+                      : t('尚未使用 Microsoft 帳號登入')}
                 </span>
               </div>
               <span class="badge" class:on={microsoftConnected && !microsoftNeedsRelogin}>
-                {microsoftNeedsRelogin ? '需重新登入' : microsoftConnected ? '可用' : '未設定'}
+                {microsoftNeedsRelogin ? t('需重新登入') : microsoftConnected ? t('可用') : t('未設定')}
               </span>
             </div>
           {:else}
             <div class="status-chip" class:ready={hasPassword || form.password.length > 0}>
               <span class="status-icon"><KeyRound size={15} /></span>
               <div class="status-text">
-                <strong>信箱密碼</strong>
-                <span>{form.password ? '將使用新輸入的密碼' : hasPassword ? '已安全儲存在本機' : '尚未設定'}</span>
+                <strong>{t('信箱密碼')}</strong>
+                <span>{form.password ? t('將使用新輸入的密碼') : hasPassword ? t('已安全儲存在本機') : t('尚未設定')}</span>
               </div>
               <span class="badge" class:on={hasPassword || form.password.length > 0}>
-                {hasPassword || form.password.length > 0 ? '可用' : '未設定'}
+                {hasPassword || form.password.length > 0 ? t('可用') : t('未設定')}
               </span>
             </div>
           {/if}
@@ -1104,8 +1149,8 @@
           <div class="card-head">
             <span class="card-icon ember"><Server size={16} /></span>
             <div>
-              <h3>快速填入常用信箱</h3>
-              <p>選擇服務商會自動帶入 IMAP / SMTP 伺服器與連接埠，仍可手動修改。</p>
+              <h3>{t('快速填入常用信箱')}</h3>
+              <p>{t('選擇服務商會自動帶入 IMAP / SMTP 伺服器與連接埠，仍可手動修改。')}</p>
             </div>
           </div>
           <div class="preset-row">
@@ -1117,44 +1162,44 @@
                 class:unsupported={preset.unsupported}
                 aria-pressed={activePreset?.id === preset.id}
                 aria-disabled={preset.unsupported || undefined}
-                title={preset.unsupported ? '無法使用：點選查看說明（不會套用或覆寫目前設定）' : undefined}
+                title={preset.unsupported ? t('無法使用：點選查看說明（不會套用或覆寫目前設定）') : undefined}
                 onclick={() => void applyPreset(preset)}
               >
-                {preset.label}{preset.unsupported ? '（無法使用）' : ''}
+                {t(preset.label)}{preset.unsupported ? t('（無法使用）') : ''}
               </button>
             {/each}
           </div>
           {#if activePreset?.hint}
             <p class="preset-hint" role={activePreset.unsupported ? 'alert' : undefined}>
-              <CircleAlert size={13} />{activePreset.hint}
+              <CircleAlert size={13} />{t(activePreset.hint)}
             </p>
           {/if}
           {#if microsoft365Blocked}
-            <p class="preset-hint" role="alert"><CircleAlert size={13} />{M365_UNSUPPORTED_MESSAGE}</p>
+            <p class="preset-hint" role="alert"><CircleAlert size={13} />{t(M365_UNSUPPORTED_MESSAGE)}</p>
           {/if}
         </section>
         <section class="card">
           <div class="card-head">
             <span class="card-icon forest"><Mail size={16} /></span>
             <div>
-              <h3>帳號與登入</h3>
-              <p>顯示名稱與寄件地址會用在新寄出的郵件與介面右上角。</p>
+              <h3>{t('帳號與登入')}</h3>
+              <p>{t('顯示名稱與寄件地址會用在新寄出的郵件與介面右上角。')}</p>
             </div>
           </div>
           <div class="grid">
             <label class="field">
-              <span class="label">顯示名稱</span>
+              <span class="label">{t('顯示名稱')}</span>
               <input
                 type="text"
                 bind:value={form.name}
                 oninput={markDirty}
-                placeholder="例如 Alex Lin"
+                placeholder={t('例如 Alex Lin')}
                 autocomplete="name"
                 spellcheck="false"
               />
             </label>
             <label class="field">
-              <span class="label">電子郵件地址 <em>*</em></span>
+              <span class="label">{t('電子郵件地址')} <em>*</em></span>
               <input
                 type="email"
                 bind:value={form.email}
@@ -1165,32 +1210,32 @@
               />
             </label>
             <label class="field">
-              <span class="label">登入帳號（選填）</span>
+              <span class="label">{t('登入帳號（選填）')}</span>
               <input
                 type="text"
                 bind:value={form.username}
                 oninput={markDirty}
-                placeholder="留空則使用上面的 Email"
+                placeholder={t('留空則使用上面的 Email')}
                 autocomplete="username"
                 spellcheck="false"
               />
             </label>
             <label class="field">
-              <span class="label">登入方式</span>
+              <span class="label">{t('登入方式')}</span>
               <select bind:value={form.authMode} onchange={markDirty}>
-                <option value="password">密碼 / 應用程式密碼</option>
-                <option value="microsoftOAuth2">Microsoft OAuth2（Hotmail / Outlook.com 個人帳號）</option>
+                <option value="password">{t('密碼 / 應用程式密碼')}</option>
+                <option value="microsoftOAuth2">{t('Microsoft OAuth2（Hotmail / Outlook.com 個人帳號）')}</option>
               </select>
             </label>
             {#if !isMicrosoftOAuth}
             <label class="field">
-              <span class="label">密碼 / 應用程式密碼</span>
+              <span class="label">{t('密碼 / 應用程式密碼')}</span>
               <div class="password-wrap">
                 <input
                   type={showPassword ? 'text' : 'password'}
                   bind:value={form.password}
                   oninput={markDirty}
-                  placeholder={hasPassword ? '已儲存，留空表示不變更' : '輸入信箱密碼或授權碼'}
+                  placeholder={hasPassword ? t('已儲存，留空表示不變更') : t('輸入信箱密碼或授權碼')}
                   autocomplete="current-password"
                   spellcheck="false"
                 />
@@ -1198,8 +1243,8 @@
                   type="button"
                   class="eye-btn"
                   onclick={() => (showPassword = !showPassword)}
-                  aria-label={showPassword ? '隱藏密碼' : '顯示密碼'}
-                  title={showPassword ? '隱藏密碼' : '顯示密碼'}
+                  aria-label={showPassword ? t('隱藏密碼') : t('顯示密碼')}
+                  title={showPassword ? t('隱藏密碼') : t('顯示密碼')}
                 >
                   {#if showPassword}<EyeOff size={16} />{:else}<Eye size={16} />{/if}
                 </button>
@@ -1210,18 +1255,18 @@
           {#if passwordForOtherServer}
             <p class="preset-hint" role="alert">
               <CircleAlert size={13} />
-              帳號或伺服器已變更：若密碼欄留空，儲存／測試時本機舊密碼會被清除、不會送到新伺服器。請填入此帳號／服務商的新密碼、應用程式密碼或授權碼。
+              {t('帳號或伺服器已變更：若密碼欄留空，儲存／測試時本機舊密碼會被清除、不會送到新伺服器。請填入此帳號／服務商的新密碼、應用程式密碼或授權碼。')}
             </p>
           {/if}
           {#if isMicrosoftOAuth}
             <div class="oauth-panel">
               <label class="field wide">
-                <span class="label">Microsoft 應用程式（client）ID</span>
+                <span class="label">{t('Microsoft 應用程式（client）ID')}</span>
                 <input
                   type="text"
                   bind:value={form.microsoftClientId}
                   oninput={markDirty}
-                  placeholder="例如 00000000-0000-0000-0000-000000000000"
+                  placeholder={t('例如 00000000-0000-0000-0000-000000000000')}
                   autocomplete="off"
                   spellcheck="false"
                 />
@@ -1229,12 +1274,12 @@
               {#if microsoftNeedsRelogin}
                 <p class="preset-hint">
                   <CircleAlert size={13} />
-                  Microsoft 授權已過期或被撤銷，請重新使用 Microsoft 帳號登入。
+                  {t('Microsoft 授權已過期或被撤銷，請重新使用 Microsoft 帳號登入。')}
                 </p>
               {:else if microsoftConnected}
                 <p class="card-note">
                   <CheckCircle2 size={13} />
-                  已連結 Microsoft 帳號 {microsoftAccountEmail || form.email}；access token 過期會自動更新，不需重複登入。
+                  {t('已連結 Microsoft 帳號 {email}；access token 過期會自動更新，不需重複登入。', { email: microsoftAccountEmail || form.email })}
                 </p>
               {/if}
               <div class="oauth-actions">
@@ -1244,28 +1289,26 @@
                   onclick={() => void handleMicrosoftLogin()}
                   disabled={busy || microsoftWaiting || !form.microsoftClientId.trim() || !form.email.trim()}
                   title={!form.microsoftClientId.trim()
-                    ? '請先填入 Entra 應用程式（client）ID（步驟見 docs/microsoft-oauth.md）'
-                    : '開啟 Microsoft 登入頁完成授權'}
+                    ? t('請先填入 Entra 應用程式（client）ID（步驟見 docs/microsoft-oauth.md）')
+                    : t('開啟 Microsoft 登入頁完成授權')}
                 >
                   <KeyRound size={14} />
                   {microsoftWaiting
-                    ? '等待 Microsoft 登入完成…'
+                    ? t('等待 Microsoft 登入完成…')
                     : microsoftConnected
-                      ? '重新使用 Microsoft 帳號登入'
-                      : '使用 Microsoft 帳號登入'}
+                      ? t('重新使用 Microsoft 帳號登入')
+                      : t('使用 Microsoft 帳號登入')}
                 </button>
               </div>
               <p class="card-note">
                 <AtSign size={13} />
-                個人 Hotmail / Outlook.com 已停用密碼登入，必須用 OAuth2。首次使用需先在 Microsoft Entra 註冊應用程式並把 Application (client) ID 貼到上方（完整步驟見
-                <code>docs/microsoft-oauth.md</code>），且在 Outlook.com 開啟 IMAP 存取。授權 token 只存在本機
-                <code>data/settings.json</code>（Windows 以 DPAPI 加密，其他平台為明文、權限 600），API 不會回傳 token；備份或複製 settings.json 時請視為機密檔案。
+                {t('個人 Hotmail / Outlook.com 已停用密碼登入，必須用 OAuth2。首次使用需先在 Microsoft Entra 註冊應用程式並把 Application (client) ID 貼到上方（完整步驟見')}<code>docs/microsoft-oauth.md</code>{t('），且在 Outlook.com 開啟 IMAP 存取。授權 token 只存在本機')}<code>data/settings.json</code>{t('（Windows 以 DPAPI 加密，其他平台為明文、權限 600），API 不會回傳 token；備份或複製 settings.json 時請視為機密檔案。')}
               </p>
             </div>
           {:else}
             <p class="card-note">
               <AtSign size={13} />
-              密碼只寫入本機的 <code>data/settings.json</code>（Windows 以 DPAPI 加密、其他平台權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。個人 Hotmail / Outlook.com 不支援密碼登入，請改用上方 Microsoft OAuth2。
+              {t('密碼只寫入本機的 ')}<code>data/settings.json</code>{t('（Windows 以 DPAPI 加密、其他平台權限 600），API 不會回傳密碼明文；若你的信箱啟用兩步驟驗證，請改用「應用程式密碼」。個人 Hotmail / Outlook.com 不支援密碼登入，請改用上方 Microsoft OAuth2。')}
             </p>
           {/if}
         </section>
@@ -1273,28 +1316,28 @@
           <div class="card-head">
             <span class="card-icon forest"><Inbox size={16} /></span>
             <div>
-              <h3>IMAP 收信伺服器</h3>
-              <p>從伺服器下載最新郵件，解析後存成 YAML front matter + Markdown 的 <code>.md</code> 檔。</p>
+              <h3>{t('IMAP 收信伺服器')}</h3>
+              <p>{t('從伺服器下載最新郵件，解析後存成 YAML front matter + Markdown 的 ')}<code>.md</code>{t(' 檔。')}</p>
             </div>
           </div>
           <div class="grid">
             <label class="field wide">
-              <span class="label">IMAP 伺服器</span>
+              <span class="label">{t('IMAP 伺服器')}</span>
               <input
                 type="text"
                 bind:value={form.imapHost}
                 oninput={markDirty}
-                placeholder="例如 imap.gmail.com"
+                placeholder={t('例如 imap.gmail.com')}
                 autocomplete="off"
                 spellcheck="false"
               />
             </label>
             <label class="field">
-              <span class="label">連接埠</span>
+              <span class="label">{t('連接埠')}</span>
               <input type="number" min="1" max="65535" bind:value={form.imapPort} oninput={markDirty} placeholder="993" />
             </label>
             <label class="field">
-              <span class="label">加密方式</span>
+              <span class="label">{t('加密方式')}</span>
               <select bind:value={form.imapSecurity} onchange={markDirty}>
                 {#each SECURITY_OPTIONS as opt (opt.value)}
                   <option value={opt.value}>{opt.label}</option>
@@ -1307,28 +1350,28 @@
           <div class="card-head">
             <span class="card-icon ember"><Send size={16} /></span>
             <div>
-              <h3>SMTP 寄信</h3>
-              <p>撰寫視窗按下傳送時會真正透過 SMTP 寄出，成功後再把副本存進「已寄出」的 Markdown 檔。</p>
+              <h3>{t('SMTP 寄信')}</h3>
+              <p>{t('撰寫視窗按下傳送時會真正透過 SMTP 寄出，成功後再把副本存進「已寄出」的 Markdown 檔。')}</p>
             </div>
           </div>
           <div class="grid">
             <label class="field wide">
-              <span class="label">SMTP 伺服器</span>
+              <span class="label">{t('SMTP 伺服器')}</span>
               <input
                 type="text"
                 bind:value={form.smtpHost}
                 oninput={markDirty}
-                placeholder="例如 smtp.gmail.com"
+                placeholder={t('例如 smtp.gmail.com')}
                 autocomplete="off"
                 spellcheck="false"
               />
             </label>
             <label class="field">
-              <span class="label">連接埠</span>
+              <span class="label">{t('連接埠')}</span>
               <input type="number" min="1" max="65535" bind:value={form.smtpPort} oninput={markDirty} placeholder="465" />
             </label>
             <label class="field">
-              <span class="label">加密方式</span>
+              <span class="label">{t('加密方式')}</span>
               <select bind:value={form.smtpSecurity} onchange={markDirty}>
                 {#each SECURITY_OPTIONS as opt (opt.value)}
                   <option value={opt.value}>{opt.label}</option>
@@ -1338,15 +1381,15 @@
           </div>
           <p class="card-note">
             <Send size={13} />
-            一般建議：<code>SSL/TLS</code> 用 465 埠、<code>STARTTLS</code> 用 587 埠。若未設定 SMTP，傳送仍會把郵件存到「已寄出」資料夾（純本機模式）。
+            {t('一般建議：')}<code>SSL/TLS</code>{t(' 用 465 埠、')}<code>STARTTLS</code>{t(' 用 587 埠。若未設定 SMTP，傳送仍會把郵件存到「已寄出」資料夾（純本機模式）。')}
           </p>
         </section>
         {#if isMicrosoftOAuth && (microsoftConnected || microsoftNeedsRelogin)}
           <section class="card danger-zone">
             <div class="card-head">
               <div>
-                <h3>解除授權</h3>
-                <p>清除本機 Microsoft 授權 token；本機郵件不會被刪除，之後需重新登入才能收發信。</p>
+                <h3>{t('解除授權')}</h3>
+                <p>{t('清除本機 Microsoft 授權 token；本機郵件不會被刪除，之後需重新登入才能收發信。')}</p>
               </div>
             </div>
             <button
@@ -1355,7 +1398,7 @@
               onclick={() => void handleMicrosoftDisconnect()}
               disabled={busy || microsoftWaiting}
             >
-              解除 Microsoft 授權
+              {t('解除 Microsoft 授權')}
             </button>
           </section>
         {/if}
@@ -1364,13 +1407,13 @@
           <div class="card-head">
             <span class="card-icon forest"><Inbox size={16} /></span>
             <div>
-              <h3>同步資料夾與封數</h3>
-              <p>調高封數後下次同步會分批補抓舊信；調低不會刪除本機已同步郵件。搜尋只涵蓋本機已同步郵件。</p>
+              <h3>{t('同步資料夾與封數')}</h3>
+              <p>{t('調高封數後下次同步會分批補抓舊信；調低不會刪除本機已同步郵件。搜尋只涵蓋本機已同步郵件。')}</p>
             </div>
           </div>
           <div class="grid">
             <label class="field">
-              <span class="label">收件匣資料夾</span>
+              <span class="label">{t('收件匣資料夾')}</span>
               <input
                 type="text"
                 bind:value={form.imapFolder}
@@ -1381,11 +1424,11 @@
               />
             </label>
             <label class="field">
-              <span class="label">每資料夾同步最新封數</span>
+              <span class="label">{t('每資料夾同步最新封數')}</span>
               <input type="number" min="1" max="1000" bind:value={form.syncLimit} oninput={markDirty} placeholder="100" />
             </label>
             <label class="field toggle-field">
-              <span class="label">即時推播同步（IMAP IDLE）</span>
+              <span class="label">{t('即時推播同步（IMAP IDLE）')}</span>
               <span class="toggle-row">
                 <button
                   type="button"
@@ -1393,7 +1436,7 @@
                   class:on={form.autoSync}
                   role="switch"
                   aria-checked={form.autoSync}
-                  aria-label="即時推播同步"
+                  aria-label={t('即時推播同步')}
                   onclick={() => {
                     form.autoSync = !form.autoSync
                     markDirty()
@@ -1401,32 +1444,32 @@
                 >
                   <span class="toggle-knob"></span>
                 </button>
-                <span class="toggle-text">{form.autoSync ? '開啟：新信到達自動同步' : '關閉：只在手動同步時收信'}</span>
+                <span class="toggle-text">{form.autoSync ? t('開啟：新信到達自動同步') : t('關閉：只在手動同步時收信')}</span>
               </span>
             </label>
           </div>
           <div class="folder-picker">
             <div class="folder-picker-head">
-              <span class="label">同步資料夾（可複選）</span>
+              <span class="label">{t('同步資料夾（可複選）')}</span>
               <button
                 type="button"
                 class="folder-refresh"
                 onclick={() => void loadServerFolders()}
                 disabled={foldersLoading || folderState === 'unconfigured'}
                 title={folderState === 'unconfigured'
-                  ? '先完成帳號設定並測試連線成功'
-                  : '重新向伺服器查詢資料夾清單'}
+                  ? t('先完成帳號設定並測試連線成功')
+                  : t('重新向伺服器查詢資料夾清單')}
               >
                 <RotateCw size={13} class={foldersLoading ? 'spinning' : ''} />
-                {foldersLoading ? '查詢中…' : '重新整理清單'}
+                {foldersLoading ? t('查詢中…') : t('重新整理清單')}
               </button>
             </div>
             {#if folderState !== 'ready'}
               <p class="folder-empty" class:folder-error={folderState === 'error'} role={folderState === 'error' ? 'alert' : 'status'}>
                 <CircleAlert size={13} />
-                {folderStateMessage}
-                {#if folderState === 'error' && foldersError}<br />{foldersError}{/if}
-                {#if form.imapFolders.length > 0}<br />已保留勾選 {form.imapFolders.length} 個資料夾。{/if}
+                {t(folderStateMessage)}
+                {#if folderState === 'error' && foldersError}<br />{translateServerError(foldersError)}{/if}
+                {#if form.imapFolders.length > 0}<br />{t('已保留勾選 {n} 個資料夾。', { n: form.imapFolders.length })}{/if}
               </p>
               {#if folderState === 'error' || folderState === 'stale' || folderState === 'untested' || folderState === 'empty'}
                 <button
@@ -1435,27 +1478,27 @@
                   onclick={() => void loadServerFolders()}
                   disabled={foldersLoading}
                 >
-                  <RefreshCw size={13} /> {folderState === 'error' ? '重試載入資料夾' : '測試並載入資料夾'}
+                  <RefreshCw size={13} /> {folderState === 'error' ? t('重試載入資料夾') : t('測試並載入資料夾')}
                 </button>
               {/if}
             {/if}
             {#if folderState === 'ready' && foldersError}
               <p class="folder-error" role="alert">
                 <CircleAlert size={13} />
-                重新整理清單失敗，顯示的是上次載入的清單，勾選仍可修改：{foldersError}
+                {t('重新整理清單失敗，顯示的是上次載入的清單，勾選仍可修改：{error}', { error: translateServerError(foldersError) })}
               </p>
             {/if}
             {#if (folderState === 'ready' || folderState === 'empty') && orphanFolders.length > 0}
               <p class="folder-error" role="alert">
                 <CircleAlert size={13} />
-                以下已勾選資料夾不在伺服器清單中（可能已刪除/改名，或是其他帳號留下的），儲存會繼續保留它們：
+                {t('以下已勾選資料夾不在伺服器清單中（可能已刪除/改名，或是其他帳號留下的），儲存會繼續保留它們：')}
               </p>
               <ul class="safe-sender-list orphan-list">
                 {#each orphanFolders as name (name)}
                   <li>
                     <span>{name}</span>
-                    <button type="button" aria-label={`移除已勾選資料夾 ${name}`} onclick={() => removeOrphanFolder(name)}>
-                      <X size={13} /> 移除勾選
+                    <button type="button" aria-label={t('移除已勾選資料夾 {name}', { name })} onclick={() => removeOrphanFolder(name)}>
+                      <X size={13} /> {t('移除勾選')}
                     </button>
                   </li>
                 {/each}
@@ -1469,7 +1512,7 @@
                       class="folder-row"
                       class:disabled={!folder.selectable || folderState !== 'ready'}
                       style:padding-left="{10 + folderDepth(folder) * 16}px"
-                      title={folder.selectable ? folder.displayName : `${folder.displayName}（不可選取）`}
+                      title={folder.selectable ? folder.displayName : t('{name}（不可選取）', { name: folder.displayName })}
                     >
                       <input
                         type="checkbox"
@@ -1483,7 +1526,7 @@
                       {/if}
                       <span class="folder-count">
                         {#if folder.messages !== null}
-                          {folder.messages} 封{#if folder.unseen} · {folder.unseen} 未讀{/if}
+                          {t('{n} 封', { n: folder.messages })}{#if folder.unseen}{t(' · {n} 未讀', { n: folder.unseen })}{/if}
                         {/if}
                       </span>
                     </label>
@@ -1491,9 +1534,7 @@
                 {/each}
               </ul>
               <p class="folder-note">
-                已勾選 {form.imapFolders.length} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。
-                勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。
-                封存/刪除/垃圾郵件會同步移動伺服器上的郵件。
+                {t('已勾選 {n} 個資料夾；前 5 個即時推播（IDLE），其餘每 2 分鐘輪詢。勾選父資料夾不會自動勾選子資料夾（反之亦然），每個資料夾獨立同步。封存/刪除/垃圾郵件會同步移動伺服器上的郵件。', { n: form.imapFolders.length })}
                 {#if labelSyncText}<br />{labelSyncText}{/if}
               </p>
             {/if}
@@ -1502,12 +1543,12 @@
             <Inbox size={13} />
             <span>
               {idleStatusText}{#if idleLastSyncText} · {idleLastSyncText}{/if}
-              {#if idleStatus?.lastError}<br />最近錯誤：{idleStatus.lastError}{/if}
+              {#if idleStatus?.lastError}<br />{t('最近錯誤：{error}', { error: translateServerError(idleStatus.lastError) })}{/if}
             </span>
           </p>
           <p class="card-note">
             <Inbox size={13} />
-            使用 <code>BODY.PEEK[]</code> 下載，不會改動伺服器上的已讀狀態；已同步過的郵件以 Message-ID 去重，不會重複建立 Markdown 檔。
+            {t('使用 ')}<code>BODY.PEEK[]</code>{t(' 下載，不會改動伺服器上的已讀狀態；已同步過的郵件以 Message-ID 去重，不會重複建立 Markdown 檔。')}
           </p>
         </section>
         {:else if activeCategory === 'appearance'}
@@ -1515,11 +1556,35 @@
           <div class="card-head">
             <span class="card-icon forest"><Palette size={16} /></span>
             <div>
-              <h3>外觀與閱讀</h3>
-              <p>主題立即套用並記在本機；頂欄的圖示也能快速切換。</p>
+              <h3>{t('外觀與閱讀')}</h3>
+              <p>{t('語言與主題立即套用並記在本機；頂欄的圖示也能快速切換主題。')}</p>
             </div>
           </div>
-          <div class="theme-grid" role="radiogroup" aria-label="外觀主題">
+          <p class="card-note language-note">{t('語言 / Language（立即套用並記在本機，其他分頁同步）：')}</p>
+          <div class="theme-row language-row" role="radiogroup" aria-label="語言 / Language">
+            {#each LANGUAGE_OPTIONS as option (option.mode)}
+              {@const Icon = option.icon}
+              <button
+                type="button"
+                class="theme-choice"
+                class:selected={localeState.mode === option.mode}
+                role="radio"
+                aria-checked={localeState.mode === option.mode}
+                onclick={() => setLocaleMode(option.mode)}
+                onkeydown={themeGridKeydown}
+              >
+                <span class="theme-choice-icon"><Icon size={17} strokeWidth={2.1} /></span>
+                <span class="theme-choice-text">
+                  <strong>{option.label}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                {#if localeState.mode === option.mode}
+                  <CheckCircle2 size={16} class="theme-choice-check" />
+                {/if}
+              </button>
+            {/each}
+          </div>
+          <div class="theme-grid" role="radiogroup" aria-label={t('外觀主題')}>
             {#each THEME_OPTIONS as option (option.mode)}
               <button
                 type="button"
@@ -1527,7 +1592,7 @@
                 class:selected={themeState.mode === option.mode}
                 role="radio"
                 aria-checked={themeState.mode === option.mode}
-                aria-label={`${option.label}：${option.hint}`}
+                aria-label={t('{label}：{hint}', { label: option.label, hint: option.hint })}
                 onclick={() => setThemeMode(option.mode)}
                 onkeydown={themeGridKeydown}
               >
@@ -1556,10 +1621,10 @@
             {/each}
           </div>
           {#if themeState.mode === 'system'}
-            <p class="card-note">目前系統為{themeState.scheme === 'dark' ? '深色' : '淺色'}模式，介面隨之顯示{themeState.scheme === 'dark' ? '深綠夜' : '暖紙淺色'}。</p>
+            <p class="card-note">{t('目前系統為{mode}模式，介面隨之顯示{theme}。', { mode: t(themeState.scheme === 'dark' ? '深色' : '淺色'), theme: t(themeState.scheme === 'dark' ? '深綠夜' : '暖紙淺色') })}</p>
           {/if}
-          <p class="card-note">介面密度（立即套用並記在本機，其他分頁同步）：</p>
-          <div class="theme-row" role="radiogroup" aria-label="介面密度">
+          <p class="card-note">{t('介面密度（立即套用並記在本機，其他分頁同步）：')}</p>
+          <div class="theme-row" role="radiogroup" aria-label={t('介面密度')}>
             {#each DENSITY_OPTIONS as option (option.mode)}
               {@const Icon = option.icon}
               <button
@@ -1581,8 +1646,8 @@
               </button>
             {/each}
           </div>
-          <p class="card-note">顯示方式（立即套用並記在本機，其他分頁同步）：</p>
-          <div class="theme-row" role="radiogroup" aria-label="顯示方式">
+          <p class="card-note">{t('顯示方式（立即套用並記在本機，其他分頁同步）：')}</p>
+          <div class="theme-row" role="radiogroup" aria-label={t('顯示方式')}>
             {#each DISPLAY_MODE_OPTIONS as option (option.mode)}
               {@const Icon = option.icon}
               <button
@@ -1604,8 +1669,8 @@
               </button>
             {/each}
           </div>
-          <p class="card-note">郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：</p>
-          <div class="theme-row" role="radiogroup" aria-label="郵件內文預設檢視">
+          <p class="card-note">{t('郵件內文預設檢視（純文字信一律 Markdown；閱讀區也能隨時切換）：')}</p>
+          <div class="theme-row" role="radiogroup" aria-label={t('郵件內文預設檢視')}>
             {#each READER_VIEW_OPTIONS as option (option.view)}
               {@const Icon = option.icon}
               <button
@@ -1633,11 +1698,11 @@
           <div class="card-head">
             <span class="card-icon forest"><Eye size={16} /></span>
             <div>
-              <h3>遠端圖片與安全</h3>
-              <p>比照 Outlook：預設阻擋遠端圖片並在信件上方提示；安全寄件人的圖片自動載入。垃圾郵件中的圖片永遠不會自動載入。此清單只影響圖片，不影響垃圾郵件判定。</p>
+              <h3>{t('遠端圖片與安全')}</h3>
+              <p>{t('比照 Outlook：預設阻擋遠端圖片並在信件上方提示；安全寄件人的圖片自動載入。垃圾郵件中的圖片永遠不會自動載入。此清單只影響圖片，不影響垃圾郵件判定。')}</p>
             </div>
           </div>
-          <div class="theme-row" role="radiogroup" aria-label="遠端圖片預設">
+          <div class="theme-row" role="radiogroup" aria-label={t('遠端圖片預設')}>
             <button
               type="button"
               class="theme-choice"
@@ -1647,8 +1712,8 @@
               onclick={() => { form.remoteImagesMode = 'block'; markDirty() }}
             >
               <span class="theme-choice-text">
-                <strong>阻擋（建議）</strong>
-                <span>顯示提示列，可顯示一次或信任寄件人</span>
+                <strong>{t('阻擋（建議）')}</strong>
+                <span>{t('顯示提示列，可顯示一次或信任寄件人')}</span>
               </span>
               {#if form.remoteImagesMode === 'block'}
                 <CheckCircle2 size={16} class="theme-choice-check" />
@@ -1663,24 +1728,24 @@
               onclick={() => { form.remoteImagesMode = 'always'; markDirty() }}
             >
               <span class="theme-choice-text">
-                <strong>一律顯示</strong>
-                <span>所有寄件人的遠端圖片自動載入（垃圾郵件除外）</span>
+                <strong>{t('一律顯示')}</strong>
+                <span>{t('所有寄件人的遠端圖片自動載入（垃圾郵件除外）')}</span>
               </span>
               {#if form.remoteImagesMode === 'always'}
                 <CheckCircle2 size={16} class="theme-choice-check" />
               {/if}
             </button>
           </div>
-          <p class="card-note">安全寄件人清單（地址或 @網域；儲存後生效）：</p>
+          <p class="card-note">{t('安全寄件人清單（地址或 @網域；儲存後生效）：')}</p>
           {#if form.safeImageSenders.length === 0}
-            <p class="card-note">目前沒有安全寄件人。在信件提示列點「一律顯示此寄件人的圖片」即可加入。</p>
+            <p class="card-note">{t('目前沒有安全寄件人。在信件提示列點「一律顯示此寄件人的圖片」即可加入。')}</p>
           {:else}
             <ul class="safe-sender-list">
               {#each form.safeImageSenders as entry (entry)}
                 <li>
                   <span>{entry}</span>
-                  <button type="button" aria-label={`移除 ${entry}`} onclick={() => removeSafeSender(entry)}>
-                    <X size={13} /> 移除
+                  <button type="button" aria-label={t('移除 {entry}', { entry })} onclick={() => removeSafeSender(entry)}>
+                    <X size={13} /> {t('移除')}
                   </button>
                 </li>
               {/each}
@@ -1690,8 +1755,8 @@
             <input
               type="text"
               bind:value={newSafeSender}
-              placeholder="bank@example.com 或 example.com"
-              aria-label="新增安全寄件人"
+              placeholder={t('bank@example.com 或 example.com')}
+              aria-label={t('新增安全寄件人')}
               onkeydown={(e) => {
                 if (e.key === 'Enter' && !isImeComposing(e)) {
                   e.preventDefault()
@@ -1699,7 +1764,7 @@
                 }
               }}
             />
-            <button type="button" onclick={addSafeSender}>加入清單</button>
+            <button type="button" onclick={addSafeSender}>{t('加入清單')}</button>
           </div>
           {#if safeSenderError}
             <p class="card-note safe-sender-error" role="alert">{safeSenderError}</p>
@@ -1710,28 +1775,28 @@
           <div class="card-head">
             <span class="card-icon forest"><FileText size={16} /></span>
             <div>
-              <h3>郵件庫資料</h3>
-              <p>每封郵件存成 Markdown（.md）＋原始 HTML 副本，附件放在同一資料夾。</p>
+              <h3>{t('郵件庫資料')}</h3>
+              <p>{t('每封郵件存成 Markdown（.md）＋原始 HTML 副本，附件放在同一資料夾。')}</p>
             </div>
           </div>
           <dl class="data-list">
-            <div><dt>郵件庫路徑</dt><dd><code>{vaultPath || 'data/vault'}</code></dd></div>
-            <div><dt>儲存大小</dt><dd>{formatBytes(storageBytes)}（含郵件庫、索引與設定）</dd></div>
+            <div><dt>{t('郵件庫路徑')}</dt><dd><code>{vaultPath || 'data/vault'}</code></dd></div>
+            <div><dt>{t('儲存大小')}</dt><dd>{formatBytes(storageBytes)}{t('（含郵件庫、索引與設定）')}</dd></div>
           </dl>
           <p class="card-note">
-            備份說明：複製整個 <code>data/</code> 目錄即可備份郵件庫與設定；<code>settings.json</code> 含密碼／授權（Windows DPAPI 加密，換電腦或使用者無法解密），請視為機密檔案保管。還原時把備份的 <code>data/</code> 放回原位置再啟動。
+            {t('備份說明：複製整個 ')}<code>data/</code>{t(' 目錄即可備份郵件庫與設定；')}<code>settings.json</code>{t(' 含密碼／授權（Windows DPAPI 加密，換電腦或使用者無法解密），請視為機密檔案保管。還原時把備份的 ')}<code>data/</code>{t(' 放回原位置再啟動。')}
           </p>
         </section>
         <section class="card">
           <div class="card-head">
             <span class="card-icon forest"><Inbox size={16} /></span>
             <div>
-              <h3>匯入 .eml 檔案</h3>
-              <p>把單封 .eml 郵件匯入收件匣，成為本機郵件（不會同步回伺服器）。重複郵件會自動略過，上限 50MB。</p>
+              <h3>{t('匯入 .eml 檔案')}</h3>
+              <p>{t('把單封 .eml 郵件匯入收件匣，成為本機郵件（不會同步回伺服器）。重複郵件會自動略過，上限 50MB。')}</p>
             </div>
           </div>
           <label class="btn btn-outline" style="cursor: pointer; align-self: flex-start">
-            {importingEml ? '匯入中…' : '選擇 .eml 檔案'}
+            {importingEml ? t('匯入中…') : t('選擇 .eml 檔案')}
             <input
               type="file"
               accept=".eml,message/rfc822"
@@ -1756,19 +1821,19 @@
       {#if errorMessage}
         <div class="alert-banner" role="alert">
           <CircleAlert size={16} />
-          <span>{errorMessage}</span>
+          <span>{translateServerError(errorMessage)}</span>
         </div>
       {/if}
 
       {#if justSaved && !errorMessage}
         <div class="saved-banner" role="status">
           <CheckCircle2 size={16} />
-          <span>設定已儲存。可以按「測試連線」確認伺服器，或直接「立即同步收信」。</span>
+          <span>{t('設定已儲存。可以按「測試連線」確認伺服器，或直接「立即同步收信」。')}</span>
         </div>
       {/if}
       {#if testRows.length > 0}
         <section class="result-card" class:stale={testStale} aria-live="polite">
-          <h3>連線測試結果{#if testStale}<span class="stale-tag">設定已變更，結果已失效，請重新測試</span>{/if}</h3>
+          <h3>{t('連線測試結果')}{#if testStale}<span class="stale-tag">{t('設定已變更，結果已失效，請重新測試')}</span>{/if}</h3>
           <div class="result-list">
             {#each testRows as row (row.key)}
               {@const Icon = row.icon}
@@ -1776,12 +1841,12 @@
                 <span class="result-icon"><Icon size={15} /></span>
                 <div class="result-text">
                   <strong>{row.label}</strong>
-                  <span>{row.res.message}</span>
+                  <span>{translateServerError(row.res.message)}</span>
                 </div>
                 {#if row.res.ok}
                   <CheckCircle2 size={18} class="result-mark ok" />
                 {:else if row.res.skipped}
-                  <span class="skip-tag">略過</span>
+                  <span class="skip-tag">{t('略過')}</span>
                 {:else}
                   <CircleAlert size={18} class="result-mark bad" />
                 {/if}
@@ -1793,35 +1858,35 @@
 
       {#if syncResult}
         <section class="result-card sync-result" aria-live="polite">
-          <h3>同步結果 · {syncResult.folders?.length ?? 1} 個資料夾</h3>
+          <h3>{t('同步結果 · {n} 個資料夾', { n: syncResult.folders?.length ?? 1 })}</h3>
           {#if syncResult.folders?.length}
             <ul class="sync-folder-rows">
               {#each syncResult.folders as fr (fr.folder)}
                 <li>
                   <strong>{fr.folder}</strong>
-                  <span>共 {fr.totalInMailbox} 封 · 新增 {fr.added} · 更新 {fr.updated} · 略過 {fr.skipped}{fr.reconciled ? ` · 校正 ${fr.reconciled}` : ''}</span>
+                  <span>{t('共 {total} 封 · 新增 {added} · 更新 {updated} · 略過 {skipped}{reconciled}', { total: fr.totalInMailbox, added: fr.added, updated: fr.updated, skipped: fr.skipped, reconciled: fr.reconciled ? t(' · 校正 {n}', { n: fr.reconciled }) : '' })}</span>
                 </li>
               {/each}
             </ul>
           {/if}
           <div class="sync-stats">
-            <div><span>信箱總數</span><strong>{syncResult.totalInMailbox}</strong></div>
-            <div><span>下載解析</span><strong>{syncResult.fetched}</strong></div>
-            <div class="accent"><span>新增郵件</span><strong>+{syncResult.added}</strong></div>
-            <div><span>更新狀態</span><strong>{syncResult.updated}</strong></div>
-            <div><span>已存在略過</span><strong>{syncResult.skipped}</strong></div>
+            <div><span>{t('信箱總數')}</span><strong>{syncResult.totalInMailbox}</strong></div>
+            <div><span>{t('下載解析')}</span><strong>{syncResult.fetched}</strong></div>
+            <div class="accent"><span>{t('新增郵件')}</span><strong>+{syncResult.added}</strong></div>
+            <div><span>{t('更新狀態')}</span><strong>{syncResult.updated}</strong></div>
+            <div><span>{t('已存在略過')}</span><strong>{syncResult.skipped}</strong></div>
           </div>
           {#if syncResult.notices?.length}
             <ul class="sync-notices">
               {#each syncResult.notices.slice(0, 5) as msg, i (i)}
-                <li>{msg}</li>
+                <li>{translateServerError(msg)}</li>
               {/each}
             </ul>
           {/if}
           {#if syncResult.errors.length > 0}
             <ul class="sync-errors">
               {#each syncResult.errors.slice(0, 5) as msg, i (i)}
-                <li>{msg}</li>
+                <li>{translateServerError(msg)}</li>
               {/each}
             </ul>
           {/if}
@@ -1832,9 +1897,9 @@
 
     <footer class="settings-foot">
       {#if syncing}
-        <p class="sync-wait" role="status" aria-live="polite">{syncWaitText(syncElapsedSec, idleStatus)}</p>
+        <p class="sync-wait" role="status" aria-live="polite">{t(syncWaitText(syncElapsedSec, idleStatus))}</p>
       {:else if syncTimeoutNotice}
-        <p class="sync-wait" role="status">{syncTimeoutNotice}</p>
+        <p class="sync-wait" role="status">{t(syncTimeoutNotice)}</p>
       {/if}
       {#if footerDisabledReason}
         <p id="settings-foot-reason" class="sr-only" role="status">{footerDisabledReason}</p>
@@ -1845,15 +1910,15 @@
           class="btn btn-ember"
           onclick={() => void handleSync()}
           disabled={loading || busy || microsoftWaiting || !imapReady || microsoft365Blocked}
-          title={footerDisabledReason || '儲存設定並立即從 IMAP 收信'}
+          title={footerDisabledReason || t('儲存設定並立即從 IMAP 收信')}
           aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if syncing}
             <RotateCw size={15} class="spinning" />
-            正在同步收信…（已等待 {syncElapsedSec} 秒）
+            {t('正在同步收信…（已等待 {n} 秒）', { n: syncElapsedSec })}
           {:else}
             <RefreshCw size={15} />
-            立即同步收信
+            {t('立即同步收信')}
           {/if}
         </button>
         <button
@@ -1861,34 +1926,34 @@
           class="btn btn-outline"
           onclick={() => void handleTest()}
           disabled={loading || busy || microsoftWaiting || microsoft365Blocked}
-          title={footerDisabledReason || '測試 IMAP 與 SMTP 連線'}
+          title={footerDisabledReason || t('測試 IMAP 與 SMTP 連線')}
           aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if testing}
             <RotateCw size={15} class="spinning" />
-            測試中…
+            {t('測試中…')}
           {:else}
             <Server size={15} />
-            測試連線
+            {t('測試連線')}
           {/if}
         </button>
       </div>
       <div class="foot-right">
-        <button type="button" class="btn btn-soft" onclick={requestClose} disabled={busy}>關閉</button>
+        <button type="button" class="btn btn-soft" onclick={requestClose} disabled={busy}>{t('關閉')}</button>
         <button
           type="button"
           class="btn btn-primary"
           onclick={() => void handleSave()}
           disabled={loading || busy || microsoftWaiting || Boolean(loadError) || microsoft365Blocked}
-          title={footerDisabledReason || '儲存帳號設定'}
+          title={footerDisabledReason || t('儲存帳號設定')}
           aria-describedby={footerDisabledReason ? 'settings-foot-reason' : undefined}
         >
           {#if saving}
             <RotateCw size={15} class="spinning" />
-            儲存中…
+            {t('儲存中…')}
           {:else}
             <Save size={15} />
-            儲存設定
+            {t('儲存設定')}
           {/if}
         </button>
       </div>
@@ -1990,10 +2055,8 @@
   .head-text span {
     font-size: 11.5px;
     font-weight: 550;
+    line-height: 1.35;
     color: rgba(248, 242, 231, 0.62);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .head-close {
@@ -2116,15 +2179,16 @@
   .status-text span {
     font-size: 10.5px;
     font-weight: 550;
+    line-height: 1.35;
     color: var(--muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .badge {
     flex: none;
     padding: 3px 7px;
+    line-height: 1.3;
+    text-align: center;
     border-radius: 999px;
     font-size: 10px;
     font-weight: 750;
@@ -2235,6 +2299,7 @@
   }
 
   .label {
+    overflow-wrap: break-word;
     font-size: 11.5px;
     font-weight: 700;
     color: var(--ink-2);
@@ -2331,6 +2396,8 @@
   .folder-refresh {
     display: inline-flex;
     align-items: center;
+    line-height: 1.3;
+    text-align: center;
     gap: 5px;
     padding: 5px 10px;
     border: 1px solid rgba(var(--ink-rgb), 0.14);
@@ -2385,6 +2452,8 @@
   .folder-special {
     flex: none;
     padding: 1px 7px;
+    line-height: 1.3;
+    text-align: center;
     border-radius: 999px;
     background: rgba(var(--forest-rgb), 0.1);
     color: var(--forest);
@@ -2462,8 +2531,10 @@
   }
 
   .preset-chip {
-    height: 31px;
-    padding: 0 13px;
+    min-height: 31px;
+    padding: 5px 13px;
+    line-height: 1.3;
+    text-align: center;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 700;
@@ -2702,6 +2773,8 @@
   }
 
   .stale-tag {
+    display: inline-block;
+    line-height: 1.4;
     margin-left: 8px;
     padding: 2px 8px;
     border-radius: 999px;
@@ -2732,6 +2805,16 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .settings-panel :global(.btn) {
+    white-space: normal;
+    height: auto;
+    min-height: 38px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    line-height: 1.3;
+    text-align: center;
   }
 
   .spinning {
@@ -2829,7 +2912,16 @@
 
   .toggle-text {
     font-size: 12px;
+    line-height: 1.4;
     color: var(--ink-2);
+  }
+
+  .language-note {
+    margin-top: 0;
+  }
+  .language-row {
+    margin-bottom: 14px;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
   }
 
   .idle-status.ready {
@@ -2942,11 +3034,13 @@
   .theme-card-text strong {
     font-size: 13.5px;
     color: var(--ink);
+    overflow-wrap: break-word;
   }
 
   .theme-card-text span {
     font-size: 11.5px;
     color: var(--muted);
+    overflow-wrap: break-word;
   }
 
   :global(.theme-card-check) {
@@ -3013,11 +3107,13 @@
   .theme-choice-text strong {
     font-size: 13.5px;
     color: var(--ink);
+    overflow-wrap: break-word;
   }
 
   .theme-choice-text span {
     font-size: 11.5px;
     color: var(--muted);
+    overflow-wrap: break-word;
   }
 
   :global(.theme-choice-check) {
@@ -3069,6 +3165,8 @@
   .safe-sender-add button {
     display: inline-flex;
     align-items: center;
+    line-height: 1.3;
+    text-align: center;
     gap: 4px;
     padding: 5px 11px;
     border-radius: 8px;
@@ -3130,8 +3228,8 @@
     border-color: rgba(var(--ink-rgb), 0.12);
   }
   .settings-nav-item:focus-visible { outline: 2px solid var(--forest); outline-offset: 1px; }
-  .nav-label { font-size: 13.5px; font-weight: 750; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-  .nav-hint { font-size: 11px; color: var(--muted); }
+  .nav-label { font-size: 13.5px; font-weight: 750; display: inline-flex; align-items: center; gap: 6px; line-height: 1.3; overflow-wrap: break-word; }
+  .nav-hint { font-size: 11px; color: var(--muted); line-height: 1.35; overflow-wrap: break-word; }
   .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ember, #d97706); display: inline-block; }
   .nav-dirty-note { font-size: 11px; color: var(--muted); line-height: 1.5; margin: 8px 4px 0; }
   .settings-scroll { min-height: 0; }
@@ -3139,7 +3237,7 @@
   .danger-btn { color: var(--danger); align-self: flex-start; }
   .data-list { display: grid; gap: 8px; margin: 0; }
   .data-list div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; font-size: 13px; }
-  .data-list dt { color: var(--muted); font-weight: 700; }
+  .data-list dt { color: var(--muted); font-weight: 700; overflow-wrap: break-word; }
   .data-list dd { margin: 0; overflow-wrap: anywhere; }
   .folder-retry { margin-top: 8px; }
   .orphan-list { margin-top: 8px; }

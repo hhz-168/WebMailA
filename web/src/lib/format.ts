@@ -1,7 +1,10 @@
 import type { CalendarInvite, Contact, Email, ThreadSummary } from './types'
+import { currentLocale, intlLocale, listSeparator, t } from './i18n.svelte'
 import { highlightPartsForQuery, type SearchField } from './searchHighlight'
 
 const WEEKDAYS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六']
+const WEEKDAYS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 export const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 export const MOD_KEY = IS_MAC ? '⌘' : 'Ctrl'
@@ -24,8 +27,17 @@ export function formatListTime(value: string, now: Date = new Date()): string {
   if (Number.isNaN(d.getTime())) return ''
   if (sameLocalDay(d, now)) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
   const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
-  if (sameLocalDay(d, yesterday)) return '昨天'
+  if (sameLocalDay(d, yesterday)) return t('昨天')
   const diffDays = (now.getTime() - d.getTime()) / 86_400_000
+  if (currentLocale() !== 'zh-TW') {
+    if (diffDays >= 0 && diffDays < 7)
+      return new Intl.DateTimeFormat(intlLocale(), { weekday: 'short' }).format(d)
+    return new Intl.DateTimeFormat(intlLocale(), {
+      month: 'short',
+      day: 'numeric',
+      ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' })
+    }).format(d)
+  }
   if (diffDays >= 0 && diffDays < 7) return WEEKDAYS[d.getDay()]
   if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
@@ -36,12 +48,29 @@ export function formatFullDate(value: string): string {
   const d = parseDate(value)
   if (Number.isNaN(d.getTime())) return ''
   const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  if (currentLocale() !== 'zh-TW') {
+    const date = new Intl.DateTimeFormat(intlLocale(), {
+      weekday: 'short',
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric'
+    }).format(d)
+    return `${date} ${time}`
+  }
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]} ${time}`
 }
 
 export function formatShortDate(value: string, now: Date = new Date()): string {
   const d = parseDate(value)
   if (Number.isNaN(d.getTime())) return ''
+  if (currentLocale() !== 'zh-TW') {
+    const md = new Intl.DateTimeFormat(intlLocale(), {
+      month: 'short',
+      day: 'numeric',
+      ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' })
+    }).format(d)
+    return `${md} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  }
   const time = `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
   // A different year (past or future) must be visible: a forged
   // 2030 date reading as plain "6月15日" hides exactly what matters.
@@ -60,12 +89,16 @@ export function formatRelative(value: string, now: Date = new Date()): string {
       : formatShortDate(value, now)
   }
   const mins = Math.floor(diff / 60_000)
-  if (mins < 1) return '剛剛'
-  if (mins < 60) return `${mins} 分鐘前`
+  if (mins < 1) return t('剛剛')
+  if (mins < 60) return t('{n} 分鐘前', { n: mins })
   const hours = Math.floor(mins / 60)
-  if (hours < 24 && sameLocalDay(d, now)) return `${hours} 小時前`
+  if (hours < 24 && sameLocalDay(d, now)) {
+    return hours === 1 ? t('1 小時前') : t('{n} 小時前', { n: hours })
+  }
   const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
-  if (sameLocalDay(d, yesterday)) return `昨天 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  if (sameLocalDay(d, yesterday)) {
+    return t('昨天 {time}', { time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}` })
+  }
   return formatListTime(value, now)
 }
 
@@ -77,8 +110,8 @@ export function formatFileSize(bytes: number): string {
 }
 
 export function contactName(c: Contact | null | undefined): string {
-  if (!c) return '未知寄件人'
-  return (c.name || '').trim() || c.email || '未知寄件人'
+  if (!c) return t('未知寄件人')
+  return (c.name || '').trim() || c.email || t('未知寄件人')
 }
 
 export function contactEmail(c: Contact | null | undefined): string {
@@ -138,15 +171,41 @@ export function avatarPalette(seed: string): { bg: string; fg: string; ring: str
   return AVATAR_PALETTES[hashString(seed.toLowerCase()) % AVATAR_PALETTES.length]
 }
 
+// Label/description are getters so reading them tracks the current
+// locale: switching language re-renders without rebuilding the map.
 export const FOLDER_META: Record<string, { label: string; description: string }> = {
-  inbox: { label: '收件匣', description: '所有新進郵件都在這裡' },
-  starred: { label: '已加星號', description: '你標記為重要的對話' },
-  sent: { label: '已寄出', description: '你寄出的郵件' },
-  drafts: { label: '草稿', description: '尚未寄出的草稿' },
-  archive: { label: '封存', description: '已處理、留待日後查閱' },
-  junk: { label: '垃圾郵件', description: '被過濾的郵件' },
-  trash: { label: '刪除的郵件', description: '刪除後暫存於此，可還原或永久刪除' },
-  all: { label: '所有郵件', description: '收件匣、封存與已寄出' }
+  inbox: {
+    get label() { return t('收件匣') },
+    get description() { return t('所有新進郵件都在這裡') }
+  },
+  starred: {
+    get label() { return t('已加星號') },
+    get description() { return t('你標記為重要的對話') }
+  },
+  sent: {
+    get label() { return t('已寄出') },
+    get description() { return t('你寄出的郵件') }
+  },
+  drafts: {
+    get label() { return t('草稿') },
+    get description() { return t('尚未寄出的草稿') }
+  },
+  archive: {
+    get label() { return t('封存') },
+    get description() { return t('已處理、留待日後查閱') }
+  },
+  junk: {
+    get label() { return t('垃圾郵件') },
+    get description() { return t('被過濾的郵件') }
+  },
+  trash: {
+    get label() { return t('刪除的郵件') },
+    get description() { return t('刪除後暫存於此，可還原或永久刪除') }
+  },
+  all: {
+    get label() { return t('所有郵件') },
+    get description() { return t('收件匣、封存與已寄出') }
+  }
 }
 
 export function folderLabel(id: string): string {
@@ -154,13 +213,22 @@ export function folderLabel(id: string): string {
 }
 
 export const CATEGORY_META: Record<string, { label: string; tone: string }> = {
-  primary: { label: '主要', tone: 'primary' },
-  updates: { label: '通知', tone: 'updates' },
-  social: { label: '社交', tone: 'social' }
+  primary: {
+    get label() { return t('主要') },
+    tone: 'primary'
+  },
+  updates: {
+    get label() { return t('通知（分類）') },
+    tone: 'updates'
+  },
+  social: {
+    get label() { return t('社交') },
+    tone: 'social'
+  }
 }
 
 export function categoryLabel(id: string): string {
-  return CATEGORY_META[id]?.label ?? '主要'
+  return CATEGORY_META[id]?.label ?? t('主要')
 }
 
 export function attachmentExt(name: string): string {
@@ -172,23 +240,23 @@ export function attachmentExt(name: string): string {
 export function attachmentKindLabel(kind: string): string {
   switch (kind) {
     case 'doc':
-      return '文件'
+      return t('文件')
     case 'sheet':
-      return '試算表'
+      return t('試算表')
     case 'slide':
-      return '簡報'
+      return t('簡報')
     case 'pdf':
       return 'PDF'
     case 'image':
-      return '圖片'
+      return t('圖片')
     case 'csv':
       return 'CSV'
     case 'archive':
-      return '封存檔'
+      return t('封存檔')
     case 'text':
-      return '文字'
+      return t('文字')
     default:
-      return '檔案'
+      return t('檔案')
   }
 }
 
@@ -201,13 +269,13 @@ export function isEditableOffice(name: string): boolean {
 export function replySubject(subject: string): string {
   const trimmed = (subject || '').trim()
   if (/^(re|回覆)\s*[:：]/i.test(trimmed)) return trimmed
-  return `Re: ${trimmed || '（無主旨）'}`
+  return `Re: ${trimmed || t('（無主旨）')}`
 }
 
 export function forwardSubject(subject: string): string {
   const trimmed = (subject || '').trim()
   if (/^(fwd|fw|轉寄)\s*[:：]/i.test(trimmed)) return trimmed
-  return `Fwd: ${trimmed || '（無主旨）'}`
+  return `Fwd: ${trimmed || t('（無主旨）')}`
 }
 
 export function quoteMarkdown(body: string): string {
@@ -219,20 +287,22 @@ export function quoteMarkdown(body: string): string {
 
 export function buildReplyBody(source: Email): string {
   const when = formatFullDate(source.date)
-  return `\n\n---\n\n在 ${when}，${contactLabel(source.from)} 寫道：\n\n${quoteMarkdown(source.bodyMd)}\n`
+  const header = t('在 {when}，{from} 寫道：', { when, from: contactLabel(source.from) })
+  return `\n\n---\n\n${header}\n\n${quoteMarkdown(source.bodyMd)}\n`
 }
 
 export function buildForwardBody(source: Email): string {
   const when = formatFullDate(source.date)
-  const to = source.to.map(contactLabel).join('、') || '（無）'
+  const sep = listSeparator()
+  const to = source.to.map(contactLabel).join(sep) || t('（無）')
   const cc = source.cc?.length
-    ? `\n- **副本：** ${source.cc.map(contactLabel).join('、')}`
+    ? `\n- **${t('副本：')}** ${source.cc.map(contactLabel).join(sep)}`
     : ''
   const from =
     source.fromAll && source.fromAll.length > 1
-      ? source.fromAll.map(contactLabel).join('、')
+      ? source.fromAll.map(contactLabel).join(sep)
       : contactLabel(source.from)
-  return `\n\n---\n\n**轉寄的郵件**\n\n- **寄件人：** ${from}\n- **日期：** ${when}\n- **主旨：** ${source.subject}\n- **收件人：** ${to}${cc}\n\n${quoteMarkdown(source.bodyMd)}\n`
+  return `\n\n---\n\n**${t('轉寄的郵件')}**\n\n- **${t('寄件人：')}** ${from}\n- **${t('日期：')}** ${when}\n- **${t('主旨：')}** ${source.subject}\n- **${t('收件人：')}** ${to}${cc}\n\n${quoteMarkdown(source.bodyMd)}\n`
 }
 
 export function collectReplyRecipients(source: Email, all: 'all' | 'sender', accountEmail = ''): string[] {
@@ -294,15 +364,15 @@ export function summaryIsUnread(t: ThreadSummary): boolean {
 }
 
 export const KEYBOARD_HINTS: Array<{ keys: string; label: string }> = [
-  { keys: 'J / K', label: '下一封 / 上一封' },
-  { keys: 'Enter', label: '開啟並標示已讀' },
-  { keys: 'E', label: '封存' },
-  { keys: '#', label: '移至「刪除的郵件」' },
-  { keys: 'R', label: '回覆' },
-  { keys: 'S', label: '加星號' },
-  { keys: 'C', label: '撰寫新郵件' },
-  { keys: '⌘K', label: '命令面板' },
-  { keys: '?', label: '快捷鍵說明' }
+  { keys: 'J / K', get label() { return t('下一封 / 上一封') } },
+  { keys: 'Enter', get label() { return t('開啟並標示已讀') } },
+  { keys: 'E', get label() { return t('封存') } },
+  { keys: '#', get label() { return t('移至「刪除的郵件」') } },
+  { keys: 'R', get label() { return t('回覆') } },
+  { keys: 'S', get label() { return t('加星號') } },
+  { keys: 'C', get label() { return t('撰寫新郵件') } },
+  { keys: '⌘K', get label() { return t('命令面板') } },
+  { keys: '?', get label() { return t('快捷鍵說明') } }
 ]
 
 /** Instant for a naive wall-clock time in an IANA zone (Intl offset trick),
@@ -361,10 +431,17 @@ function inviteInstant(value: string | null | undefined, timeZone: string | null
  * zone is named with the wall time instead of being silently treated
  * as local time. */
 export function formatInviteWhen(inv: CalendarInvite): string {
+  const loc = intlLocale()
+  const cjk = currentLocale() === 'zh-TW' || currentLocale() === 'zh-CN' || currentLocale() === 'ja'
+  const rangeSep = cjk ? ' ～ ' : ' – '
   const fmtDate = (d: Date) =>
-    new Intl.DateTimeFormat('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short' }).format(d)
+    new Intl.DateTimeFormat(loc, {
+      month: currentLocale().startsWith('zh') ? 'numeric' : 'short',
+      day: 'numeric',
+      weekday: 'short'
+    }).format(d)
   const fmtTime = (d: Date) =>
-    new Intl.DateTimeFormat('zh-TW', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)
+    new Intl.DateTimeFormat(loc, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)
   if (inv.allDay) {
     const start = inv.dtstart
     let displayEnd: string | null = null
@@ -375,7 +452,9 @@ export function formatInviteWhen(inv: CalendarInvite): string {
         displayEnd = endDate.toISOString().slice(0, 10)
       }
     }
-    return displayEnd && displayEnd > start ? `${start} ～ ${displayEnd}（全天）` : `${start}（全天）`
+    return displayEnd && displayEnd > start
+      ? t('{start} ～ {end}（全天）', { start, end: displayEnd })
+      : t('{start}（全天）', { start })
   }
   const endZone = inv.dtendTimezone ?? inv.timezone
   const start = inviteInstant(inv.dtstart, inv.timezone)
@@ -383,24 +462,29 @@ export function formatInviteWhen(inv: CalendarInvite): string {
     // Unrecognised zone (or unparseable value): show the wall time
     // and name the zone rather than pretending it is local.
     const wall = inv.dtstart.replace('T', ' ').slice(0, 16)
-    const endWall = inv.dtend ? ` ～ ${inv.dtend.replace('T', ' ').slice(0, 16)}` : ''
-    return inv.timezone ? `${wall}${endWall}（時區 ${inv.timezone}，無法換算）` : `${wall}${endWall}`
+    const endWall = inv.dtend ? `${rangeSep}${inv.dtend.replace('T', ' ').slice(0, 16)}` : ''
+    return inv.timezone
+      ? `${wall}${endWall}${t('（時區 {zone}，無法換算）', { zone: inv.timezone })}`
+      : `${wall}${endWall}`
   }
   const end = inviteInstant(inv.dtend, endZone)
   let text = `${fmtDate(start)} ${fmtTime(start)}`
   if (end && !Number.isNaN(end.getTime())) {
-    text += fmtDate(end) === fmtDate(start) ? ` ～ ${fmtTime(end)}` : ` ～ ${fmtDate(end)} ${fmtTime(end)}`
+    text +=
+      fmtDate(end) === fmtDate(start)
+        ? `${rangeSep}${fmtTime(end)}`
+        : `${rangeSep}${fmtDate(end)} ${fmtTime(end)}`
   } else if (inv.dtend && endZone && endZone !== inv.timezone) {
-    text += ` ～ ${inv.dtend.replace('T', ' ').slice(0, 16)}（結束時區 ${endZone}，無法換算）`
+    text += `${rangeSep}${inv.dtend.replace('T', ' ').slice(0, 16)}${t('（結束時區 {zone}，無法換算）', { zone: endZone })}`
   }
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
   if (inv.timezone && inv.timezone !== localTz && inv.timezone !== 'UTC') {
     const wall = inv.dtstart.replace('T', ' ').slice(0, 16)
-    text += `（原時區 ${inv.timezone} ${wall}）`
+    text += t('（原時區 {zone} {wall}）', { zone: inv.timezone, wall })
   }
   if (endZone && inv.timezone && endZone !== inv.timezone && inv.dtend) {
     const wall = inv.dtend.replace('T', ' ').slice(0, 16)
-    text += `（結束原時區 ${endZone} ${wall}）`
+    text += t('（結束原時區 {zone} {wall}）', { zone: endZone, wall })
   }
   return text
 }

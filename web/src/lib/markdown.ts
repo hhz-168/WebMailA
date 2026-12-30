@@ -1,6 +1,7 @@
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { apiUrl, getApiBase } from './api'
+import { t } from './i18n.svelte'
 
 const marked = new Marked({
   gfm: true,
@@ -118,14 +119,14 @@ export function renderMarkdown(
       img.setAttribute('data-cid-src', src)
       img.removeAttribute('src')
       img.setAttribute('class', 'remote-img-blocked cid-img-missing')
-      if (!img.getAttribute('alt')) img.setAttribute('alt', '圖片')
-      img.setAttribute('title', '內嵌圖片找不到對應附件')
+      if (!img.getAttribute('alt')) img.setAttribute('alt', t('圖片'))
+      img.setAttribute('title', t('內嵌圖片找不到對應附件'))
     } else if (blockRemote && isRemoteImageUrl(img.getAttribute('src') ?? '', getApiBase())) {
       img.setAttribute('data-remote-src', src)
       img.removeAttribute('src')
       img.setAttribute('class', 'remote-img-blocked')
-      if (!img.getAttribute('alt')) img.setAttribute('alt', '遠端圖片已封鎖，點擊載入')
-      img.setAttribute('title', '遠端圖片已封鎖，點擊圖片或上方按鈕載入')
+      if (!img.getAttribute('alt')) img.setAttribute('alt', t('遠端圖片已封鎖，點擊載入'))
+      img.setAttribute('title', t('遠端圖片已封鎖，點擊圖片或上方按鈕載入'))
     } else if (lazy) {
       img.setAttribute('data-src', src)
       img.removeAttribute('src')
@@ -180,8 +181,8 @@ export function renderMarkdown(
     btn.type = 'button'
     btn.className = 'md-code-copy'
     btn.setAttribute('data-code-copy', 'true')
-    btn.setAttribute('aria-label', '複製程式碼')
-    btn.textContent = '複製'
+    btn.setAttribute('aria-label', t('複製程式碼'))
+    btn.textContent = t('複製')
     pre.appendChild(btn)
   })
 

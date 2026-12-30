@@ -41,6 +41,7 @@
   import { densityState } from '@/lib/density.svelte'
   import { displayModeState, unitCount } from '@/lib/displayMode.svelte'
   import { DRAG_THREADS } from '@/lib/drag'
+  import { currentLocale, listSeparator, t } from '@/lib/i18n.svelte'
   import {
     LIST_METRICS,
     captureScrollAnchor,
@@ -156,7 +157,7 @@
   const isDraftsFolder = $derived(folder === 'drafts')
   const showCategoryTabs = $derived(!labelId && (folder === 'inbox' || folder === 'all'))
   const labelInfo = $derived(labelId ? labels.find((l) => l.id === labelId) ?? null : null)
-  const headerTitle = $derived(query.trim() ? '搜尋結果' : labelInfo ? labelInfo.name : folderLabel(folder))
+  const headerTitle = $derived(query.trim() ? t('搜尋結果') : labelInfo ? labelInfo.name : folderLabel(folder))
   const hasActiveFilter = $derived(Boolean(query.trim()) || Boolean(labelId) || viewFilter !== 'all' || categoryFilter !== 'all')
   const checkedLoadedCount = $derived.by(() => {
     const loaded = new Set(threads.filter((t) => t !== null).map((t) => t.id))
@@ -360,21 +361,21 @@
   function folderLabel(id: string): string {
     switch (id) {
       case 'inbox':
-        return '收件匣'
+        return t('收件匣')
       case 'starred':
-        return '已加星號'
+        return t('已加星號')
       case 'sent':
-        return '已寄出'
+        return t('已寄出')
       case 'drafts':
-        return '草稿'
+        return t('草稿')
       case 'archive':
-        return '封存'
+        return t('封存')
       case 'junk':
-        return '垃圾郵件'
+        return t('垃圾郵件')
       case 'trash':
-        return '刪除的郵件'
+        return t('刪除的郵件')
       case 'all':
-        return '所有郵件'
+        return t('所有郵件')
       default:
         // Custom server folder: show the leaf name of imap:<path>.
         if (id.startsWith('imap:')) {
@@ -384,6 +385,10 @@
         }
         return id
     }
+  }
+
+  function listSep(): string {
+    return listSeparator()
   }
 
   function handleScroll() {
@@ -412,8 +417,8 @@
   function senderText(thread: ThreadSummary): string {
     if (folder === 'sent' || folder === 'drafts') {
       const to = thread.to.map((c) => contactName(c)).filter(Boolean)
-      if (to.length > 0) return `寄給 ${to.join('、')}`
-      return '（尚無收件人）'
+      if (to.length > 0) return t('寄給 {names}', { names: to.join(listSep()) })
+      return t('（尚無收件人）')
     }
     return contactName(thread.from)
   }
@@ -428,7 +433,7 @@
   }
 
   function coverAlt(thread: ThreadSummary): string {
-    return `${contactName(thread.from)} 的郵件封面`
+    return t('{name} 的郵件封面', { name: contactName(thread.from) })
   }
 
   function fallbackPalette(thread: ThreadSummary) {
@@ -475,12 +480,13 @@
     const c = thread.searchMatchCounts
     if (!c) return ''
     const parts: string[] = []
-    if (c.subject > 0) parts.push(`主旨 ${c.subject} 處`)
-    if (c.sender > 0) parts.push(`寄件人 ${c.sender} 處`)
-    if (c.body > 0) parts.push(`內文 ${c.body} 處`)
-    const scope =
-      displayModeState.mode === 'single' ? '這封郵件' : '這個對話中符合搜尋的郵件'
-    return `${scope}共命中 ${c.total} 處（${parts.join('、')}）`
+    if (c.subject > 0) parts.push(t('主旨 {n} 處', { n: c.subject }))
+    if (c.sender > 0) parts.push(t('寄件人 {n} 處', { n: c.sender }))
+    if (c.body > 0) parts.push(t('內文 {n} 處', { n: c.body }))
+    const joined = parts.join(listSep())
+    return displayModeState.mode === 'single'
+      ? t('這封郵件共命中 {total} 處（{parts}）', { total: c.total, parts: joined })
+      : t('這個對話中符合搜尋的郵件共命中 {total} 處（{parts}）', { total: c.total, parts: joined })
   }
 
   /** Dragging a selected row drags the whole selection; dragging an
@@ -555,8 +561,8 @@
       tabindex="-1"
       disabled={busy}
       onclick={() => onQuickAction(thread, qa.archiveAction!)}
-      title={busy ? '上一項操作處理中，請稍候' : `${qa.archiveLabel}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
-      aria-label={`${qa.archiveLabel}「${thread.subject}」`}
+      title={busy ? t('上一項操作處理中，請稍候') : `${t(qa.archiveLabel)}${qa.archiveAction === 'archive' ? ' (E)' : ''}`}
+      aria-label={t('{action}「{subject}」', { action: t(qa.archiveLabel), subject: thread.subject })}
     >
       {#if qa.archiveAction === 'inbox'}<RotateCcw size={14} />{:else}<Archive size={14} />{/if}
     </button>
@@ -568,8 +574,8 @@
       tabindex="-1"
       disabled={busy}
       onclick={() => onQuickAction(thread, 'junk')}
-      title={busy ? '上一項操作處理中，請稍候' : '回報為垃圾郵件'}
-      aria-label={`回報為垃圾郵件「${thread.subject}」`}
+      title={busy ? t('上一項操作處理中，請稍候') : t('回報為垃圾郵件')}
+      aria-label={t('回報為垃圾郵件「{subject}」', { subject: thread.subject })}
     >
       <ShieldAlert size={14} />
     </button>
@@ -581,8 +587,8 @@
       tabindex="-1"
       disabled={busy}
       onclick={() => onQuickAction(thread, thread.unread ? 'markRead' : 'markUnread')}
-      title={busy ? '上一項操作處理中，請稍候' : thread.unread ? '標示為已讀' : '標示為未讀'}
-      aria-label={`${thread.unread ? '標示為已讀' : '標示為未讀'}「${thread.subject}」`}
+      title={busy ? t('上一項操作處理中，請稍候') : thread.unread ? t('標示為已讀') : t('標示為未讀')}
+      aria-label={thread.unread ? t('標示為已讀「{subject}」', { subject: thread.subject }) : t('標示為未讀「{subject}」', { subject: thread.subject })}
     >
       {#if thread.unread}<MailOpen size={14} />{:else}<Mail size={14} />{/if}
     </button>
@@ -593,19 +599,19 @@
     tabindex="-1"
     disabled={busy}
     onclick={() => onQuickAction(thread, qa.deleteAction)}
-    title={busy ? '上一項操作處理中，請稍候' : `${qa.deleteLabel}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
-    aria-label={`${qa.deleteLabel}「${thread.subject}」`}
+    title={busy ? t('上一項操作處理中，請稍候') : `${t(qa.deleteLabel)}${qa.deleteAction === 'trash' ? ' (#)' : ''}`}
+    aria-label={t('{action}「{subject}」', { action: t(qa.deleteLabel), subject: thread.subject })}
   >
     <Trash2 size={14} />
   </button>
 {/snippet}
 
-<section class="list-pane" aria-label="郵件列表">
+<section class="list-pane" aria-label={t('郵件列表')}>
   <header class="list-header">
     <div class="header-row-top">
       <label
         class="check select-all"
-        title={loadedCount === 0 ? (displayModeState.mode === 'single' ? '目前沒有可選取的郵件' : '目前沒有可選取的對話') : busy ? '上一項操作處理中，請稍候' : `全選已載入的 ${unitCount(displayModeState.mode, loadedCount)}（共 ${unitCount(displayModeState.mode, count)}）`}
+        title={loadedCount === 0 ? (displayModeState.mode === 'single' ? t('目前沒有可選取的郵件') : t('目前沒有可選取的對話')) : busy ? t('上一項操作處理中，請稍候') : t('全選已載入的 {loaded}（共 {total}）', { loaded: unitCount(displayModeState.mode, loadedCount), total: unitCount(displayModeState.mode, count) })}
       >
         <input
           type="checkbox"
@@ -619,7 +625,7 @@
             // threads on unloaded pages are never silently cleared here.
             onSelectAll()
           }}
-          aria-label={`全選已載入的 ${unitCount(displayModeState.mode, loadedCount)}`}
+          aria-label={t('全選已載入的 {loaded}', { loaded: unitCount(displayModeState.mode, loadedCount) })}
         />
       </label>
       <div class="title-group">
@@ -627,7 +633,7 @@
         <span class="title-count" title={unitCount(displayModeState.mode, count)}>{count}</span>
       </div>
       {#if showCategoryTabs}
-        <div class="category-tabs" role="tablist" aria-label="郵件分類">
+        <div class="category-tabs" role="tablist" aria-label={t('郵件分類')}>
           {#each ['all', 'primary', 'updates', 'social'] as const as cat (cat)}
             <button
               type="button"
@@ -635,9 +641,9 @@
               aria-selected={categoryFilter === cat}
               class:active={categoryFilter === cat}
               onclick={() => onCategoryChange(cat)}
-              title={cat === 'all' ? '顯示所有分類' : `只顯示「${CATEGORY_META[cat].label}」`}
+              title={cat === 'all' ? t('顯示所有分類') : t('只顯示「{label}」', { label: t(CATEGORY_META[cat].label) })}
             >
-              {cat === 'all' ? '全部' : CATEGORY_META[cat].label}
+              {cat === 'all' ? t('全部') : t(CATEGORY_META[cat].label)}
             </button>
           {/each}
         </div>
@@ -645,19 +651,19 @@
     </div>
 
     <div class="header-row-filters">
-      <div class="filter-chips" role="group" aria-label="篩選條件">
+      <div class="filter-chips" role="group" aria-label={t('篩選條件')}>
         {#each [
-          { id: 'all', label: '全部' },
-          { id: 'unread', label: '未讀' },
-          { id: 'starred', label: '星號' },
-          { id: 'attachments', label: '有附件' }
+          { id: 'all', label: t('全部') },
+          { id: 'unread', label: t('未讀') },
+          { id: 'starred', label: t('星號（篩選）') },
+          { id: 'attachments', label: t('有附件') }
         ] as const as f (f.id)}
           <button
             type="button"
             class="filter-chip"
             class:active={viewFilter === f.id}
             aria-pressed={viewFilter === f.id}
-            title={viewFilter === f.id ? `目前顯示：${f.label}` : `只顯示${f.label === '全部' ? (displayModeState.mode === 'single' ? '全部郵件' : '全部對話') : f.label}`}
+            title={viewFilter === f.id ? t('目前顯示：{label}', { label: f.label }) : f.id === 'all' ? (displayModeState.mode === 'single' ? t('只顯示全部郵件') : t('只顯示全部對話')) : t('只顯示{label}', { label: f.label })}
             onclick={() => onFilterChange(f.id as ThreadView)}
           >
             {f.label}
@@ -666,37 +672,37 @@
       </div>
       <div class="header-meta">
         {#if labelInfo}
-          <span class="search-chip label-filter-chip" title={`目前只顯示標籤「${labelInfo.name}」的${displayModeState.mode === 'single' ? '郵件' : '對話'}（所有資料夾，「刪除的郵件」/垃圾郵件除外）`}>
+          <span class="search-chip label-filter-chip" title={displayModeState.mode === 'single' ? t('目前只顯示標籤「{name}」的郵件（所有資料夾，「刪除的郵件」/垃圾郵件除外）', { name: labelInfo.name }) : t('目前只顯示標籤「{name}」的對話（所有資料夾，「刪除的郵件」/垃圾郵件除外）', { name: labelInfo.name })}>
             <span class="tag-dot" style:background={safeLabelColor(labelInfo.color)}></span>
-            <span class="search-chip-text">標籤：{labelInfo.name}</span>
+            <span class="search-chip-text">{t('標籤：{name}', { name: labelInfo.name })}</span>
           </span>
         {/if}
         {#if query.trim()}
-          <span class="search-chip" title={`搜尋：${query}`}>
+          <span class="search-chip" title={t('搜尋：{query}', { query })}>
             <Search size={11} />
             <span class="search-chip-text">{query}</span>
           </span>
           <span
             class="search-chip"
-            title="搜尋只涵蓋已同步到本機的郵件；伺服器上較舊、未同步的郵件不會出現。可到設定「同步」調高每資料夾同步封數後重新同步補抓（調低不會刪除本機郵件）"
+            title={t('搜尋只涵蓋已同步到本機的郵件；伺服器上較舊、未同步的郵件不會出現。可到設定「同步」調高每資料夾同步封數後重新同步補抓（調低不會刪除本機郵件）')}
           >
-            <span class="search-chip-text">僅搜尋本機已同步</span>
+            <span class="search-chip-text">{t('僅搜尋本機已同步')}</span>
           </span>
         {/if}
         {#if hasActiveFilter}
-          <button type="button" class="clear-filters" onclick={onClearFilters} title="清除搜尋與篩選">
+          <button type="button" class="clear-filters" onclick={onClearFilters} title={t('清除搜尋與篩選')}>
             <X size={12} strokeWidth={2.4} />
-            清除
+            {t('清除')}
           </button>
         {/if}
-        <span class="conversation-count">{unitCount(displayModeState.mode, count)}{#if loadedCount < count}（已載入 {loadedCount}）{/if}</span>
+        <span class="conversation-count">{unitCount(displayModeState.mode, count)}{#if loadedCount < count}{t('（已載入 {n}）', { n: loadedCount })}{/if}</span>
       </div>
     </div>
   </header>
 
   <div class="list-body">
     {#if loading && count === 0}
-      <div class="skeletons scroll-area" role="status" aria-label="正在載入郵件" aria-busy="true">
+      <div class="skeletons scroll-area" role="status" aria-label={t('正在載入郵件')} aria-busy="true">
         {#if layout === 'list'}
           {#each skeletonRows as n (n)}
             <div class="skeleton-row">
@@ -739,38 +745,38 @@
           <span class="empty-dot dot-forest"></span>
           <span class="empty-dot dot-gold"></span>
         </div>
-        <h2>{labelInfo && !query.trim() && viewFilter === 'all' && categoryFilter === 'all' ? `標籤「${labelInfo.name}」還沒有郵件` : query.trim() || hasActiveFilter ? (displayModeState.mode === 'single' ? '沒有符合條件的郵件' : '沒有符合條件的對話') : folder === 'drafts' ? '還沒有草稿' : '這裡很安靜'}</h2>
+        <h2>{labelInfo && !query.trim() && viewFilter === 'all' && categoryFilter === 'all' ? t('標籤「{name}」還沒有郵件', { name: labelInfo.name }) : query.trim() || hasActiveFilter ? (displayModeState.mode === 'single' ? t('沒有符合條件的郵件') : t('沒有符合條件的對話')) : folder === 'drafts' ? t('還沒有草稿') : t('這裡很安靜')}</h2>
         <p>
           {#if query.trim()}
-            找不到符合「{query.trim()}」的郵件。搜尋只涵蓋已同步到本機的郵件，伺服器上較舊未同步的郵件不會出現；可到設定「同步」調高每資料夾同步封數後重新同步補抓。也可以試試簡短一點的關鍵字，或 from:、is:unread、has:attachment 等運算子。
+            {t('找不到符合「{query}」的郵件。搜尋只涵蓋已同步到本機的郵件，伺服器上較舊未同步的郵件不會出現；可到設定「同步」調高每資料夾同步封數後重新同步補抓。也可以試試簡短一點的關鍵字，或 from:、is:unread、has:attachment 等運算子。', { query: query.trim() })}
           {:else if labelInfo && viewFilter === 'all' && categoryFilter === 'all'}
-            還沒有郵件加上「{labelInfo.name}」標籤。在郵件列表選取{displayModeState.mode === 'single' ? '郵件' : '對話'}後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。
+            {displayModeState.mode === 'single' ? t('還沒有郵件加上「{name}」標籤。在郵件列表選取郵件後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。', { name: labelInfo.name }) : t('還沒有郵件加上「{name}」標籤。在郵件列表選取對話後，用上方工具列的「標籤」加上這個標籤，就會出現在這裡。', { name: labelInfo.name })}
           {:else if hasActiveFilter}
-            目前的篩選條件沒有符合的{displayModeState.mode === 'single' ? '郵件' : '對話'}，換個條件或清除篩選再看看。
+            {displayModeState.mode === 'single' ? t('目前的篩選條件沒有符合的郵件，換個條件或清除篩選再看看。') : t('目前的篩選條件沒有符合的對話，換個條件或清除篩選再看看。')}
           {:else if folder === 'drafts'}
-            按「新增郵件」開始撰寫，草稿會自動以 Markdown 儲存在郵件庫裡。
+            {t('按「新增郵件」開始撰寫，草稿會自動以 Markdown 儲存在郵件庫裡。')}
           {:else if folder === 'inbox' && !imapConfigured}
-            還沒有設定郵件帳號。填寫 IMAP/SMTP 後，伺服器上的郵件會同步進來並以 Markdown 儲存在郵件庫裡；也可以先匯入 .eml 檔案。
+            {t('還沒有設定郵件帳號。填寫 IMAP/SMTP 後，伺服器上的郵件會同步進來並以 Markdown 儲存在郵件庫裡；也可以先匯入 .eml 檔案。')}
           {:else}
-            這個資料夾目前是空的。新郵件進來時，會立刻出現在這裡。
+            {t('這個資料夾目前是空的。新郵件進來時，會立刻出現在這裡。')}
           {/if}
         </p>
         <div class="empty-actions">
           {#if query.trim() || viewFilter !== 'all' || categoryFilter !== 'all'}
             <button type="button" class="btn btn-primary" onclick={onClearFilters}>
               <Search size={15} />
-              清除搜尋與篩選
+              {t('清除搜尋與篩選')}
             </button>
           {/if}
           {#if folder === 'inbox' && !imapConfigured && onOpenSettings}
             <button type="button" class="btn btn-primary" onclick={onOpenSettings}>
               <Inbox size={15} />
-              設定郵件帳號
+              {t('設定郵件帳號')}
             </button>
           {/if}
           <button type="button" class="btn btn-soft" onclick={onCompose}>
             <SquarePen size={15} />
-            新增郵件
+            {t('新增郵件')}
           </button>
         </div>
       </div>
@@ -820,7 +826,7 @@
                 }}
                 tabindex={item.index === rovingIndex ? 0 : -1}
                 onfocus={() => (focusedIndex = item.index)}
-                aria-label={`開啟${displayModeState.mode === 'single' ? '郵件' : '對話'}「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
+                aria-label={displayModeState.mode === 'single' ? t('開啟郵件「{subject}」（可拖到左欄資料夾，右鍵更多操作）', { subject: thread.subject }) : t('開啟對話「{subject}」（可拖到左欄資料夾，右鍵更多操作）', { subject: thread.subject })}
                 aria-current={selected ? 'true' : undefined}
                 data-thread-id={thread.id}
                 data-row-index={item.index}
@@ -833,20 +839,20 @@
                     checked={checked}
                     aria-checked={checked}
                     onclick={(e) => checkboxClick(thread, item.index, e)}
-                    aria-label={`選取「${thread.subject}」（Ctrl 點選複選、Shift 點選範圍）`}
+                    aria-label={t('選取「{subject}」（Ctrl 點選複選、Shift 點選範圍）', { subject: thread.subject })}
                   />
                 </span>
 
                 <div class="row-avatar">
                   <Avatar name={contactName(thread.from)} email={thread.from.email} size={compact ? 34 : 42} />
-                  {#if unread}<span class="avatar-unread" aria-label="未讀"></span>{/if}
+                  {#if unread}<span class="avatar-unread" aria-label={t('未讀')}></span>{/if}
                 </div>
 
                 <div class="row-main">
                   <div class="row-line1">
                     <span class="row-sender truncate" title={senderTitle(thread)}>{#each highlightParts(senderText(thread), query, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                     {#if thread.messageCount > 1}
-                      <span class="thread-count" title={`這個對話共有 ${thread.messageCount} 封郵件`}>
+                      <span class="thread-count" title={t('這個對話共有 {n} 封郵件', { n: thread.messageCount })}>
                         <MessageSquare size={10} strokeWidth={2.4} />
                         {thread.messageCount}
                       </span>
@@ -854,17 +860,17 @@
                     {#if thread.searchMatchCounts && thread.searchMatchCounts.total > 0}
                       <span class="match-count-chip" title={matchCountTitle(thread)}>
                         <Search size={10} strokeWidth={2.6} />
-                        命中 {thread.searchMatchCounts.total} 處
+                        {t('命中 {n} 處', { n: thread.searchMatchCounts.total })}
                       </span>
                     {/if}
                     {#if thread.draft}
-                      <span class="draft-chip">草稿</span>
+                      <span class="draft-chip">{t('草稿')}</span>
                     {/if}
                     {#if thread.important}
-                      <span class="important-chip">重要</span>
+                      <span class="important-chip">{t('重要')}</span>
                     {/if}
                     {#each lbls as lbl (lbl.id)}
-                      <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${safeLabelColor(lbl.color)}`}>
+                      <span class="label-tag" title={t('標籤：{name}', { name: lbl.name })} style={`--tag-color:${safeLabelColor(lbl.color)}`}>
                         <span class="tag-dot" style:background={safeLabelColor(lbl.color)}></span>
                         {lbl.name}
                         <button
@@ -872,8 +878,8 @@
                           class="label-tag-remove"
                           tabindex="-1"
                           disabled={busy}
-                          title={`移除標籤「${lbl.name}」`}
-                          aria-label={`從「${thread.subject}」移除標籤「${lbl.name}」`}
+                          title={t('移除標籤「{name}」', { name: lbl.name })}
+                          aria-label={t('從「{subject}」移除標籤「{name}」', { subject: thread.subject, name: lbl.name })}
                           onclick={(e) => {
                             e.stopPropagation()
                             onRemoveLabel(thread, lbl.id)
@@ -884,7 +890,7 @@
                       </span>
                     {/each}
                     {#if thread.labels.length > 2}
-                      <span class="label-more" title={thread.labels.map((l) => labelMeta(l).name).join('、')}>
+                      <span class="label-more" title={thread.labels.map((l) => labelMeta(l).name).join(listSep())}>
                         +{thread.labels.length - 2}
                       </span>
                     {/if}
@@ -925,8 +931,8 @@
                         e.stopPropagation()
                         onToggleStar(thread)
                       }}
-                      title={busy ? '上一項操作處理中，請稍候' : thread.latestFolder === 'drafts' ? '草稿不能加星號' : thread.starred ? '移除星號' : '加上星號 (S)'}
-                      aria-label={`${thread.starred ? '移除星號' : '加上星號'}「${thread.subject}」`}
+                      title={busy ? t('上一項操作處理中，請稍候') : thread.latestFolder === 'drafts' ? t('草稿不能加星號') : thread.starred ? t('移除星號') : t('加上星號 (S)')}
+                      aria-label={thread.starred ? t('移除星號「{subject}」', { subject: thread.subject }) : t('加上星號「{subject}」', { subject: thread.subject })}
                       aria-pressed={thread.starred}
                     >
                       <Star size={16} strokeWidth={2} fill={thread.starred ? 'currentColor' : 'none'} />
@@ -991,7 +997,7 @@
                     }}
                     tabindex={item.index === rovingIndex ? 0 : -1}
                     onfocus={() => (focusedIndex = item.index)}
-                    aria-label={`開啟${displayModeState.mode === 'single' ? '郵件' : '對話'}「${thread.subject}」（可拖到左欄資料夾，右鍵更多操作）`}
+                    aria-label={displayModeState.mode === 'single' ? t('開啟郵件「{subject}」（可拖到左欄資料夾，右鍵更多操作）', { subject: thread.subject }) : t('開啟對話「{subject}」（可拖到左欄資料夾，右鍵更多操作）', { subject: thread.subject })}
                     aria-current={selected ? 'true' : undefined}
                     data-thread-id={thread.id}
                     data-row-index={item.index}
@@ -1007,7 +1013,7 @@
                         >
                           <span class="fallback-halo"></span>
                           <span class="fallback-initials" style:color={pal.fg}>{initials(contactName(thread.from), thread.from.email)}</span>
-                          <span class="fallback-word">{categoryLabel(thread.category)}</span>
+                          <span class="fallback-word">{t(categoryLabel(thread.category))}</span>
                         </div>
                       {/if}
                       <div class="cover-shade" aria-hidden="true"></div>
@@ -1021,7 +1027,7 @@
                             checked={checked}
                             aria-checked={checked}
                             onclick={(e) => checkboxClick(thread, item.index, e)}
-                            aria-label={`選取「${thread.subject}」（Ctrl 點選複選、Shift 點選範圍）`}
+                            aria-label={t('選取「{subject}」（Ctrl 點選複選、Shift 點選範圍）', { subject: thread.subject })}
                           />
                         </span>
                         <button
@@ -1034,8 +1040,8 @@
                             e.stopPropagation()
                             onToggleStar(thread)
                           }}
-                          title={busy ? '上一項操作處理中，請稍候' : thread.latestFolder === 'drafts' ? '草稿不能加星號' : thread.starred ? '移除星號' : '加上星號 (S)'}
-                          aria-label={`${thread.starred ? '移除星號' : '加上星號'}「${thread.subject}」`}
+                          title={busy ? t('上一項操作處理中，請稍候') : thread.latestFolder === 'drafts' ? t('草稿不能加星號') : thread.starred ? t('移除星號') : t('加上星號 (S)')}
+                          aria-label={thread.starred ? t('移除星號「{subject}」', { subject: thread.subject }) : t('加上星號「{subject}」', { subject: thread.subject })}
                           aria-pressed={thread.starred}
                         >
                           <Star size={15} strokeWidth={2.1} fill={thread.starred ? 'currentColor' : 'none'} />
@@ -1043,9 +1049,9 @@
                       </div>
 
                       <div class="cover-bottom">
-                        <span class="cover-cat">{categoryLabel(thread.category)}</span>
-                        {#if unread}<span class="badge badge-unread">未讀</span>{/if}
-                        {#if thread.draft}<span class="badge">草稿</span>{/if}
+                        <span class="cover-cat">{t(categoryLabel(thread.category))}</span>
+                        {#if unread}<span class="badge badge-unread">{t('未讀')}</span>{/if}
+                        {#if thread.draft}<span class="badge">{t('草稿')}</span>{/if}
                         {#if thread.messageCount > 1}
                           <span class="badge">
                             <MessageSquare size={10} strokeWidth={2.5} />
@@ -1061,7 +1067,7 @@
                         {#if thread.searchMatchCounts && thread.searchMatchCounts.total > 0}
                           <span class="badge match-count-badge" title={matchCountTitle(thread)}>
                             <Search size={10} strokeWidth={2.6} />
-                            命中 {thread.searchMatchCounts.total} 處
+                            {t('命中 {n} 處', { n: thread.searchMatchCounts.total })}
                           </span>
                         {/if}
                       </div>
@@ -1088,14 +1094,14 @@
                       </p>
                       <div class="card-foot">
                         {#if thread.attachments.length > 0}
-                          <span class="card-attachment" title={thread.attachments.map((a) => a.name).join('、')}>
+                          <span class="card-attachment" title={thread.attachments.map((a) => a.name).join(listSep())}>
                             <Paperclip size={12} strokeWidth={2.1} />
                             <span class="truncate">{thread.attachments[0].name}</span>
                             {#if thread.attachmentCount > 1}<span class="card-att-more">+{thread.attachmentCount - 1}</span>{/if}
                           </span>
                         {:else if lbls.length > 0}
                           {#each lbls as lbl (lbl.id)}
-                            <span class="label-tag" title={`標籤：${lbl.name}`} style={`--tag-color:${safeLabelColor(lbl.color)}`}>
+                            <span class="label-tag" title={t('標籤：{name}', { name: lbl.name })} style={`--tag-color:${safeLabelColor(lbl.color)}`}>
                               <span class="tag-dot" style:background={safeLabelColor(lbl.color)}></span>
                               {lbl.name}
                               <button
@@ -1103,8 +1109,8 @@
                                 class="label-tag-remove"
                                 tabindex="-1"
                                 disabled={busy}
-                                title={`移除標籤「${lbl.name}」`}
-                                aria-label={`從「${thread.subject}」移除標籤「${lbl.name}」`}
+                                title={t('移除標籤「{name}」', { name: lbl.name })}
+                                aria-label={t('從「{subject}」移除標籤「{name}」', { subject: thread.subject, name: lbl.name })}
                                 onclick={(e) => {
                                   e.stopPropagation()
                                   onRemoveLabel(thread, lbl.id)
@@ -1115,7 +1121,7 @@
                             </span>
                           {/each}
                         {:else}
-                          <span class="card-read-hint">{unread ? '點擊閱讀並標示已讀' : '已讀'}</span>
+                          <span class="card-read-hint">{unread ? t('點擊閱讀並標示已讀') : t('已讀')}</span>
                         {/if}
                         {#if thread.attachments.length > 0 && lbls.length > 0}
                           <span class="card-foot-labels">

@@ -5,6 +5,8 @@
  * the stale/acknowledged transitions are unit-testable.
  */
 
+import { currentLocale, t, translateServerError } from './i18n.svelte'
+
 export interface ProtocolCheckLike {
   ok: boolean
   skipped?: boolean
@@ -29,9 +31,9 @@ export function failedProtocols(
   if (!result) return []
   const failed: Array<{ label: string; message: string }> = []
   if (!result.imap.ok && !result.imap.skipped)
-    failed.push({ label: 'IMAP 收信', message: result.imap.message })
+    failed.push({ label: t('IMAP 收信'), message: translateServerError(result.imap.message) })
   if (!result.smtp.ok && !result.smtp.skipped)
-    failed.push({ label: 'SMTP 寄信', message: result.smtp.message })
+    failed.push({ label: t('SMTP 寄信'), message: translateServerError(result.smtp.message) })
   return failed
 }
 
@@ -47,18 +49,23 @@ export function testFailed(state: TestGuardState): boolean {
 export function saveWarning(state: TestGuardState): string | null {
   if (state.acknowledged || !testFailed(state)) return null
   const failed = failedProtocols(state.result)
+  const cjk = ['zh-TW', 'zh-CN', 'ja'].includes(currentLocale())
+  const bullet = cjk ? '・' : '- '
+  const colon = cjk ? '：' : ': '
   const detail =
     failed.length > 0
-      ? failed.map((f) => `・${f.label}：${f.message}`).join('\n')
-      : `・${state.testError}`
+      ? failed.map((f) => `${bullet}${f.label}${colon}${f.message}`).join('\n')
+      : `${bullet}${translateServerError(state.testError)}`
   if (state.stale) {
     return (
-      `上次連線測試失敗，之後你又改了設定，但還沒有重新測試：\n${detail}\n\n` +
-      '建議先按「測試連線」確認新設定。仍要直接儲存嗎？'
+      t('上次連線測試失敗，之後你又改了設定，但還沒有重新測試：') +
+      `\n${detail}\n\n` +
+      t('建議先按「測試連線」確認新設定。仍要直接儲存嗎？')
     )
   }
   return (
-    `最近一次連線測試失敗：\n${detail}\n\n` +
-    '儲存後收信／寄信可能無法正常運作。仍要儲存這組設定嗎？'
+    t('最近一次連線測試失敗：') +
+    `\n${detail}\n\n` +
+    t('儲存後收信／寄信可能無法正常運作。仍要儲存這組設定嗎？')
   )
 }

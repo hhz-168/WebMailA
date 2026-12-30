@@ -1,3 +1,5 @@
+import { t } from './i18n.svelte'
+
 /**
  * App-wide replacement for window.confirm: a styled, focus-trapped
  * dialog (ConfirmDialog.svelte, mounted once in App) with the same
@@ -33,10 +35,10 @@ let active: Queued | null = null
 export function confirmDialog(options: ConfirmOptions | string): Promise<boolean> {
   const opts = typeof options === 'string' ? { message: options } : options
   const request: ConfirmRequest = {
-    title: opts.title ?? '請確認',
+    title: opts.title ?? t('請確認'),
     message: opts.message,
-    confirmLabel: opts.confirmLabel ?? '確定',
-    cancelLabel: opts.cancelLabel ?? '取消',
+    confirmLabel: opts.confirmLabel ?? t('確定'),
+    cancelLabel: opts.cancelLabel ?? t('取消'),
     danger: opts.danger ?? false
   }
   return new Promise<boolean>((resolve) => {

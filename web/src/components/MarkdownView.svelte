@@ -4,6 +4,7 @@
   import { lazyMedia } from '@/lib/lazy'
   import { renderMarkdown } from '@/lib/markdown'
   import { highlightSearchInDom } from '@/lib/searchHighlight'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     markdown: string
@@ -76,7 +77,7 @@
       const code = copyBtn.closest('pre')?.querySelector('code')?.textContent ?? ''
       void copyText(code).then((ok) => {
         const original = copyBtn.textContent
-        copyBtn.textContent = ok ? '已複製 ✓' : '複製失敗'
+        copyBtn.textContent = ok ? t('已複製 ✓') : t('複製失敗')
         setTimeout(() => {
           copyBtn.textContent = original
         }, 1400)
@@ -108,8 +109,8 @@
 {#if blockedCount > 0 && !hideRemoteBanner}
   <div class="remote-img-banner" role="status">
     <ImageOff size={15} strokeWidth={2} />
-    <span>已封鎖 {blockedCount} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。</span>
-    <button type="button" onclick={showRemoteImages}>顯示圖片</button>
+    <span>{t('已封鎖 {n} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。', { n: blockedCount })}</span>
+    <button type="button" onclick={showRemoteImages}>{t('顯示圖片')}</button>
   </div>
 {/if}
 <div class="md-body {className}" bind:this={bodyEl} onclick={handleClick} use:lazyMedia={lazy}>

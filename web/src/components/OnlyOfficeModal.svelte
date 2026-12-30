@@ -18,6 +18,7 @@
   import { pushToast } from '@/lib/toast.svelte'
   import { modalTrap } from '@/lib/modal'
   import { isImeComposing } from '@/lib/ime'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     emailId?: string | null
@@ -86,9 +87,9 @@
       } else {
         return
       }
-      pushToast('已下載附件', 'success', attachment.name)
+      pushToast(t('已下載附件'), 'success', attachment.name)
     } catch (err) {
-      pushToast('下載附件失敗', 'error', (err as Error).message)
+      pushToast(t('下載附件失敗'), 'error', (err as Error).message)
     }
   }
 
@@ -96,7 +97,7 @@
     const ok = await copyText('docker compose up -d --build')
     if (ok) {
       copied = true
-      pushToast('已複製啟動指令', 'success')
+      pushToast(t('已複製啟動指令'), 'success')
       setTimeout(() => (copied = false), 1600)
     }
   }
@@ -111,7 +112,7 @@
     if (e.target === e.currentTarget) onClose()
   }}
 >
-  <section class="office-modal" role="dialog" aria-modal="true" aria-label={`OnlyOffice：${attachment.name}`} use:modalTrap={{ initialFocus: '.office-close-btn' }}>
+  <section class="office-modal" role="dialog" aria-modal="true" aria-label={t('OnlyOffice：{name}', { name: attachment.name })} use:modalTrap={{ initialFocus: '.office-close-btn' }}>
     <header class="office-head">
       <div class="office-file">
         <span class="office-file-icon">
@@ -128,7 +129,7 @@
           <span>
             {ext} · {formatFileSize(attachment.size)}
             {#if enabled}
-              · <strong class:editing={activeMode === 'edit'}>{activeMode === 'edit' ? 'OnlyOffice 編輯中，儲存會自動寫回附件' : 'OnlyOffice 唯讀檢視'}</strong>
+              · <strong class:editing={activeMode === 'edit'}>{activeMode === 'edit' ? t('OnlyOffice 編輯中，儲存會自動寫回附件') : t('OnlyOffice 唯讀檢視')}</strong>
             {/if}
           </span>
         </div>
@@ -136,23 +137,23 @@
       <div class="office-head-actions">
         {#if enabled}
           {#if canSwitchToEdit}
-            <button type="button" class="office-mode-btn" onclick={switchToEdit} title="切換為編輯模式" aria-label="切換為編輯模式">
+            <button type="button" class="office-mode-btn" onclick={switchToEdit} title={t('切換為編輯模式')} aria-label={t('切換為編輯模式')}>
               <Pencil size={14} />
-              <span>編輯</span>
+              <span>{t('編輯')}</span>
             </button>
           {/if}
-          <button type="button" class="office-action-btn" onclick={reload} title="重新載入編輯器" aria-label="重新載入編輯器">
+          <button type="button" class="office-action-btn" onclick={reload} title={t('重新載入編輯器')} aria-label={t('重新載入編輯器')}>
             <RotateCw size={15} />
           </button>
-          <button type="button" class="office-action-btn" onclick={() => void openInNewTab()} title="在瀏覽器新分頁開啟" aria-label="在新分頁開啟">
+          <button type="button" class="office-action-btn" onclick={() => void openInNewTab()} title={t('在瀏覽器新分頁開啟')} aria-label={t('在新分頁開啟')}>
             <ExternalLink size={15} />
           </button>
         {/if}
-        <button type="button" class="office-action-btn" onclick={() => void handleDownload()} title="下載附件" aria-label="下載附件">
+        <button type="button" class="office-action-btn" onclick={() => void handleDownload()} title={t('下載附件')} aria-label={t('下載附件')}>
           <Download size={15} />
         </button>
         <span class="head-sep"></span>
-        <button type="button" class="office-close-btn" onclick={onClose} title="關閉（Esc）" aria-label="關閉 OnlyOffice">
+        <button type="button" class="office-close-btn" onclick={onClose} title={t('關閉（Esc）')} aria-label={t('關閉 OnlyOffice')}>
           <X size={18} />
         </button>
       </div>
@@ -163,8 +164,8 @@
         {#if frameLoading}
           <div class="office-loading">
             <span class="loader-ring"></span>
-            <strong>正在啟動 OnlyOffice 文件引擎…</strong>
-            <span>第一次開啟文件時，Document Server 需要幾秒鐘載入字型與編輯器。</span>
+            <strong>{t('正在啟動 OnlyOffice 文件引擎…')}</strong>
+            <span>{t('第一次開啟文件時，Document Server 需要幾秒鐘載入字型與編輯器。')}</span>
           </div>
         {/if}
         {#key frameKey}
@@ -178,15 +179,15 @@
         {/key}
       </div>
       <footer class="office-foot">
-        <span class="foot-live"><span class="live-dot"></span> Document Server：{appInfo.onlyofficePublicUrl || '—'}</span>
+        <span class="foot-live"><span class="live-dot"></span> {t('Document Server：{url}', { url: appInfo.onlyofficePublicUrl || '—' })}</span>
         <a
           class="foot-about"
           href={`${appInfo.onlyofficePublicUrl || ''}/about`}
           target="_blank"
           rel="noopener noreferrer"
-          title="onlyoffice-lite：基於 ONLYOFFICE（Ascensio System SIA）的修改版，AGPL-3.0 授權與原始碼資訊"
-        >關於／授權</a>
-        <span class="foot-note">OnlyOffice 透過簽章回呼把編輯結果存回郵件庫中的原始附件，Markdown 記錄也會同步更新。</span>
+          title={t('onlyoffice-lite：基於 ONLYOFFICE（Ascensio System SIA）的修改版，AGPL-3.0 授權與原始碼資訊')}
+        >{t('關於／授權')}</a>
+        <span class="foot-note">{t('OnlyOffice 透過簽章回呼把編輯結果存回郵件庫中的原始附件，Markdown 記錄也會同步更新。')}</span>
       </footer>
     {:else}
       <div class="office-setup">
@@ -195,29 +196,29 @@
           <span class="setup-icon"><Server size={28} strokeWidth={1.7} /></span>
           <span class="setup-badge">.docx</span>
         </div>
-        <h3>OnlyOffice 尚未連線</h3>
+        <h3>{t('OnlyOffice 尚未連線')}</h3>
         <p>
-          這個 WebMailA 後端還沒有設定 OnlyOffice Document Server，所以附件目前只能下載。<br />
-          請先啟動獨立的 <code>../onlyoffice-lite</code> 專案建立共用容器與網路，再啟動 WebMailA：
+          {t('這個 WebMailA 後端還沒有設定 OnlyOffice Document Server，所以附件目前只能下載。')}<br />
+          {t('請先啟動獨立的 {path} 專案建立共用容器與網路，再啟動 WebMailA：', { path: '../onlyoffice-lite' })}
         </p>
         <div class="setup-code">
           <code>docker compose up -d --build</code>
-          <button type="button" onclick={() => void copyCommand()} title="複製指令">
+          <button type="button" onclick={() => void copyCommand()} title={t('複製指令')}>
             {#if copied}<Check size={14} strokeWidth={2.5} />{:else}<Copy size={14} />{/if}
-            {copied ? '已複製' : '複製'}
+            {copied ? t('已複製') : t('複製')}
           </button>
         </div>
         <div class="setup-env">
           <div><span>WEBMAIL_ONLYOFFICE_PUBLIC_URL</span><code>http://localhost:8082</code></div>
-          <div><span>WEBMAIL_ONLYOFFICE_JWT_SECRET</span><code>與 OnlyOffice 的 JWT_SECRET 相同</code></div>
+          <div><span>WEBMAIL_ONLYOFFICE_JWT_SECRET</span><code>{t('與 OnlyOffice 的 JWT_SECRET 相同')}</code></div>
           <div><span>WEBMAIL_BACKEND_URL</span><code>http://webmaila:8080</code></div>
         </div>
         <div class="setup-actions">
           <button type="button" class="btn btn-primary" onclick={() => void handleDownload()}>
             <Download size={15} />
-            先下載附件
+            {t('先下載附件')}
           </button>
-          <button type="button" class="btn btn-soft" onclick={onClose}>關閉</button>
+          <button type="button" class="btn btn-soft" onclick={onClose}>{t('關閉')}</button>
         </div>
       </div>
     {/if}

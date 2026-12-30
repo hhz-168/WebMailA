@@ -63,6 +63,7 @@
   } from '@/lib/remoteImages.svelte'
   import { modalTrap } from '@/lib/modal'
   import { confirmDialog } from '@/lib/confirm.svelte'
+  import { currentLocale, listSeparator, t } from '@/lib/i18n.svelte'
 
   interface Props {
     thread: ThreadDetail | null
@@ -153,9 +154,9 @@
     const totalBytes = atts.reduce((n, a) => n + a.size, 0)
     if (totalBytes > 100 * 1024 * 1024) {
       const ok = await confirmDialog({
-        title: '附件總大小較大',
-        message: `${atts.length} 個附件共約 ${Math.round(totalBytes / 1024 / 1024)} MB，打包 ZIP 需要先全部下載到瀏覽器記憶體。確定繼續？`,
-        confirmLabel: '打包下載'
+        title: t('附件總大小較大'),
+        message: t('{n} 個附件共約 {mb} MB，打包 ZIP 需要先全部下載到瀏覽器記憶體。確定繼續？', { n: atts.length, mb: Math.round(totalBytes / 1024 / 1024) }),
+        confirmLabel: t('打包下載')
       })
       if (!ok) return
     }
@@ -166,7 +167,7 @@
       const used = new Set<string>()
       for (const att of atts) {
         const res = await fetch(attachmentUrl(msg.id, att.id, true))
-        if (!res.ok) throw new Error(`下載 ${att.name} 失敗（HTTP ${res.status}）`)
+        if (!res.ok) throw new Error(t('下載 {name} 失敗（HTTP {status}）', { name: att.name, status: res.status }))
         let name = att.name || att.id
         if (used.has(name)) {
           const dot = name.lastIndexOf('.')
@@ -185,12 +186,12 @@
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
-      a.download = `${(msg.subject || '附件').slice(0, 60)}-附件.zip`
+      a.download = t('{subject}-附件.zip', { subject: (msg.subject || t('附件')).slice(0, 60) })
       a.click()
       setTimeout(() => URL.revokeObjectURL(url), 4000)
-      pushToast(`已打包下載 ${atts.length} 個附件`, 'success')
+      pushToast(t('已打包下載 {n} 個附件', { n: atts.length }), 'success')
     } catch (err) {
-      pushToast('打包下載失敗', 'error', (err as Error).message)
+      pushToast(t('打包下載失敗'), 'error', (err as Error).message)
     } finally {
       zipBusyId = null
     }
@@ -256,7 +257,7 @@
       markdownText = text
     } catch (err) {
       if (seq !== markdownSeq) return
-      markdownError = (err as Error).message || '無法讀取 Markdown 原始檔'
+      markdownError = (err as Error).message || t('無法讀取 Markdown 原始檔')
     } finally {
       if (seq === markdownSeq) markdownLoading = false
     }
@@ -291,9 +292,13 @@
     return found ? { id: found.id, name: found.name, color: found.color } : { id, name: id, color: '#1e5b48' }
   }
 
+  function listSep(): string {
+    return listSeparator()
+  }
+
   function joinedRecipients(list: Email['to']): string {
-    if (!list || list.length === 0) return '（無）'
-    return list.map((c) => contactName(c)).join('、')
+    if (!list || list.length === 0) return t('（無）')
+    return list.map((c) => contactName(c)).join(listSep())
   }
 
   function rawPath(email: Email | null): string {
@@ -306,11 +311,11 @@
     const ok = await copyText(markdownText)
     if (ok) {
       copiedRaw = true
-      pushToast('已複製 Markdown 原始檔', 'success')
+      pushToast(t('已複製 Markdown 原始檔'), 'success')
       if (copyTimer) clearTimeout(copyTimer)
       copyTimer = setTimeout(() => (copiedRaw = false), 1800)
     } else {
-      pushToast('無法存取剪貼簿', 'error')
+      pushToast(t('無法存取剪貼簿'), 'error')
     }
   }
 
@@ -398,10 +403,10 @@
     if (!entry || trustingSenderId) return
     if (authHasFail(msg.auth)) {
       const ok = await confirmDialog({
-        title: '寄件人驗證失敗',
+        title: t('寄件人驗證失敗'),
         message:
-          '這封信的 DKIM/SPF/DMARC 驗證有失敗紀錄，寄件人地址可能被冒用。仍要把此地址加入安全寄件人、之後自動載入其遠端圖片嗎？',
-        confirmLabel: '仍要信任',
+          t('這封信的 DKIM/SPF/DMARC 驗證有失敗紀錄，寄件人地址可能被冒用。仍要把此地址加入安全寄件人、之後自動載入其遠端圖片嗎？'),
+        confirmLabel: t('仍要信任'),
         danger: true
       })
       if (!ok) return
@@ -412,9 +417,9 @@
       if (!remoteImageState.safeSenders.includes(entry)) {
         await saveSafeImageSenders([...remoteImageState.safeSenders, entry])
       }
-      pushToast(`之後將一律顯示 ${entry} 的圖片`, 'success')
+      pushToast(t('之後將一律顯示 {entry} 的圖片', { entry }), 'success')
     } catch (err) {
-      pushToast((err as Error).message || '儲存安全寄件人失敗', 'error')
+      pushToast((err as Error).message || t('儲存安全寄件人失敗'), 'error')
     } finally {
       trustingSenderId = null
     }
@@ -511,7 +516,7 @@
       } else {
         htmlErrorById = {
           ...htmlErrorById,
-          [email.id]: (err as Error).message || '無法取得原始 HTML'
+          [email.id]: (err as Error).message || t('無法取得原始 HTML')
         }
       }
     } finally {
@@ -536,9 +541,9 @@
     emlBusyId = email.id
     try {
       await api.downloadEml(email.id)
-      pushToast('已下載原始郵件 (.eml)', 'success')
+      pushToast(t('已下載原始郵件 (.eml)'), 'success')
     } catch (err) {
-      pushToast((err as Error).message || '下載原始郵件失敗', 'error')
+      pushToast((err as Error).message || t('下載原始郵件失敗'), 'error')
     } finally {
       emlBusyId = null
     }
@@ -568,7 +573,7 @@
     if (!forwardTarget || forwardBusy) return
     const to = splitRecipients(forwardTo)
     if (to.length === 0) {
-      pushToast('請至少填寫一位收件人', 'error')
+      pushToast(t('請至少填寫一位收件人'), 'error')
       return
     }
     forwardBusy = true
@@ -581,13 +586,13 @@
       if (result.delivered === false) {
         // Saved locally but not actually sent (e.g. SMTP unconfigured):
         // say so and keep the dialog open for a retry.
-        pushToast('轉寄未寄出', 'error', '郵件未實際寄出，請檢查 SMTP 設定後再試一次')
+        pushToast(t('轉寄未寄出'), 'error', t('郵件未實際寄出，請檢查 SMTP 設定後再試一次'))
         return
       }
-      pushToast('已轉寄原始郵件', 'success')
+      pushToast(t('已轉寄原始郵件'), 'success')
       forwardTarget = null
     } catch (err) {
-      pushToast((err as Error).message || '轉寄原文失敗', 'error')
+      pushToast((err as Error).message || t('轉寄原文失敗'), 'error')
     } finally {
       forwardBusy = false
     }
@@ -616,14 +621,14 @@
       const result = await api.rsvp(email.id, response)
       if (result.delivered === false) {
         // Not actually sent: do not mark the invite as answered.
-        pushToast('回覆未寄出', 'error', '邀請回覆未實際寄出，請檢查 SMTP 設定後再試一次')
+        pushToast(t('回覆未寄出'), 'error', t('邀請回覆未實際寄出，請檢查 SMTP 設定後再試一次'))
         return
       }
       rsvpLocal = { ...rsvpLocal, [email.id]: response }
-      const label = response === 'accepted' ? '接受' : response === 'tentative' ? '暫定' : '拒絕'
-      pushToast(`已回覆${label}邀請`, 'success')
+      const label = response === 'accepted' ? t('接受') : response === 'tentative' ? t('暫定') : t('拒絕')
+      pushToast(t('已回覆{label}邀請', { label }), 'success')
     } catch (err) {
-      pushToast((err as Error).message || '回覆邀請失敗', 'error')
+      pushToast((err as Error).message || t('回覆邀請失敗'), 'error')
     } finally {
       rsvpBusyId = null
     }
@@ -632,15 +637,15 @@
   function partstatLabel(partstat: string): string {
     switch (partstat.toUpperCase()) {
       case 'ACCEPTED':
-        return '已接受'
+        return t('已接受')
       case 'TENTATIVE':
-        return '暫定'
+        return t('暫定')
       case 'DECLINED':
-        return '已拒絕'
+        return t('已拒絕')
       case 'DELEGATED':
-        return '已委派'
+        return t('已委派')
       default:
-        return '未回覆'
+        return t('未回覆')
     }
   }
 
@@ -675,7 +680,7 @@
         result,
         domain: entry.domain ?? '',
         tone,
-        title: `${label} ${result}${entry.domain ? `（${entry.domain}）` : ''} — 伺服器驗證結果`
+        title: entry.domain ? t('{label} {result}（{domain}） — 伺服器驗證結果', { label, result, domain: entry.domain }) : t('{label} {result} — 伺服器驗證結果', { label, result })
       })
     }
     push('DKIM', auth.dkim)
@@ -684,10 +689,10 @@
     if (badges.length === 0 && auth.dkimSigned) {
       badges.push({
         label: 'DKIM',
-        result: '已簽章（未驗證）',
+        result: t('已簽章（未驗證）'),
         domain: auth.dkimDomain ?? '',
         tone: 'none',
-        title: `這封信帶有 DKIM 簽章${auth.dkimDomain ? `（${auth.dkimDomain}）` : ''}，但伺服器沒有提供驗證結果，不代表通過`
+        title: auth.dkimDomain ? t('這封信帶有 DKIM 簽章（{domain}），但伺服器沒有提供驗證結果，不代表通過', { domain: auth.dkimDomain }) : t('這封信帶有 DKIM 簽章，但伺服器沒有提供驗證結果，不代表通過')
       })
     }
     return badges
@@ -859,38 +864,38 @@
       {#if summary}
         {#each summary.labels as lid (lid)}
           {@const lm = labelMeta(lid)}
-          <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={`標籤：${lm.name}`}>
+          <span class="subject-label" style={`--tag-color:${safeLabelColor(lm.color)}`} title={t('標籤：{name}', { name: lm.name })}>
             <span class="subject-label-dot" style:background={safeLabelColor(lm.color)}></span>
             {lm.name}
             <button
               type="button"
               class="subject-label-remove"
               disabled={busy}
-              title={`移除標籤「${lm.name}」`}
-              aria-label={`移除標籤「${lm.name}」`}
+              title={t('移除標籤「{name}」', { name: lm.name })}
+              aria-label={t('移除標籤「{name}」', { name: lm.name })}
               onclick={() => summary && onRemoveLabel(summary, lm.id)}
             >
               <X size={10} strokeWidth={2.8} />
             </button>
           </span>
         {/each}
-        {#if summary.draft}<span class="subject-chip draft">草稿</span>{/if}
-        {#if summary.important}<span class="subject-chip important">重要</span>{/if}
+        {#if summary.draft}<span class="subject-chip draft">{t('草稿')}</span>{/if}
+        {#if summary.important}<span class="subject-chip important">{t('重要')}</span>{/if}
       {/if}
       {#if messages.length > 1}
-        <span class="subject-chip thread-count" title={`共 ${messages.length} 封郵件`}>{messages.length} 封</span>
+        <span class="subject-chip thread-count" title={t('共 {n} 封郵件', { n: messages.length })}>{t('{n} 封', { n: messages.length })}</span>
       {/if}
-      <div class="reader-view-toggle" role="tablist" aria-label="閱讀顯示方式">
+      <div class="reader-view-toggle" role="tablist" aria-label={t('閱讀顯示方式')}>
         <button
           type="button"
           role="tab"
           data-display-mode="html"
           aria-selected={displayMode === 'html'}
-          aria-label="HTML 內文"
+          aria-label={t('HTML 內文')}
           tabindex={displayMode === 'html' ? 0 : -1}
           class:active={displayMode === 'html'}
           disabled={!viewToggleMsg}
-          title={viewToggleMsg ? '以原始 HTML 顯示內文' : '這封信沒有 HTML 內文，只能以 Markdown 顯示'}
+          title={viewToggleMsg ? t('以原始 HTML 顯示內文') : t('這封信沒有 HTML 內文，只能以 Markdown 顯示')}
           onclick={() => setDisplayMode('html')}
           onkeydown={displayToggleKeydown}
         >HTML</button>
@@ -899,10 +904,10 @@
           role="tab"
           data-display-mode="markdown"
           aria-selected={displayMode === 'markdown'}
-          aria-label="Markdown 內文"
+          aria-label={t('Markdown 內文')}
           tabindex={displayMode === 'markdown' ? 0 : -1}
           class:active={displayMode === 'markdown'}
-          title="以 Markdown 顯示內文（渲染後）"
+          title={t('以 Markdown 顯示內文（渲染後）')}
           onclick={() => setDisplayMode('markdown')}
           onkeydown={displayToggleKeydown}
         >Markdown</button>
@@ -911,34 +916,34 @@
           role="tab"
           data-display-mode="raw"
           aria-selected={displayMode === 'raw'}
-          aria-label="Markdown 原始檔"
+          aria-label={t('Markdown 原始檔')}
           tabindex={displayMode === 'raw' ? 0 : -1}
           class:active={displayMode === 'raw'}
           title={messages.length > 1
-            ? '查看磁碟上最新一封的 Markdown 原始檔（.md，含 YAML front matter）'
-            : '查看磁碟上的 Markdown 原始檔（.md，含 YAML front matter）'}
+            ? t('查看磁碟上最新一封的 Markdown 原始檔（.md，含 YAML front matter）')
+            : t('查看磁碟上的 Markdown 原始檔（.md，含 YAML front matter）')}
           onclick={() => setDisplayMode('raw')}
           onkeydown={displayToggleKeydown}
-        ><span class="md-tab-mark">.md</span>原始檔</button>
+        ><span class="md-tab-mark">.md</span>{t('原始檔')}</button>
       </div>
     </header>
 
     {#if showSearch && bodyTerms.length > 0}
-        <div class="search-hit-bar" role="status" aria-label="搜尋命中導覽">
+        <div class="search-hit-bar" role="status" aria-label={t('搜尋命中導覽')}>
         <Search size={14} strokeWidth={2.2} />
         {#if hitTotal > 0}
           <span class="search-hit-count">
-            內文命中 {hitTotal} 處 · 第 {currentHit + 1} / {hitTotal} 處
+            {t('內文命中 {total} 處 · 第 {current} / {total} 處', { total: hitTotal, current: currentHit + 1 })}
           </span>
         {:else}
-          <span class="search-hit-count">內文無命中（可能命中主旨、寄件人或附件名稱）</span>
+          <span class="search-hit-count">{t('內文無命中（可能命中主旨、寄件人或附件名稱）')}</span>
         {/if}
         {#if summary?.searchMatchCounts && summary.searchMatchCounts.total > 0}
           <span
             class="search-hit-breakdown"
-            title="搜尋結果列表的命中分計（符合搜尋的郵件）"
+            title={t('搜尋結果列表的命中分計（符合搜尋的郵件）')}
           >
-            {[summary.searchMatchCounts.subject > 0 ? `主旨 ${summary.searchMatchCounts.subject}` : '', summary.searchMatchCounts.sender > 0 ? `寄件人 ${summary.searchMatchCounts.sender}` : '', summary.searchMatchCounts.body > 0 ? `內文 ${summary.searchMatchCounts.body}` : ''].filter(Boolean).join(' · ')}
+            {[summary.searchMatchCounts.subject > 0 ? t('主旨 {n}', { n: summary.searchMatchCounts.subject }) : '', summary.searchMatchCounts.sender > 0 ? t('寄件人 {n}', { n: summary.searchMatchCounts.sender }) : '', summary.searchMatchCounts.body > 0 ? t('內文 {n}', { n: summary.searchMatchCounts.body }) : ''].filter(Boolean).join(' · ')}
           </span>
         {/if}
         <span class="search-hit-nav">
@@ -946,20 +951,20 @@
             type="button"
             disabled={hitTotal === 0}
             onclick={() => goHit(-1)}
-            title="上一處命中"
-            aria-label="上一處命中"
+            title={t('上一處命中')}
+            aria-label={t('上一處命中')}
           >
             <ChevronUp size={15} />
-            上一處
+            {t('上一處')}
           </button>
           <button
             type="button"
             disabled={hitTotal === 0}
             onclick={() => goHit(1)}
-            title="下一處命中"
-            aria-label="下一處命中"
+            title={t('下一處命中')}
+            aria-label={t('下一處命中')}
           >
-            下一處
+            {t('下一處')}
             <ChevronDown size={15} />
           </button>
         </span>
@@ -968,31 +973,31 @@
   </div>
 {/snippet}
 
-<section class="reader" aria-label="閱讀窗格">
+<section class="reader" aria-label={t('閱讀窗格')}>
   <!-- Folder context only: reply/reply-all/forward and archive/delete/
        junk/read/star/important/move/labels live once in the top
        CommandBar; only original-mail actions stay on each card. -->
   <div class="reader-bar">
-    <button type="button" class="icon-btn reader-back" onclick={onBack} title="回到郵件列表（Esc）" aria-label="回到郵件列表">
+    <button type="button" class="icon-btn reader-back" onclick={onBack} title={t('回到郵件列表（Esc）')} aria-label={t('回到郵件列表')}>
       <ChevronLeft size={19} />
     </button>
     <div class="reader-crumb">
       <span class="crumb-folder" title={folderLabel(latestFolder)}>{folderLabel(latestFolder)}</span>
       {#if displayModeState.mode === 'single' && summary}
         <span class="crumb-sep">/</span>
-        <span class="crumb-thread">單封郵件</span>
+        <span class="crumb-thread">{t('單封郵件')}</span>
       {:else if messages.length > 1}
         <span class="crumb-sep">/</span>
-        <span class="crumb-thread">{messages.length} 封對話</span>
+        <span class="crumb-thread">{t('{n} 封對話', { n: messages.length })}</span>
       {:else if summary}
         <span class="crumb-sep">/</span>
-        <span class="crumb-thread">對話</span>
+        <span class="crumb-thread">{t('對話')}</span>
       {/if}
     </div>
   </div>
 
   {#if loading && !thread}
-    <div class="reader-skeleton" role="status" aria-label="正在載入郵件" aria-busy="true">
+    <div class="reader-skeleton" role="status" aria-label={t('正在載入郵件')} aria-busy="true">
       <div class="skeleton skeleton-eyebrow"></div>
       <div class="skeleton skeleton-title"></div>
       <div class="skeleton skeleton-title short"></div>
@@ -1032,21 +1037,21 @@
         <span class="stage-chip chip-md">.md</span>
         <span class="stage-chip chip-office">OnlyOffice</span>
       </div>
-      <h2>選一封郵件，<br />讓閱讀成為享受。</h2>
+      <h2>{t('選一封郵件，')}<br />{t('讓閱讀成為享受。')}</h2>
       <p>
-        在左側挑選{displayModeState.mode === 'single' ? '郵件' : '對話'}開始閱讀。信件會以 Markdown 儲存在你的硬碟，插圖只在你看到時才載入，Office 附件可直接用 OnlyOffice 開啟。
+        {displayModeState.mode === 'single' ? t('在左側挑選郵件開始閱讀。信件會以 Markdown 儲存在你的硬碟，插圖只在你看到時才載入，Office 附件可直接用 OnlyOffice 開啟。') : t('在左側挑選對話開始閱讀。信件會以 Markdown 儲存在你的硬碟，插圖只在你看到時才載入，Office 附件可直接用 OnlyOffice 開啟。')}
       </p>
       <div class="empty-cta">
         <button type="button" class="btn btn-primary" onclick={onCompose}>
           <Pencil size={15} />
-          撰寫新郵件
+          {t('撰寫新郵件')}
         </button>
       </div>
-      <div class="shortcut-sheet" aria-label="鍵盤快捷鍵">
+      <div class="shortcut-sheet" aria-label={t('鍵盤快捷鍵')}>
         {#each KEYBOARD_HINTS.slice(0, 6) as hint (hint.keys)}
           <div class="shortcut-row">
             <span class="kbd">{hint.keys}</span>
-            <span>{hint.label}</span>
+            <span>{t(hint.label)}</span>
           </div>
         {/each}
       </div>
@@ -1062,16 +1067,16 @@
               <span class="raw-path">{rawPath(latest)}</span>
             </div>
             <div class="raw-head-actions">
-              <button type="button" class="raw-mini-btn" onclick={reloadMarkdown} title="從磁碟重新載入" aria-label="從磁碟重新載入">
+              <button type="button" class="raw-mini-btn" onclick={reloadMarkdown} title={t('從磁碟重新載入')} aria-label={t('從磁碟重新載入')}>
                 <RotateCw size={13} class={markdownLoading ? 'spinning' : ''} />
               </button>
               <button type="button" class="raw-copy-btn" onclick={copyRaw} disabled={!markdownText}>
                 {#if copiedRaw}
                   <Check size={13} strokeWidth={2.6} />
-                  已複製
+                  {t('已複製')}
                 {:else}
                   <Copy size={13} />
-                  複製
+                  {t('複製')}
                 {/if}
               </button>
             </div>
@@ -1086,14 +1091,14 @@
           {:else if markdownError}
             <div class="raw-error">
               <p>{markdownError}</p>
-              <button type="button" class="btn btn-soft" onclick={reloadMarkdown}>重試</button>
+              <button type="button" class="btn btn-soft" onclick={reloadMarkdown}>{t('重試')}</button>
             </div>
           {:else}
             <pre class="raw-pre"><code>{markdownText}</code></pre>
           {/if}
         </div>
         <p class="raw-note">
-          這是你硬碟裡的原始 Markdown 檔。YAML front matter 記錄寄件人、日期、標籤、封面與附件；用任何編輯器或 Git 都能直接閱讀與備份。
+          {t('這是你硬碟裡的原始 Markdown 檔。YAML front matter 記錄寄件人、日期、標籤、封面與附件；用任何編輯器或 Git 都能直接閱讀與備份。')}
         </p>
       </div>
     </div>
@@ -1110,12 +1115,12 @@
               class:open={showOlder}
               onclick={() => (showOlder = !showOlder)}
               aria-expanded={showOlder}
-              aria-label={showOlder ? `收合較早的 ${olderMessages.length} 封郵件` : `展開較早的 ${olderMessages.length} 封郵件`}
+              aria-label={showOlder ? t('收合較早的 {n} 封郵件', { n: olderMessages.length }) : t('展開較早的 {n} 封郵件', { n: olderMessages.length })}
             >
               <span class="older-stack" aria-hidden="true"><span></span><span></span><span></span></span>
-              <span class="older-label">較早 {olderMessages.length} 封</span>
+              <span class="older-label">{t('較早 {n} 封', { n: olderMessages.length })}</span>
               <span class="older-range truncate">{olderRange}</span>
-              {#if olderUnread > 0}<span class="older-unread">{olderUnread} 未讀</span>{/if}
+              {#if olderUnread > 0}<span class="older-unread">{t('{n} 未讀', { n: olderUnread })}</span>{/if}
               {#if olderAttachments > 0}
                 <span class="collapsed-att"><Paperclip size={11} /> {olderAttachments}</span>
               {/if}
@@ -1136,61 +1141,61 @@
                   <div class="msg-from">
                     <div class="msg-from-line">
                       <span class="msg-sender" title={contactLabel(msg.from)}>{#each highlightParts(isMe(msg.from.email) ? accountName : contactName(msg.from), searchQuery, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
-                      {#if isMe(msg.from.email)}<span class="you-chip">你</span>{/if}
-                      {#if !msg.read}<span class="unread-pill">未讀</span>{/if}
-                      {#if msg.folder === 'drafts'}<span class="draft-pill">草稿</span>{/if}
-                      <span class="msg-to truncate" title={`寄給 ${msg.to.map(contactLabel).join('、')}${msg.cc.length > 0 ? ` · 副本 ${msg.cc.map(contactLabel).join('、')}` : ''}`}>寄給 {joinedRecipients(msg.to)}{#if msg.cc.length > 0} · 副本 {joinedRecipients(msg.cc)}{/if}</span>
+                      {#if isMe(msg.from.email)}<span class="you-chip">{t('你')}</span>{/if}
+                      {#if !msg.read}<span class="unread-pill">{t('未讀')}</span>{/if}
+                      {#if msg.folder === 'drafts'}<span class="draft-pill">{t('草稿')}</span>{/if}
+                      <span class="msg-to truncate" title={t('寄給 {names}', { names: msg.to.map(contactLabel).join(listSep()) }) + (msg.cc.length > 0 ? t(' · 副本 {names}', { names: msg.cc.map(contactLabel).join(listSep()) }) : '')}>{t('寄給 {names}', { names: joinedRecipients(msg.to) })}{#if msg.cc.length > 0}{t(' · 副本 {names}', { names: joinedRecipients(msg.cc) })}{/if}</span>
                       <button
                         type="button"
                         class="details-toggle"
                         onclick={() => toggleDetails(msg.id)}
                         aria-expanded={detailsOpen}
-                        title={detailsOpen ? '收起寄件詳情（含 DKIM/SPF/DMARC 驗證）' : '查看寄件詳情（含 DKIM/SPF/DMARC 驗證）'}
-                        aria-label={detailsOpen ? '收起寄件詳情' : '查看寄件詳情'}
+                        title={detailsOpen ? t('收起寄件詳情（含 DKIM/SPF/DMARC 驗證）') : t('查看寄件詳情（含 DKIM/SPF/DMARC 驗證）')}
+                        aria-label={detailsOpen ? t('收起寄件詳情') : t('查看寄件詳情')}
                       >
-                        {detailsOpen ? '收起' : '詳情'}
+                        {detailsOpen ? t('收起') : t('詳情')}
                         {#if detailsOpen}<ChevronUp size={12} />{:else}<ChevronDown size={12} />{/if}
                       </button>
                     </div>
                     {#if detailsOpen}
                       <dl class="msg-details">
-                        <div><dt>主旨</dt><dd>{msg.subject || '（無主旨）'}</dd></div>
-                        <div><dt>寄件人</dt><dd>{contactLabel(msg.from)}</dd></div>
-                        <div><dt>收件人</dt><dd>{msg.to.map(contactLabel).join('、') || '（無）'}</dd></div>
-                        {#if msg.cc.length > 0}<div><dt>副本</dt><dd>{msg.cc.map(contactLabel).join('、')}</dd></div>{/if}
-                        {#if msg.bcc.length > 0}<div><dt>密件副本</dt><dd>{msg.bcc.map(contactLabel).join('、')}</dd></div>{/if}
-                        <div><dt>日期</dt><dd>{formatFullDate(msg.date)}{#if msg.dateSuspect}<span class="date-suspect">（寄件者日期異常，已改用伺服器接收時間）</span>{/if}</dd></div>
+                        <div><dt>{t('主旨')}</dt><dd>{msg.subject || t('（無主旨）')}</dd></div>
+                        <div><dt>{t('寄件人')}</dt><dd>{contactLabel(msg.from)}</dd></div>
+                        <div><dt>{t('收件人')}</dt><dd>{msg.to.map(contactLabel).join(listSep()) || t('（無）')}</dd></div>
+                        {#if msg.cc.length > 0}<div><dt>{t('副本')}</dt><dd>{msg.cc.map(contactLabel).join(listSep())}</dd></div>{/if}
+                        {#if msg.bcc.length > 0}<div><dt>{t('密件副本')}</dt><dd>{msg.bcc.map(contactLabel).join(listSep())}</dd></div>{/if}
+                        <div><dt>{t('日期')}</dt><dd>{formatFullDate(msg.date)}{#if msg.dateSuspect}<span class="date-suspect">{t('（寄件者日期異常，已改用伺服器接收時間）')}</span>{/if}</dd></div>
                         {#if !msg.auth}
-                          <div><dt>驗證</dt><dd>無驗證資料（伺服器未提供 Authentication-Results）</dd></div>
+                          <div><dt>{t('驗證')}</dt><dd>{t('無驗證資料（伺服器未提供 Authentication-Results）')}</dd></div>
                         {/if}
                         {#if msg.auth}
                           <div>
-                            <dt>驗證</dt>
+                            <dt>{t('驗證')}</dt>
                             <dd>
                               {#each authBadges(msg.auth) as badge (badge.label)}
                                 <span class="auth-badge {badge.tone}" title={badge.title}>{badge.label} {badge.result}{badge.domain ? ` · ${badge.domain}` : ''}</span>
                               {/each}
-                              {#if authBadges(msg.auth).length === 0}<span>無驗證資料</span>{/if}
+                              {#if authBadges(msg.auth).length === 0}<span>{t('無驗證資料')}</span>{/if}
                               {#if msg.auth.raw}<span class="auth-raw">{msg.auth.raw}</span>{/if}
                             </dd>
                           </div>
                         {/if}
-                        <div><dt>檔案</dt><dd class="mono">{rawPath(msg)}</dd></div>
+                        <div><dt>{t('檔案')}</dt><dd class="mono">{rawPath(msg)}</dd></div>
                       </dl>
                     {/if}
                   </div>
                   <div class="msg-head-right">
                     <span class="msg-date" title={formatFullDate(msg.date)}>{formatShortDate(msg.date)}</span>
                     {#if msg.folder !== 'drafts'}
-                      <div class="msg-actions" role="group" aria-label="原始郵件動作">
+                      <div class="msg-actions" role="group" aria-label={t('原始郵件動作')}>
                         {#if hasOriginal(msg)}
                           <button
                             type="button"
                             class="msg-action-btn"
                             onclick={() => downloadOriginal(msg)}
                             disabled={emlBusyId === msg.id}
-                            title={emlBusyId === msg.id ? '正在從郵件伺服器抓取原文…' : '下載原文（從郵件伺服器重抓 .eml）'}
-                            aria-label={`下載原文「${msg.subject}」`}
+                            title={emlBusyId === msg.id ? t('正在從郵件伺服器抓取原文…') : t('下載原文（從郵件伺服器重抓 .eml）')}
+                            aria-label={t('下載原文「{subject}」', { subject: msg.subject })}
                           >
                             <Download size={15} strokeWidth={2.1} />
                           </button>
@@ -1198,8 +1203,8 @@
                             type="button"
                             class="msg-action-btn"
                             onclick={() => openForwardOriginal(msg)}
-                            title="轉寄原文（把原始郵件以 .eml 附件轉寄）"
-                            aria-label={`轉寄原文「${msg.subject}」`}
+                            title={t('轉寄原文（把原始郵件以 .eml 附件轉寄）')}
+                            aria-label={t('轉寄原文「{subject}」', { subject: msg.subject })}
                           >
                             <Send size={15} strokeWidth={2.1} />
                           </button>
@@ -1208,9 +1213,9 @@
                             type="button"
                             class="msg-action-btn is-disabled"
                             aria-disabled="true"
-                            title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
-                            aria-label="下載原文（無原始郵件）"
-                            onclick={() => pushToast('沒有可重抓的原始郵件', 'info', '這封信不是從郵件伺服器同步的，原文不在伺服器上')}
+                            title={t('這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件')}
+                            aria-label={t('下載原文（無原始郵件）')}
+                            onclick={() => pushToast(t('沒有可重抓的原始郵件'), 'info', t('這封信不是從郵件伺服器同步的，原文不在伺服器上'))}
                           >
                             <Download size={15} strokeWidth={2.1} />
                           </button>
@@ -1218,9 +1223,9 @@
                             type="button"
                             class="msg-action-btn is-disabled"
                             aria-disabled="true"
-                            title="這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件"
-                            aria-label="轉寄原文（無原始郵件）"
-                            onclick={() => pushToast('沒有可重抓的原始郵件', 'info', '這封信不是從郵件伺服器同步的，原文不在伺服器上')}
+                            title={t('這封信不是從郵件伺服器同步的，沒有可重抓的原始郵件')}
+                            aria-label={t('轉寄原文（無原始郵件）')}
+                            onclick={() => pushToast(t('沒有可重抓的原始郵件'), 'info', t('這封信不是從郵件伺服器同步的，原文不在伺服器上'))}
                           >
                             <Send size={15} strokeWidth={2.1} />
                           </button>
@@ -1232,8 +1237,8 @@
                         type="button"
                         class="msg-action-btn"
                         onclick={() => toggleExpanded(msg.id)}
-                        title="收合這封郵件"
-                        aria-label="收合這封郵件"
+                        title={t('收合這封郵件')}
+                        aria-label={t('收合這封郵件')}
                       >
                         <ChevronUp size={15} />
                       </button>
@@ -1244,7 +1249,7 @@
                   {#if visibleAtts(msg).length > 0}
                     {@const atts = visibleAtts(msg)}
                     {@const attExpanded = expandedAttIds.has(msg.id)}
-                    <div class="attachments" role="group" aria-label={`附件（${atts.length}）`}>
+                    <div class="attachments" role="group" aria-label={t('附件（{n}）', { n: atts.length })}>
                       {#each collapsedAttachments(atts, attExpanded) as att (att.id)}
                         <AttachmentCard
                           attachment={att}
@@ -1262,7 +1267,7 @@
                           aria-expanded={attExpanded}
                           onclick={() => toggleAttExpanded(msg.id)}
                         >
-                          {attExpanded ? '收合附件' : `顯示全部 ${atts.length} 個附件`}
+                          {attExpanded ? t('收合附件') : t('顯示全部 {n} 個附件', { n: atts.length })}
                         </button>
                       {/if}
                       {#if atts.length > 1}
@@ -1271,10 +1276,10 @@
                           class="att-more-btn"
                           disabled={zipBusyId === msg.id}
                           onclick={() => void downloadAllAttachments(msg)}
-                          title="把這封信的附件打包成 ZIP 下載"
+                          title={t('把這封信的附件打包成 ZIP 下載')}
                         >
                           <Download size={13} />
-                          {zipBusyId === msg.id ? '打包中…' : `全部下載（${atts.length}）`}
+                          {zipBusyId === msg.id ? t('打包中…') : t('全部下載（{n}）', { n: atts.length })}
                         </button>
                       {/if}
                     </div>
@@ -1284,12 +1289,12 @@
                   {#if msg.folder === 'drafts'}
                     <div class="draft-banner">
                       <div>
-                        <strong>這是一封草稿</strong>
-                        <span>尚未寄出，內容已即時存成 Markdown。</span>
+                        <strong>{t('這是一封草稿')}</strong>
+                        <span>{t('尚未寄出，內容已即時存成 Markdown。')}</span>
                       </div>
                       <button type="button" class="btn btn-ember" onclick={() => onEditDraft(msg)}>
                         <Pencil size={14} />
-                        繼續編輯
+                        {t('繼續編輯')}
                       </button>
                     </div>
                   {/if}
@@ -1297,35 +1302,35 @@
                   {#if msg.remoteDeleted}
                     <div class="remote-deleted-note" role="note">
                       <ShieldAlert size={15} />
-                      <span>這封信已不在伺服器的任何同步資料夾中（可能被其他裝置刪除）。本機副本保留，原始郵件無法再從伺服器重抓。</span>
+                      <span>{t('這封信已不在伺服器的任何同步資料夾中（可能被其他裝置刪除）。本機副本保留，原始郵件無法再從伺服器重抓。')}</span>
                     </div>
                   {/if}
 
                   {#if authHasFail(msg.auth)}
                     <div class="auth-warning" role="alert">
                       <ShieldAlert size={15} />
-                      <span>這封信的 DKIM/SPF/DMARC 驗證有項目失敗，寄件人可能被偽造，請勿輕信內容中的連結與附件。</span>
+                      <span>{t('這封信的 DKIM/SPF/DMARC 驗證有項目失敗，寄件人可能被偽造，請勿輕信內容中的連結與附件。')}</span>
                     </div>
                   {/if}
 
                   {#if msg.calendar}
                     {@const inv = msg.calendar}
-                    <section class="invite-card" class:cancelled={inv.status.toUpperCase() === 'CANCELLED' || inv.method.toUpperCase() === 'CANCEL'} class:superseded={inv.superseded} aria-label="行事曆邀請">
+                    <section class="invite-card" class:cancelled={inv.status.toUpperCase() === 'CANCELLED' || inv.method.toUpperCase() === 'CANCEL'} class:superseded={inv.superseded} aria-label={t('行事曆邀請')}>
                       <div class="invite-head">
                         <span class="invite-icon"><CalendarDays size={18} /></span>
                         <div class="invite-title-block">
                           <strong>{inv.summary || msg.subject}</strong>
                           <span class="invite-method">
                             {#if inv.method.toUpperCase() === 'CANCEL' || inv.status.toUpperCase() === 'CANCELLED'}
-                              活動已取消
+                              {t('活動已取消')}
                             {:else if inv.method.toUpperCase() === 'REPLY'}
-                              邀請回覆
+                              {t('邀請回覆')}
                             {:else if inv.superseded}
-                              已被更新版邀請取代
+                              {t('已被更新版邀請取代')}
                             {:else}
-                              行事曆邀請
+                              {t('行事曆邀請')}
                             {/if}
-                            {#if inv.sequence > 0} · 第 {inv.sequence} 版{/if}
+                            {#if inv.sequence > 0}{t(' · 第 {n} 版', { n: inv.sequence })}{/if}
                           </span>
                         </div>
                         {#if inviteRsvp(msg)}
@@ -1333,16 +1338,16 @@
                         {/if}
                       </div>
                       <dl class="invite-meta">
-                        <div><dt><Clock size={13} /> 時間</dt><dd>{formatInviteWhen(inv)}{#if inv.rrule}<span class="invite-rrule">重複：{inv.rrule}</span>{/if}</dd></div>
-                        {#if inv.location}<div><dt><MapPin size={13} /> 地點</dt><dd>{inv.location}</dd></div>{/if}
-                        {#if inv.organizer}<div><dt><Users size={13} /> 組織者</dt><dd>{contactLabel(inv.organizer)}</dd></div>{/if}
+                        <div><dt><Clock size={13} /> {t('時間')}</dt><dd>{formatInviteWhen(inv)}{#if inv.rrule}<span class="invite-rrule">{t('重複：{rrule}', { rrule: inv.rrule })}</span>{/if}</dd></div>
+                        {#if inv.location}<div><dt><MapPin size={13} /> {t('地點')}</dt><dd>{inv.location}</dd></div>{/if}
+                        {#if inv.organizer}<div><dt><Users size={13} /> {t('組織者')}</dt><dd>{contactLabel(inv.organizer)}</dd></div>{/if}
                         {#if inv.attendees.length > 0}
                           <div>
-                            <dt><Users size={13} /> 參與者</dt>
+                            <dt><Users size={13} /> {t('參與者')}</dt>
                             <dd class="invite-attendees">
                               {#each inv.attendees as att (att.email)}
                                 <span class="invite-attendee">
-                                  {att.name || att.email}{#if isMe(att.email)}（你）{/if}
+                                  {att.name || att.email}{#if isMe(att.email)}{t('（你）')}{/if}
                                   <em>{partstatLabel(attendeePartstat(msg, att.email, att.partstat))}</em>
                                 </span>
                               {/each}
@@ -1353,15 +1358,15 @@
                       {#if canRsvp(msg)}
                         <div class="invite-actions">
                           <button type="button" class="invite-btn accept" class:active={inviteRsvp(msg) === 'accepted'} aria-pressed={inviteRsvp(msg) === 'accepted'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'accepted')}>
-                            <Check size={14} /> 接受
+                            <Check size={14} /> {t('接受')}
                           </button>
                           <button type="button" class="invite-btn" class:active={inviteRsvp(msg) === 'tentative'} aria-pressed={inviteRsvp(msg) === 'tentative'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'tentative')}>
-                            <Clock size={14} /> 暫定
+                            <Clock size={14} /> {t('暫定')}
                           </button>
                           <button type="button" class="invite-btn decline" class:active={inviteRsvp(msg) === 'declined'} aria-pressed={inviteRsvp(msg) === 'declined'} disabled={rsvpBusyId !== null} onclick={() => submitRsvp(msg, 'declined')}>
-                            <X size={14} /> 拒絕
+                            <X size={14} /> {t('拒絕')}
                           </button>
-                          {#if rsvpBusyId === msg.id}<span class="invite-busy" role="status">寄送回覆中…</span>{/if}
+                          {#if rsvpBusyId === msg.id}<span class="invite-busy" role="status">{t('寄送回覆中…')}</span>{/if}
                         </div>
                       {/if}
                     </section>
@@ -1370,34 +1375,34 @@
                   {#if remoteCountFor(msg) > 0 && !remoteDecision(msg).load}
                     <div class="remote-img-banner" role="status">
                       <span>
-                        已封鎖 {remoteCountFor(msg)} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。
-                        {#if remoteDecision(msg).reason === 'junk'}垃圾郵件中的圖片不會自動載入。{/if}
-                        {#if remoteDecision(msg).reason === 'auth-fail'}此信寄件人驗證（DKIM/SPF/DMARC）有失敗紀錄，安全寄件人自動載入已停用，請確認寄件人真偽。{/if}
+                        {t('已封鎖 {n} 張遠端圖片，避免寄件人追蹤你是否開啟郵件。', { n: remoteCountFor(msg) })}
+                        {#if remoteDecision(msg).reason === 'junk'}{t('垃圾郵件中的圖片不會自動載入。')}{/if}
+                        {#if remoteDecision(msg).reason === 'auth-fail'}{t('此信寄件人驗證（DKIM/SPF/DMARC）有失敗紀錄，安全寄件人自動載入已停用，請確認寄件人真偽。')}{/if}
                       </span>
-                      <button type="button" onclick={() => showRemoteOnce(msg)}>顯示圖片</button>
+                      <button type="button" onclick={() => showRemoteOnce(msg)}>{t('顯示圖片')}</button>
                       {#if msg.folder !== 'junk'}
                         <button
                           type="button"
                           disabled={trustingSenderId === msg.id}
                           onclick={() => void trustSenderImages(msg)}
-                        >一律顯示此寄件人的圖片</button>
+                        >{t('一律顯示此寄件人的圖片')}</button>
                       {/if}
                     </div>
                   {/if}
                   {#if readerView === 'html' && canShowHtml(msg)}
                     {#if htmlLoadingId === msg.id && !htmlById[msg.id]}
-                      <p class="html-view-note" role="status">正在取得原始 HTML…先顯示 Markdown 版（舊信會從伺服器重抓補齊）</p>
+                      <p class="html-view-note" role="status">{t('正在取得原始 HTML…先顯示 Markdown 版（舊信會從伺服器重抓補齊）')}</p>
                       <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} searchTerms={bodyTerms} />
                     {:else if htmlErrorById[msg.id]}
                       <p class="html-view-note" role="alert">
-                        原始 HTML 取得失敗，已改顯示 Markdown：{htmlErrorById[msg.id]}
-                        <button type="button" class="html-retry-btn" onclick={() => retryHtml(msg)}>重試</button>
+                        {t('原始 HTML 取得失敗，已改顯示 Markdown：{error}', { error: htmlErrorById[msg.id] })}
+                        <button type="button" class="html-retry-btn" onclick={() => retryHtml(msg)}>{t('重試')}</button>
                       </p>
                       <MarkdownView markdown={bodyOverrideById[msg.id] ?? msg.bodyMd} blockRemoteImages remoteImagesAllowed={remoteDecision(msg).load} onShowRemoteImages={() => showRemoteOnce(msg)} hideRemoteBanner resetKey={msg.id} searchTerms={bodyTerms} />
                     {:else if htmlById[msg.id]}
                       <iframe
                         class="html-view-frame"
-                        title="原始 HTML 郵件內容"
+                        title={t('原始 HTML 郵件內容')}
                         sandbox={bodyTerms.length > 0
                           ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox'
                           : 'allow-popups allow-popups-to-escape-sandbox'}
@@ -1414,10 +1419,10 @@
               </article>
             {:else}
               <article class="message-card collapsed" data-msg-id={msg.id}>
-                <button type="button" class="collapsed-head" onclick={() => expand(msg.id)} aria-expanded="false" title="展開這封郵件">
+                <button type="button" class="collapsed-head" onclick={() => expand(msg.id)} aria-expanded="false" title={t('展開這封郵件')}>
                   <Avatar name={isMe(msg.from.email) ? accountName : contactName(msg.from)} email={msg.from.email} size={26} />
                   <span class="collapsed-sender">{#each highlightParts(isMe(msg.from.email) ? accountName : contactName(msg.from), searchQuery, 'sender') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
-                  {#if !msg.read}<span class="unread-dot" title="未讀"></span>{/if}
+                  {#if !msg.read}<span class="unread-dot" title={t('未讀')}></span>{/if}
                   <span class="collapsed-snippet truncate">{#each highlightParts(previewText(msg.snippet || msg.bodyMd, 90), searchQuery, 'body') as part, i (i)}{#if part.hit}<mark class="hit">{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                   {#if visibleAtts(msg).length > 0}
                     <span class="collapsed-att"><Paperclip size={11} /> {visibleAtts(msg).length}</span>
@@ -1433,7 +1438,7 @@
 
         <footer class="reader-foot">
           <span class="foot-dot"></span>
-          {displayModeState.mode === 'single' ? '這封郵件已存成 Markdown 檔案' : '此對話的每一封郵件都已存成 Markdown 檔案'}（{rawPath(latest)}）
+          {displayModeState.mode === 'single' ? t('這封郵件已存成 Markdown 檔案') : t('此對話的每一封郵件都已存成 Markdown 檔案')}{t('（{path}）', { path: rawPath(latest) })}
         </footer>
       </div>
     </div>
@@ -1456,7 +1461,7 @@
         class="forward-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="轉寄原始郵件"
+        aria-label={t('轉寄原始郵件')}
         use:modalTrap={{ initialFocus: 'input:not([disabled])' }}
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => {
@@ -1474,27 +1479,27 @@
         }}
         tabindex="-1"
       >
-        <h3>轉寄原始郵件</h3>
-        <p class="forward-subject">「{forwardTarget.subject}」將以 .eml 附件寄出，原文從郵件伺服器重抓並驗證雜湊。</p>
+        <h3>{t('轉寄原始郵件')}</h3>
+        <p class="forward-subject">{t('「{subject}」將以 .eml 附件寄出，原文從郵件伺服器重抓並驗證雜湊。', { subject: forwardTarget.subject })}</p>
         <label>
-          <span>收件人</span>
-          <input type="text" bind:value={forwardTo} placeholder="name@example.com（多位以逗號分隔）" disabled={forwardBusy} autofocus />
+          <span>{t('收件人')}</span>
+          <input type="text" bind:value={forwardTo} placeholder={t('name@example.com（多位以逗號分隔）')} disabled={forwardBusy} autofocus />
         </label>
         <label>
-          <span>副本（選填）</span>
+          <span>{t('副本（選填）')}</span>
           <input type="text" bind:value={forwardCc} placeholder="cc@example.com" disabled={forwardBusy} />
         </label>
         <label>
-          <span>附註（選填）</span>
-          <textarea bind:value={forwardNote} rows="3" placeholder="給收件人的話…" disabled={forwardBusy}></textarea>
+          <span>{t('附註（選填）')}</span>
+          <textarea bind:value={forwardNote} rows="3" placeholder={t('給收件人的話…')} disabled={forwardBusy}></textarea>
         </label>
         <div class="forward-actions">
           <button type="button" class="btn btn-soft" onclick={() => (forwardTarget = null)} disabled={forwardBusy}>
-            取消
+            {t('取消')}
           </button>
           <button type="button" class="btn btn-primary" onclick={submitForwardOriginal} disabled={forwardBusy}>
             <Send size={14} />
-            {forwardBusy ? '寄送中…' : '轉寄原文'}
+            {forwardBusy ? t('寄送中…') : t('轉寄原文')}
           </button>
         </div>
       </div>
@@ -2585,7 +2590,7 @@
     gap: 9px 16px;
     margin-top: 28px;
     padding: 14px 18px;
-    max-width: 480px;
+    max-width: 600px;
     width: 100%;
     border-radius: 16px;
     background: rgba(var(--card-rgb), 0.66);
@@ -2596,6 +2601,8 @@
   .shortcut-row {
     display: flex;
     align-items: center;
+    min-width: 0;
+    overflow-wrap: anywhere;
     gap: 7px;
     font-size: 11px;
     font-weight: 600;

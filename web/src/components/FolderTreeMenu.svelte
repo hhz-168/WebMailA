@@ -5,6 +5,7 @@
   import { popover, computePopoverPosition, swallowNextClick } from '@/lib/popover'
   import { buildFolderMenuTree, flattenFolderMenu, folderPathsEqual, isInSubtree } from '@/lib/folderOps'
   import { isImeComposing } from '@/lib/ime'
+  import { t, translateServerError } from '@/lib/i18n.svelte'
 
   interface Props {
     folders: ImapFolderInfo[]
@@ -53,7 +54,18 @@
   const tree = $derived(buildFolderMenuTree(folders))
   const rows = $derived(flattenFolderMenu(tree, query))
 
-  const SPECIAL_LABELS: Record<string, string> = {
+  // Display labels resolve through t() so a language switch updates
+  // them; the zh-TW source labels stay as the comparison sentinel
+  // (a server path equal to the source label is not shown twice).
+  const SPECIAL_LABELS = $derived<Record<string, string>>({
+    inbox: t('收件匣'),
+    sent: t('已寄出'),
+    drafts: t('草稿'),
+    archive: t('封存'),
+    junk: t('垃圾郵件'),
+    trash: t('刪除的郵件')
+  })
+  const SPECIAL_SOURCE_LABELS: Record<string, string> = {
     inbox: '收件匣',
     sent: '已寄出',
     drafts: '草稿',
@@ -64,19 +76,19 @@
 
   function rowState(path: string, info: ImapFolderInfo | null): { disabled: boolean; note: string } {
     if (mode === 'move') {
-      if (!info) return { disabled: true, note: '上層資料夾' }
-      if (!info.selectable) return { disabled: true, note: '不可選取' }
+      if (!info) return { disabled: true, note: t('上層資料夾') }
+      if (!info.selectable) return { disabled: true, note: t('不可選取') }
       if (currentLocalId && info.localId === currentLocalId)
-        return { disabled: true, note: '目前所在' }
-      if (!info.selected) return { disabled: false, note: '未同步，搬移後自動加入' }
+        return { disabled: true, note: t('目前所在') }
+      if (!info.selected) return { disabled: false, note: t('未同步，搬移後自動加入') }
       return { disabled: false, note: '' }
     }
     // parent mode
     if (excludeSubtreePath && isInSubtree(path, excludeSubtreePath, delimiter))
-      return { disabled: true, note: '不能搬到自己底下' }
-    if (!info) return { disabled: true, note: '伺服器上不存在' }
+      return { disabled: true, note: t('不能搬到自己底下') }
+    if (!info) return { disabled: true, note: t('伺服器上不存在') }
     if (currentParentPath !== null && folderPathsEqual(path, currentParentPath, delimiter))
-      return { disabled: true, note: '目前位置' }
+      return { disabled: true, note: t('目前位置') }
     return { disabled: false, note: '' }
   }
 
@@ -156,8 +168,8 @@
       bind:this={searchEl}
       bind:value={query}
       type="text"
-      placeholder="搜尋資料夾…"
-      aria-label="搜尋資料夾"
+      placeholder={t('搜尋資料夾…')}
+      aria-label={t('搜尋資料夾')}
       onkeydown={(e) => {
         // Enter confirming an IME composition must not pick a folder.
         if (e.key === 'Enter' && !isImeComposing(e)) {
@@ -169,9 +181,9 @@
   </label>
   <div class="ftm-list scroll-area" role="menu">
     {#if loading}
-      <div class="ftm-empty">正在讀取伺服器資料夾…</div>
+      <div class="ftm-empty">{t('正在讀取伺服器資料夾…')}</div>
     {:else if error}
-      <div class="ftm-empty ftm-error">{error}</div>
+      <div class="ftm-empty ftm-error">{translateServerError(error)}</div>
     {:else}
       {#if allowRoot && !query.trim()}
         {@const rootCurrent = currentParentPath === null}
@@ -185,14 +197,15 @@
           }}
         >
           <FolderOpen size={15} class="ftm-icon" />
-          <span class="ftm-name">根目錄（最上層）</span>
-          {#if rootCurrent}<span class="ftm-note">目前位置</span>{/if}
+          <span class="ftm-name">{t('根目錄（最上層）')}</span>
+          {#if rootCurrent}<span class="ftm-note">{t('目前位置')}</span>{/if}
         </button>
       {/if}
       {#each rows as row (row.node.path)}
         {@const info = row.node.info}
         {@const state = rowState(row.node.path, info)}
         {@const specialLabel = info ? SPECIAL_LABELS[info.localId] : undefined}
+        {@const specialSourceLabel = info ? SPECIAL_SOURCE_LABELS[info.localId] : undefined}
         <button
           type="button"
           class="ftm-row"
@@ -200,7 +213,9 @@
           style:padding-left="{10 + row.node.depth * 16}px"
           role="menuitem"
           aria-disabled={state.disabled || undefined}
-          title={state.disabled && state.note ? `${row.node.path}（${state.note}）` : row.node.path}
+          title={state.disabled && state.note
+            ? t('{path}（{note}）', { path: row.node.path, note: state.note })
+            : row.node.path}
           onclick={() => {
             if (!state.disabled) onPick(row.node.path, info)
           }}
@@ -214,7 +229,7 @@
           {/if}
           <span class="ftm-name">
             {specialLabel ?? row.node.name}
-            {#if specialLabel && row.node.path !== specialLabel}
+            {#if specialLabel && row.node.path !== specialSourceLabel}
               <span class="ftm-path">{row.node.path}</span>
             {/if}
           </span>
@@ -225,12 +240,12 @@
         </button>
       {/each}
       {#if rows.length === 0}
-        <div class="ftm-empty">沒有符合的資料夾</div>
+        <div class="ftm-empty">{t('沒有符合的資料夾')}</div>
       {/if}
     {/if}
   </div>
   {#if mode === 'move'}
-    <div class="ftm-foot">搬到未同步的資料夾時，會自動加入同步清單</div>
+    <div class="ftm-foot">{t('搬到未同步的資料夾時，會自動加入同步清單')}</div>
   {/if}
 {/snippet}
 

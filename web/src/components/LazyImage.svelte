@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ImageOff } from '@lucide/svelte'
   import { trackImageLoaded } from '@/lib/stats.svelte'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     src: string
@@ -80,7 +81,7 @@
       onerror={() => (failed = true)}
     />
   {:else if failed}
-    <div class="lazy-fallback" aria-label="圖片載入失敗">
+    <div class="lazy-fallback" aria-label={t('圖片載入失敗')}>
       <ImageOff size={18} strokeWidth={1.75} />
     </div>
   {/if}

@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify'
+import { t } from './i18n.svelte'
 
 /**
  * Built-in read-only attachment preview support.
@@ -65,26 +66,28 @@ export function isPreviewableAttachment(name: string, kind?: string): boolean {
 export function previewModeLabel(mode: PreviewMode, name = ''): string {
   switch (mode) {
     case 'pdf':
-      return 'PDF 文件'
+      return t('PDF 文件')
     case 'docx':
-      return 'Word 文件'
+      return t('Word 文件')
     case 'sheet': {
       const ext = fileExtLower(name)
-      if (ext === 'csv' || ext === 'tsv') return `${ext.toUpperCase()} 表格`
-      return '試算表'
+      if (ext === 'csv' || ext === 'tsv') return t('{ext} 表格', { ext: ext.toUpperCase() })
+      return t('試算表')
     }
     case 'pptx':
-      return 'PowerPoint 簡報'
+      return t('PowerPoint 簡報')
     case 'markdown':
-      return 'Markdown 文件'
+      return t('Markdown 文件')
     case 'json':
-      return 'JSON 資料'
+      return t('JSON 資料')
     case 'image':
-      return '圖片'
-    case 'text':
-      return `${fileExtLower(name).toUpperCase() || '純文字'} 文字檔`
+      return t('圖片')
+    case 'text': {
+      const ext = fileExtLower(name).toUpperCase()
+      return ext ? t('{ext} 文字檔', { ext }) : t('純文字 文字檔')
+    }
     default:
-      return '檔案'
+      return t('檔案')
   }
 }
 

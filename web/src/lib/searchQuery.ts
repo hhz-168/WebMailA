@@ -8,17 +8,31 @@
  * not change what is sent.
  */
 
+import { t } from './i18n.svelte'
+
 const IS_VALUES = new Set(['unread', 'read', 'starred', 'important', '未讀', '已讀', '星號', '重要'])
 const HAS_VALUES = new Set(['attachment', '附件'])
 const CATEGORY_VALUES = new Set(['primary', 'updates', 'social', '主要', '通知', '社交'])
-const VALUE_OPERATORS: Record<string, string> = {
-  from: '寄件人',
-  to: '收件人',
-  subject: '主旨關鍵字',
-  label: '標籤名稱',
-  tag: '標籤名稱',
-  '標籤': '標籤名稱',
-  category: '分類（primary／updates／social）'
+// English operators (from:/to:/subject:/label:/tag:/category:) are the
+// grammar; 標籤: stays as a Chinese alias. Only the value description
+// shown in warnings is localized.
+function valueOperatorLabel(op: string): string | null {
+  switch (op) {
+    case 'from':
+      return t('寄件人（搜尋說明）')
+    case 'to':
+      return t('收件人（搜尋說明）')
+    case 'subject':
+      return t('主旨關鍵字')
+    case 'label':
+    case 'tag':
+    case '標籤':
+      return t('標籤名稱')
+    case 'category':
+      return t('分類（primary／updates／social）')
+    default:
+      return null
+  }
 }
 
 /** Same normalization as the backend: full-width → half-width, case fold. */
@@ -75,8 +89,10 @@ export function searchQueryWarnings(query: string): string[] {
       if (!IS_VALUES.has(value)) {
         warnings.push(
           value
-            ? `「is:${value}」不是支援的條件，結果會是空的（可用 is:unread／read／starred／important）`
-            : '「is:」後面要接條件（unread／read／starred／important），目前結果會是空的'
+            ? t('「is:{value}」不是支援的條件，結果會是空的（可用 is:unread／read／starred／important）', {
+                value
+              })
+            : t('「is:」後面要接條件（unread／read／starred／important），目前結果會是空的')
         )
       }
       continue
@@ -86,8 +102,8 @@ export function searchQueryWarnings(query: string): string[] {
       if (!HAS_VALUES.has(value)) {
         warnings.push(
           value
-            ? `「has:${value}」不是支援的條件，結果會是空的（可用 has:attachment）`
-            : '「has:」後面要接 attachment，目前結果會是空的'
+            ? t('「has:{value}」不是支援的條件，結果會是空的（可用 has:attachment）', { value })
+            : t('「has:」後面要接 attachment，目前結果會是空的')
         )
       }
       continue
@@ -96,16 +112,23 @@ export function searchQueryWarnings(query: string): string[] {
     if (colon > 0) {
       const op = lower.slice(0, colon)
       const value = lower.slice(colon + 1)
-      if (op in VALUE_OPERATORS) {
+      const valueLabel = valueOperatorLabel(op)
+      if (valueLabel !== null) {
         if (!value) {
-          warnings.push(`「${op}:」後面要接${VALUE_OPERATORS[op]}，目前結果會是空的`)
+          warnings.push(t('「{op}:」後面要接{label}，目前結果會是空的', { op, label: valueLabel }))
         } else if (op === 'category' && !CATEGORY_VALUES.has(value)) {
           warnings.push(
-            `「category:${value}」沒有這個分類，結果會是空的（可用 primary／updates／social）`
+            t('「category:{value}」沒有這個分類，結果會是空的（可用 primary／updates／social）', {
+              value
+            })
           )
         }
       } else if (/^[a-z][a-z_-]*$/.test(op) && !lower.includes('://')) {
-        warnings.push(`「${op}:」不是支援的搜尋條件，結果會是空的（可用 from:／to:／subject:／label:／is:／has:）`)
+        warnings.push(
+          t('「{op}:」不是支援的搜尋條件，結果會是空的（可用 from:／to:／subject:／label:／is:／has:）', {
+            op
+          })
+        )
       }
     }
   }

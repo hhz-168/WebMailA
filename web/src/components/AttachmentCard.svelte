@@ -12,6 +12,7 @@
   import { attachmentExt, attachmentKindLabel, formatFileSize, isEditableOffice } from '@/lib/format'
   import { attachmentChipAction, isPreviewableAttachment, previewModeFor } from '@/lib/attachmentPreview'
   import { attachmentUrl } from '@/lib/api'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     attachment: Attachment
@@ -37,17 +38,17 @@
   const showOfficeButton = $derived(attachment.office && primary !== 'office' && onlyofficeEnabled)
   const officeLabel = $derived(
     primary === 'office' && !onlyofficeEnabled
-      ? '以 OnlyOffice 開啟'
+      ? t('以 OnlyOffice 開啟')
       : officeMode === 'edit' && primary === 'office'
-        ? '以 OnlyOffice 編輯'
-        : '以 OnlyOffice 檢視'
+        ? t('以 OnlyOffice 編輯')
+        : t('以 OnlyOffice 檢視')
   )
   const primaryTitle = $derived(
     primary === 'preview'
-      ? `檢視 ${attachment.name}（唯讀）`
+      ? t('檢視 {name}（唯讀）', { name: attachment.name })
       : primary === 'office'
-        ? `${officeLabel}：${attachment.name}`
-        : `下載 ${attachment.name}`
+        ? t('{label}：{name}', { label: officeLabel, name: attachment.name })
+        : t('下載 {name}', { name: attachment.name })
   )
   const kindClass = $derived(
     attachment.kind === 'doc'
@@ -113,11 +114,11 @@
       <span class="file-meta">
         {formatFileSize(attachment.size)}
         <span class="meta-dot">·</span>
-        {attachmentKindLabel(attachment.kind)}
+        {t(attachmentKindLabel(attachment.kind))}
         {#if ext}<span class="meta-dot">·</span><span class="file-ext">{ext}</span>{/if}
         {#if attachment.office && !onlyofficeEnabled && !previewable}
           <span class="meta-dot">·</span>
-          <span class="office-off" title="後端尚未設定 OnlyOffice Document Server，點擊開啟後會顯示設定說明">OnlyOffice 未連線</span>
+          <span class="office-off" title={t('後端尚未設定 OnlyOffice Document Server，點擊開啟後會顯示設定說明')}>{t('OnlyOffice 未連線')}</span>
         {:else if primary === 'office'}
           <span class="meta-dot">·</span>
           <span class="office-hint">OnlyOffice</span>
@@ -132,8 +133,8 @@
         type="button"
         class="office-btn"
         onclick={() => onOpenOffice(emailId, attachment, 'view')}
-        title={`以 OnlyOffice 檢視：${attachment.name}（唯讀）`}
-        aria-label={`以 OnlyOffice 檢視 ${attachment.name}`}
+        title={t('以 OnlyOffice 檢視：{name}（唯讀）', { name: attachment.name })}
+        aria-label={t('以 OnlyOffice 檢視 {name}', { name: attachment.name })}
       >
         <span class="office-mark" aria-hidden="true">O</span>
       </button>
@@ -142,8 +143,8 @@
       type="button"
       class="icon-btn download-btn"
       onclick={() => onDownload(emailId, attachment)}
-      title="下載附件"
-      aria-label={`下載 ${attachment.name}`}
+      title={t('下載附件')}
+      aria-label={t('下載 {name}', { name: attachment.name })}
     >
       <Download size={15} />
     </button>

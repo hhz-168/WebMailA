@@ -4,6 +4,8 @@
  * provider's authentication requirement explicitly — most providers
  * no longer accept the account password directly.
  */
+import { t } from './i18n.svelte'
+
 export interface MailPreset {
   id: string
   label: string
@@ -27,7 +29,9 @@ export interface MailPreset {
 export const MAIL_PRESETS: MailPreset[] = [
   {
     id: 'gmail',
-    label: 'Gmail',
+    get label() {
+      return t('Gmail')
+    },
     imapHost: 'imap.gmail.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -35,11 +39,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: 'Gmail 優先使用 OAuth；本版以應用程式密碼登入：先開啟兩步驟驗證，在 Google 帳號產生「應用程式密碼」填入密碼欄（一般帳號密碼無法登入）。Google Workspace 帳號可能被管理員停用應用程式密碼或 IMAP，如無法使用請洽管理員。'
+    get hint() {
+      return t('Gmail 優先使用 OAuth；本版以應用程式密碼登入：先開啟兩步驟驗證，在 Google 帳號產生「應用程式密碼」填入密碼欄（一般帳號密碼無法登入）。Google Workspace 帳號可能被管理員停用應用程式密碼或 IMAP，如無法使用請洽管理員。')
+    }
   },
   {
     id: 'outlook-personal',
-    label: 'Outlook.com / Hotmail（個人）',
+    get label() {
+      return t('Outlook.com / Hotmail（個人）')
+    },
     imapHost: 'outlook.office365.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -47,11 +55,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 587,
     smtpSecurity: 'starttls',
     authMode: 'microsoftOAuth2',
-    hint: '個人 Hotmail / Outlook.com 強制 OAuth2（密碼與應用程式密碼已停用）：填入 Entra 應用程式（client）ID 後點「使用 Microsoft 帳號登入」，並先在 Outlook.com 設定開啟 IMAP 存取。'
+    get hint() {
+      return t('個人 Hotmail / Outlook.com 強制 OAuth2（密碼與應用程式密碼已停用）：填入 Entra 應用程式（client）ID 後點「使用 Microsoft 帳號登入」，並先在 Outlook.com 設定開啟 IMAP 存取。')
+    }
   },
   {
     id: 'microsoft365',
-    label: 'Microsoft 365（商務）',
+    get label() {
+      return t('Microsoft 365（商務）')
+    },
     imapHost: 'outlook.office365.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -60,11 +72,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpSecurity: 'starttls',
     authMode: 'password',
     unsupported: true,
-    hint: '商務 Microsoft 365 IMAP 強制 OAuth2，基本驗證已在所有租戶停用且無法重新開啟，應用程式密碼也無效；本版 Microsoft OAuth2 僅支援個人帳號，商務帳號目前無法使用。此選項只顯示說明，不會套用或儲存，以免覆寫既有帳號設定。'
+    get hint() {
+      return t('商務 Microsoft 365 IMAP 強制 OAuth2，基本驗證已在所有租戶停用且無法重新開啟，應用程式密碼也無效；本版 Microsoft OAuth2 僅支援個人帳號，商務帳號目前無法使用。此選項只顯示說明，不會套用或儲存，以免覆寫既有帳號設定。')
+    }
   },
   {
     id: 'yahoo',
-    label: 'Yahoo',
+    get label() {
+      return t('Yahoo')
+    },
     imapHost: 'imap.mail.yahoo.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -72,11 +88,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: 'Yahoo 需在帳號安全設定產生「應用程式密碼」填入密碼欄，一般帳號密碼無法登入。若無法產生應用程式密碼，請用平常登入的瀏覽器再試。'
+    get hint() {
+      return t('Yahoo 需在帳號安全設定產生「應用程式密碼」填入密碼欄，一般帳號密碼無法登入。若無法產生應用程式密碼，請用平常登入的瀏覽器再試。')
+    }
   },
   {
     id: 'icloud',
-    label: 'iCloud',
+    get label() {
+      return t('iCloud')
+    },
     imapHost: 'imap.mail.me.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -84,11 +104,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 587,
     smtpSecurity: 'starttls',
     authMode: 'password',
-    hint: 'iCloud 需先開啟 Apple 帳號雙重認證，才能在 Apple ID 管理頁產生「App 專用密碼」。IMAP 登入帳號通常是 Email 的 @ 前名稱（已自動帶入登入帳號，可修改）。'
+    get hint() {
+      return t('iCloud 需先開啟 Apple 帳號雙重認證，才能在 Apple ID 管理頁產生「App 專用密碼」。IMAP 登入帳號通常是 Email 的 @ 前名稱（已自動帶入登入帳號，可修改）。')
+    }
   },
   {
     id: 'qq',
-    label: 'QQ 信箱',
+    get label() {
+      return t('QQ 信箱')
+    },
     imapHost: 'imap.qq.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -96,11 +120,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '先到 QQ 信箱「設定 → 帳戶」開啟 IMAP/SMTP 服務，再把取得的 16 位授權碼填入密碼欄（不是 QQ 密碼）。'
+    get hint() {
+      return t('先到 QQ 信箱「設定 → 帳戶」開啟 IMAP/SMTP 服務，再把取得的 16 位授權碼填入密碼欄（不是 QQ 密碼）。')
+    }
   },
   {
     id: '163',
-    label: '163 信箱',
+    get label() {
+      return t('163 信箱')
+    },
     imapHost: 'imap.163.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -108,11 +136,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '先開啟 IMAP/SMTP 服務，並使用「授權碼」作為密碼（不是登入密碼）。'
+    get hint() {
+      return t('先開啟 IMAP/SMTP 服務，並使用「授權碼」作為密碼（不是登入密碼）。')
+    }
   },
   {
     id: '126',
-    label: '126 信箱',
+    get label() {
+      return t('126 信箱')
+    },
     imapHost: 'imap.126.com',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -120,11 +152,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '先開啟 IMAP/SMTP 服務，並使用「授權碼」作為密碼（不是登入密碼）。'
+    get hint() {
+      return t('先開啟 IMAP/SMTP 服務，並使用「授權碼」作為密碼（不是登入密碼）。')
+    }
   },
   {
     id: '263-cn',
-    label: '263 信箱（中國）',
+    get label() {
+      return t('263 信箱（中國）')
+    },
     imapHost: 'imap.263.net',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -132,11 +168,15 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '263 中國站：客戶端授權碼預設關閉，需先到網頁版「設定 → 帳號安全」開通客戶端授權碼功能並新增授權碼，密碼欄填授權碼（不是信箱登入密碼）。'
+    get hint() {
+      return t('263 中國站：客戶端授權碼預設關閉，需先到網頁版「設定 → 帳號安全」開通客戶端授權碼功能並新增授權碼，密碼欄填授權碼（不是信箱登入密碼）。')
+    }
   },
   {
     id: '263-global',
-    label: '263 信箱（海外）',
+    get label() {
+      return t('263 信箱（海外）')
+    },
     imapHost: 'imapw.263.net',
     imapPort: 993,
     imapSecurity: 'tls',
@@ -144,18 +184,24 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtpPort: 465,
     smtpSecurity: 'tls',
     authMode: 'password',
-    hint: '263 海外站（imapw/smtpw）：客戶端授權碼預設關閉，需先到網頁版「設定 → 帳號安全」開通客戶端授權碼功能並新增授權碼，密碼欄填授權碼（不是信箱登入密碼）。'
+    get hint() {
+      return t('263 海外站（imapw/smtpw）：客戶端授權碼預設關閉，需先到網頁版「設定 → 帳號安全」開通客戶端授權碼功能並新增授權碼，密碼欄填授權碼（不是信箱登入密碼）。')
+    }
   },
   {
     id: 'custom',
-    label: '自訂',
+    get label() {
+      return t('自訂')
+    },
     imapHost: '',
     imapPort: 993,
     imapSecurity: 'tls',
     smtpHost: '',
     smtpPort: 465,
     smtpSecurity: 'tls',
-    hint: '自訂伺服器：請向服務商確認 IMAP/SMTP 主機、連接埠、加密方式與是否需應用程式密碼／授權碼。'
+    get hint() {
+      return t('自訂伺服器：請向服務商確認 IMAP/SMTP 主機、連接埠、加密方式與是否需應用程式密碼／授權碼。')
+    }
   }
 ]
 
@@ -178,6 +224,7 @@ export function isMicrosoft365Hosts(imapHost: string, smtpHost: string): boolean
   return sameHost(imapHost, 'outlook.office365.com') && sameHost(smtpHost, 'smtp.office365.com')
 }
 
+/** Source text; display sites wrap it in t() (see en-lib entry). */
 export const M365_UNSUPPORTED_MESSAGE =
   'Microsoft 365 商務／學校帳號封鎖 IMAP 與 SMTP 密碼登入，本程式無法使用這組伺服器設定；請改用 Outlook 網頁版或桌面版。為避免覆寫既有帳號，這組設定不能測試、儲存或同步。'
 

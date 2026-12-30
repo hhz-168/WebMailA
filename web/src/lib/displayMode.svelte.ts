@@ -8,6 +8,7 @@
  * event. A missing/invalid stored value falls back to conversation
  * mode, so existing users see no change until they opt in.
  */
+import { t } from './i18n.svelte'
 import type { DisplayMode } from './types'
 
 export type { DisplayMode }
@@ -55,5 +56,6 @@ export function initDisplayMode() {
 
 /** Count wording that matches what a row is in this mode. */
 export function unitCount(mode: DisplayMode, n: number): string {
-  return mode === 'single' ? `${n} 封郵件` : `${n} 個對話`
+  if (mode === 'single') return n === 1 ? t('1 封郵件') : t('{n} 封郵件', { n })
+  return n === 1 ? t('1 個對話') : t('{n} 個對話', { n })
 }

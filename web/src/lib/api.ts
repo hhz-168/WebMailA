@@ -23,6 +23,7 @@ import type {
   UploadInfo
 } from './types'
 import { broadcastMutation, mutationKindFor } from './crossTab'
+import { t, translateServerError } from './i18n.svelte'
 
 let apiBase = ''
 let tauri = false
@@ -114,6 +115,76 @@ export class ApiError extends Error {
   }
 }
 
+// StoreError display wrappers ("輸入無效：…") are shorter than
+// translateServerError's 6-char prefix floor, so strip and translate
+// the inner message explicitly.
+const ERROR_WRAPPER_PREFIXES = ['輸入無效：', '狀態衝突：', '檔案錯誤：', '資料錯誤：', '未設定：']
+
+/**
+ * Translate a backend (Chinese) message for display: exact/prefix
+ * dictionary first, then per-segment (。/；) and after-： tails, so
+ * "同步工作失敗：<inner>" and "「name」未變更：<reason>" still localize
+ * the parts the dictionary knows. Unknown text passes through.
+ */
+export function translateApiError(message: string): string {
+  if (!message) return message
+  for (const prefix of ERROR_WRAPPER_PREFIXES) {
+    if (message.startsWith(prefix)) {
+      return t(prefix) + translateApiError(message.slice(prefix.length))
+    }
+  }
+  const translated = translateServerError(message)
+  if (translated !== message) {
+    // A prefix hit can leave a Chinese tail; localize its segments.
+    return translateErrorSegments(translated)
+  }
+  return translateErrorSegments(message)
+}
+
+function translateErrorSegments(message: string): string {
+  const parts = message.split(/(。|；)/)
+  if (parts.length > 1) {
+    let changed = false
+    const out = parts.map((part) => {
+      if (part === '。' || part === '；') return part
+      const next = translateApiError(part)
+      if (next !== part) changed = true
+      return next
+    })
+    if (changed) return out.join('')
+  }
+  const colon = message.indexOf('：')
+  if (colon > 0) {
+    const head = message.slice(0, colon + 1)
+    const tail = message.slice(colon + 1)
+    const headTranslated = translateServerError(head)
+    const tailTranslated = tail ? translateApiError(tail) : tail
+    if (headTranslated !== head || tailTranslated !== tail) {
+      return (headTranslated !== head ? headTranslated : head) + tailTranslated
+    }
+  }
+  return message
+}
+
+function trMessage(message: string | null | undefined): string | null | undefined {
+  return message ? translateApiError(message) : message
+}
+
+function trList(messages: string[] | undefined): string[] | undefined {
+  return messages?.map((m) => translateApiError(m))
+}
+
+function trBulkResult(result: BulkResult): BulkResult {
+  result.errors = trList(result.errors)
+  result.syncErrors = trList(result.syncErrors)
+  return result
+}
+
+function trFolderOp(result: FolderOpResult): FolderOpResult {
+  result.message = translateApiError(result.message)
+  return result
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response
   try {
@@ -126,13 +197,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     })
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') throw err
-    throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+    throw new ApiError(t('無法連線到 WebMailA 後端服務'), 0)
   }
   if (!res.ok) {
-    let message = `請求失敗（HTTP ${res.status}）`
+    let message = t('請求失敗（HTTP {status}）', { status: res.status })
     try {
       const data = (await res.json()) as { error?: string }
-      if (data?.error) message = data.error
+      if (data?.error) message = translateApiError(data.error)
     } catch {
       // response was not JSON; keep generic message
     }
@@ -173,13 +244,13 @@ export async function uploadAttachment(file: File): Promise<UploadInfo> {
   try {
     res = await fetch(apiUrl('/api/uploads'), { method: 'POST', body: form })
   } catch {
-    throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+    throw new ApiError(t('無法連線到 WebMailA 後端服務'), 0)
   }
   if (!res.ok) {
-    let message = `上傳失敗（HTTP ${res.status}）`
+    let message = t('上傳失敗（HTTP {status}）', { status: res.status })
     try {
       const data = (await res.json()) as { error?: string }
-      if (data?.error) message = data.error
+      if (data?.error) message = translateApiError(data.error)
     } catch {
       // ignore
     }
@@ -227,13 +298,13 @@ async function fetchDownload(url: string, fallbackName: string): Promise<void> {
   try {
     res = await fetch(url)
   } catch {
-    throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+    throw new ApiError(t('無法連線到 WebMailA 後端服務'), 0)
   }
   if (!res.ok) {
-    let message = `下載失敗（HTTP ${res.status}）`
+    let message = t('下載失敗（HTTP {status}）', { status: res.status })
     try {
       const data = (await res.json()) as { error?: string }
-      if (data?.error) message = data.error
+      if (data?.error) message = translateApiError(data.error)
     } catch {
       // response was not JSON; keep generic message
     }
@@ -269,8 +340,11 @@ export async function downloadAttachment(
 }
 
 export const api = {
-  bootstrap(): Promise<Bootstrap> {
-    return request<Bootstrap>('/api/bootstrap')
+  async bootstrap(): Promise<Bootstrap> {
+    const data = await request<Bootstrap>('/api/bootstrap')
+    if (data.vaultHealth) data.vaultHealth.warnings = trList(data.vaultHealth.warnings) ?? []
+    for (const label of data.labels ?? []) label.syncError = trMessage(label.syncError)
+    return data
   },
 
   listThreads(params: ThreadQueryParams, signal?: AbortSignal): Promise<ThreadSummary[]> {
@@ -303,8 +377,8 @@ export const api = {
   },
 
   /** Apply a read/star toggle to the whole filtered set server-side. */
-  bulkQuery(params: ThreadQueryParams, action: BulkAction): Promise<BulkResult> {
-    return request<BulkResult>('/api/emails/bulk-query', {
+  async bulkQuery(params: ThreadQueryParams, action: BulkAction): Promise<BulkResult> {
+    const result = await request<BulkResult>('/api/emails/bulk-query', {
       method: 'POST',
       body: JSON.stringify({
         query: {
@@ -319,6 +393,7 @@ export const api = {
         action
       })
     })
+    return trBulkResult(result)
   },
 
   /** Conversation detail by thread id, or — with mode 'single' —
@@ -333,13 +408,13 @@ export const api = {
     try {
       res = await fetch(apiUrl(`/api/emails/${encodeURIComponent(emailId)}/markdown`))
     } catch {
-      throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+      throw new ApiError(t('無法連線到 WebMailA 後端服務'), 0)
     }
     if (!res.ok) {
-      let message = `無法取得 Markdown（HTTP ${res.status}）`
+      let message = t('無法取得 Markdown（HTTP {status}）', { status: res.status })
       try {
         const data = (await res.json()) as { error?: string }
-        if (data?.error) message = data.error
+        if (data?.error) message = translateApiError(data.error)
       } catch {
         // ignore
       }
@@ -361,39 +436,47 @@ export const api = {
     try {
       res = await fetch(apiUrl('/api/emails/import-eml'), { method: 'POST', body: form })
     } catch {
-      throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+      throw new ApiError(t('無法連線到 WebMailA 後端服務'), 0)
     }
     if (!res.ok) {
-      let message = `匯入失敗（HTTP ${res.status}）`
+      let message = t('匯入失敗（HTTP {status}）', { status: res.status })
       try {
         const data = (await res.json()) as { error?: string }
-        if (data?.error) message = data.error
+        if (data?.error) message = translateApiError(data.error)
       } catch {
         // ignore
       }
       throw new ApiError(message, res.status)
     }
-    return (await res.json()) as import('./types').ImportEmlResult
+    const result = (await res.json()) as import('./types').ImportEmlResult
+    result.warnings = trList(result.warnings) ?? []
+    return result
   },
 
-  createLabel(name: string, color: string): Promise<LabelInfo> {
-    return request<LabelInfo>('/api/labels', {
+  async createLabel(name: string, color: string): Promise<LabelInfo> {
+    const label = await request<LabelInfo>('/api/labels', {
       method: 'POST',
       body: JSON.stringify({ name, color })
     })
+    label.syncError = trMessage(label.syncError)
+    return label
   },
 
-  updateLabel(id: string, name: string, color: string): Promise<LabelInfo> {
-    return request<LabelInfo>(`/api/labels/${encodeURIComponent(id)}`, {
+  async updateLabel(id: string, name: string, color: string): Promise<LabelInfo> {
+    const label = await request<LabelInfo>(`/api/labels/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify({ name, color })
     })
+    label.syncError = trMessage(label.syncError)
+    return label
   },
 
-  deleteLabel(id: string): Promise<LabelDeleteResult> {
-    return request<LabelDeleteResult>(`/api/labels/${encodeURIComponent(id)}`, {
+  async deleteLabel(id: string): Promise<LabelDeleteResult> {
+    const result = await request<LabelDeleteResult>(`/api/labels/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     })
+    result.syncError = trMessage(result.syncError)
+    return result
   },
 
   /** All server folders (LIST + STATUS) using saved settings. */
@@ -401,43 +484,53 @@ export const api = {
     return request<ImapFolderInfo[]>('/api/imap/folders')
   },
 
-  createFolder(parentPath: string | null, name: string): Promise<FolderOpResult> {
-    return request<FolderOpResult>('/api/imap/folders/create', {
-      method: 'POST',
-      body: JSON.stringify({ parentPath, name })
-    })
+  async createFolder(parentPath: string | null, name: string): Promise<FolderOpResult> {
+    return trFolderOp(
+      await request<FolderOpResult>('/api/imap/folders/create', {
+        method: 'POST',
+        body: JSON.stringify({ parentPath, name })
+      })
+    )
   },
 
-  renameFolder(path: string, newPath: string): Promise<FolderOpResult> {
-    return request<FolderOpResult>('/api/imap/folders/rename', {
-      method: 'POST',
-      body: JSON.stringify({ path, newPath })
-    })
+  async renameFolder(path: string, newPath: string): Promise<FolderOpResult> {
+    return trFolderOp(
+      await request<FolderOpResult>('/api/imap/folders/rename', {
+        method: 'POST',
+        body: JSON.stringify({ path, newPath })
+      })
+    )
   },
 
-  deleteFolder(path: string): Promise<FolderOpResult> {
-    return request<FolderOpResult>('/api/imap/folders/delete', {
-      method: 'POST',
-      body: JSON.stringify({ path })
-    })
+  async deleteFolder(path: string): Promise<FolderOpResult> {
+    return trFolderOp(
+      await request<FolderOpResult>('/api/imap/folders/delete', {
+        method: 'POST',
+        body: JSON.stringify({ path })
+      })
+    )
   },
 
-  moveToFolder(
+  async moveToFolder(
     ids: string[],
     targetPath: string | null,
     targetLocalId: string | null
   ): Promise<BulkResult> {
-    return request<BulkResult>('/api/emails/move-to-folder', {
-      method: 'POST',
-      body: JSON.stringify({ ids, targetPath, targetLocalId })
-    })
+    return trBulkResult(
+      await request<BulkResult>('/api/emails/move-to-folder', {
+        method: 'POST',
+        body: JSON.stringify({ ids, targetPath, targetLocalId })
+      })
+    )
   },
 
-  bulk(ids: string[], action: BulkAction, label?: string): Promise<BulkResult> {
-    return request<BulkResult>('/api/emails/bulk', {
-      method: 'POST',
-      body: JSON.stringify({ ids, action, label: label ?? null })
-    })
+  async bulk(ids: string[], action: BulkAction, label?: string): Promise<BulkResult> {
+    return trBulkResult(
+      await request<BulkResult>('/api/emails/bulk', {
+        method: 'POST',
+        body: JSON.stringify({ ids, action, label: label ?? null })
+      })
+    )
   },
 
   send(req: SendRequest): Promise<{ id: string; threadId: string; delivered?: boolean; smtpConfigured?: boolean }> {
@@ -456,8 +549,14 @@ export const api = {
     return request<SettingsPublic>('/api/settings', { method: 'PUT', body: JSON.stringify(req) })
   },
 
-  testSettings(req: SettingsUpdate): Promise<SettingsTestResult> {
-    return request<SettingsTestResult>('/api/settings/test', { method: 'POST', body: JSON.stringify(req) })
+  async testSettings(req: SettingsUpdate): Promise<SettingsTestResult> {
+    const result = await request<SettingsTestResult>('/api/settings/test', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    })
+    result.imap.message = translateApiError(result.imap.message)
+    result.smtp.message = translateApiError(result.smtp.message)
+    return result
   },
 
   /** Save the form, then start Microsoft OAuth2 (PKCE); returns the
@@ -472,16 +571,30 @@ export const api = {
   },
 
   /** Clear locally stored Microsoft tokens. */
-  microsoftOAuthDisconnect(): Promise<{ settings: SettingsPublic; message: string }> {
-    return request('/api/oauth/microsoft/disconnect', { method: 'POST' })
+  async microsoftOAuthDisconnect(): Promise<{ settings: SettingsPublic; message: string }> {
+    const result = await request<{ settings: SettingsPublic; message: string }>(
+      '/api/oauth/microsoft/disconnect',
+      { method: 'POST' }
+    )
+    result.message = translateApiError(result.message)
+    return result
   },
 
-  sync(signal?: AbortSignal): Promise<SyncReport> {
-    return request<SyncReport>('/api/sync', { method: 'POST', signal })
+  async sync(signal?: AbortSignal): Promise<SyncReport> {
+    const report = await request<SyncReport>('/api/sync', { method: 'POST', signal })
+    report.errors = trList(report.errors) ?? []
+    report.notices = trList(report.notices)
+    for (const folder of report.folders ?? []) folder.errors = trList(folder.errors) ?? []
+    return report
   },
 
-  syncStatus(): Promise<SyncStatus> {
-    return request<SyncStatus>('/api/sync/status')
+  async syncStatus(): Promise<SyncStatus> {
+    const status = await request<SyncStatus>('/api/sync/status')
+    status.lastError = trMessage(status.lastError) ?? null
+    for (const folder of status.folders ?? []) {
+      folder.lastError = trMessage(folder.lastError) ?? null
+    }
+    return status
   },
 
   /** Discover server folders (LIST + SPECIAL-USE + STATUS) with the
@@ -499,13 +612,13 @@ export const api = {
     try {
       res = await fetch(apiUrl(`/api/emails/${encodeURIComponent(emailId)}/eml`))
     } catch {
-      throw new ApiError('無法連線到 WebMailA 後端服務', 0)
+      throw new ApiError(t('無法連線到 WebMailA 後端服務'), 0)
     }
     if (!res.ok) {
-      let message = `下載原始郵件失敗（HTTP ${res.status}）`
+      let message = t('下載原始郵件失敗（HTTP {status}）', { status: res.status })
       try {
         const data = (await res.json()) as { error?: string }
-        if (data?.error) message = data.error
+        if (data?.error) message = translateApiError(data.error)
       } catch {
         // ignore
       }

@@ -31,6 +31,7 @@
   import { pushToast } from '@/lib/toast.svelte'
   import { modalTrap } from '@/lib/modal'
   import { isImeComposing } from '@/lib/ime'
+  import { t } from '@/lib/i18n.svelte'
   import {
     CSV_EXTS,
     MAX_SHEET_COLS,
@@ -96,9 +97,9 @@
               : mode === 'json'
                 ? 'JSON'
                 : mode === 'text'
-                  ? '純文字'
+                  ? t('純文字')
                   : mode === 'image'
-                    ? '圖片'
+                    ? t('圖片')
                     : ''
   )
 
@@ -208,9 +209,9 @@
       } else {
         return
       }
-      pushToast('已下載附件', 'success', attachment.name)
+      pushToast(t('已下載附件'), 'success', attachment.name)
     } catch (err) {
-      pushToast('下載附件失敗', 'error', (err as Error).message)
+      pushToast(t('下載附件失敗'), 'error', (err as Error).message)
     }
   }
 
@@ -219,7 +220,7 @@
     const ok = await copyText(textContent)
     if (ok) {
       copied = true
-      pushToast('已複製內容', 'success')
+      pushToast(t('已複製內容'), 'success')
       setTimeout(() => (copied = false), 1600)
     }
   }
@@ -258,7 +259,7 @@
     abortCtrl = ctrl
     try {
       const res = await fetch(url, { signal: ctrl.signal })
-      if (!res.ok) throw new Error(`讀取附件失敗（HTTP ${res.status}）`)
+      if (!res.ok) throw new Error(t('讀取附件失敗（HTTP {status}）', { status: res.status }))
       if (mode === 'pdf') {
         await loadPdf(await res.arrayBuffer())
         return
@@ -272,7 +273,7 @@
         docHtml = sanitizeDocxHtml(result?.value ?? '')
         if (!docHtml.trim()) {
           status = 'error'
-          errorMsg = '這份文件沒有可顯示的文字內容'
+          errorMsg = t('這份文件沒有可顯示的文字內容')
           return
         }
         status = 'ready'
@@ -311,7 +312,7 @@
     } catch (err) {
       if (ctrl.signal.aborted) return
       status = 'error'
-      errorMsg = (err as Error)?.message || '無法載入附件內容'
+      errorMsg = (err as Error)?.message || t('無法載入附件內容')
     }
   }
 
@@ -322,7 +323,7 @@
       const parsed = parseDelimited(text, ext === 'tsv' ? '\t' : ',')
       sheets = [
         {
-          name: `${ext.toUpperCase()} 內容`,
+          name: t('{ext} 內容', { ext: ext.toUpperCase() }),
           rows: parsed.rows,
           totalRows: parsed.totalRows,
           truncated: parsed.truncated,
@@ -450,7 +451,7 @@
       canvas.style.width = `${Math.floor(cssWidth)}px`
       canvas.style.height = `${Math.floor(cssHeight)}px`
       const ctx = canvas.getContext('2d')
-      if (!ctx) throw new Error('無法建立畫布')
+      if (!ctx) throw new Error(t('無法建立畫布'))
       pdfRenderTask?.cancel()
       const renderTask = page.render({
         canvasContext: ctx,
@@ -463,7 +464,7 @@
       if (err?.name === 'RenderingCancelledException') return
       if (seq === pdfRenderSeq) {
         status = 'error'
-        errorMsg = err?.message || 'PDF 頁面繪製失敗'
+        errorMsg = err?.message || t('PDF 頁面繪製失敗')
       }
     } finally {
       if (seq === pdfRenderSeq) pdfBusy = false
@@ -622,11 +623,11 @@
     try {
       await tick()
       const container = pptxEl
-      if (!container) throw new Error('找不到簡報預覽區')
+      if (!container) throw new Error(t('找不到簡報預覽區'))
       container.innerHTML = ''
       const mod: any = await import('pptx-preview')
       const init = mod.init ?? mod.default?.init
-      if (typeof init !== 'function') throw new Error('簡報預覽模組載入失敗')
+      if (typeof init !== 'function') throw new Error(t('簡報預覽模組載入失敗'))
       if (signal.aborted) return
       const host = container.parentElement ?? container
       const stageWidth = Math.min(Math.max(host.clientWidth - 48, 320), 960)
@@ -639,7 +640,7 @@
       pptxSlides = Array.isArray(slides) ? slides.length : 0
     } catch (err) {
       if (signal.aborted) return
-      pptxError = (err as Error)?.message || '無法解析這份簡報'
+      pptxError = (err as Error)?.message || t('無法解析這份簡報')
     } finally {
       pptxLoading = false
     }
@@ -712,7 +713,7 @@
     if (e.target === e.currentTarget) close()
   }}
 >
-  <div class="viewer-modal" class:maximized role="dialog" aria-modal="true" aria-label={`附件檢視：${attachment.name}`} use:modalTrap={{ initialFocus: '.viewer-close-btn' }}>
+  <div class="viewer-modal" class:maximized role="dialog" aria-modal="true" aria-label={t('附件檢視：{name}', { name: attachment.name })} use:modalTrap={{ initialFocus: '.viewer-close-btn' }}>
     <header
       class="viewer-head"
       ondblclick={(e) => {
@@ -736,33 +737,33 @@
         <div class="viewer-file-text">
           <h2 title={attachment.name}>{attachment.name}</h2>
           <span>
-            {ext} · {metaLabel} · {formatFileSize(attachment.size)}
-            <span class="readonly-tag"><Lock size={11} strokeWidth={2.2} /> 唯讀檢視{engineName ? ` · ${engineName}` : ''}</span>
+            {ext} · {t(metaLabel)} · {formatFileSize(attachment.size)}
+            <span class="readonly-tag"><Lock size={11} strokeWidth={2.2} /> {t('唯讀檢視')}{engineName ? ` · ${engineName}` : ''}</span>
           </span>
         </div>
       </div>
       <div class="viewer-head-actions">
         {#if officeAvailable}
-          <button type="button" class="head-action office-action" onclick={openInOffice} title="以 OnlyOffice 檢視（唯讀）" aria-label="以 OnlyOffice 檢視">
+          <button type="button" class="head-action office-action" onclick={openInOffice} title={t('以 OnlyOffice 檢視（唯讀）')} aria-label={t('以 OnlyOffice 檢視')}>
             <span class="office-mark" aria-hidden="true">O</span>
             <span class="office-action-text">OnlyOffice</span>
           </button>
         {/if}
-        <button type="button" class="head-action" onclick={() => void handleDownload()} title="下載附件" aria-label="下載附件">
+        <button type="button" class="head-action" onclick={() => void handleDownload()} title={t('下載附件')} aria-label={t('下載附件')}>
           <Download size={16} />
         </button>
         <button
           type="button"
           class="head-action"
           onclick={() => (maximized = !maximized)}
-          title={maximized ? '還原視窗大小' : '放大檢視（全螢幕）'}
-          aria-label={maximized ? '還原視窗大小' : '放大檢視'}
+          title={maximized ? t('還原視窗大小') : t('放大檢視（全螢幕）')}
+          aria-label={maximized ? t('還原視窗大小') : t('放大檢視')}
           aria-pressed={maximized}
         >
           {#if maximized}<Minimize2 size={16} />{:else}<Maximize2 size={16} />{/if}
         </button>
         <span class="head-sep"></span>
-        <button type="button" class="viewer-close-btn" onclick={close} title="關閉（Esc）" aria-label="關閉附件檢視">
+        <button type="button" class="viewer-close-btn" onclick={close} title={t('關閉（Esc）')} aria-label={t('關閉附件檢視')}>
           <X size={18} />
         </button>
       </div>
@@ -772,16 +773,16 @@
       {#if status === 'loading'}
         <div class="state-panel" role="status" aria-busy="true">
           <span class="loader-ring"></span>
-          <strong>正在載入附件…</strong>
+          <strong>{t('正在載入附件…')}</strong>
           <span class="state-filename" title={attachment.name}>{attachment.name}</span>
         </div>
       {:else if status === 'password'}
         <div class="state-panel">
           <span class="state-icon"><Lock size={24} strokeWidth={1.9} /></span>
-          <strong>這份 PDF 已加密</strong>
-          <span>請輸入開啟密碼以預覽。密碼只用於這次預覽，不會儲存；下載的仍是原始加密檔案。</span>
+          <strong>{t('這份 PDF 已加密')}</strong>
+          <span>{t('請輸入開啟密碼以預覽。密碼只用於這次預覽，不會儲存；下載的仍是原始加密檔案。')}</span>
           {#if pdfPasswordIncorrect}
-            <span class="password-error" role="alert">密碼不正確，請再試一次。</span>
+            <span class="password-error" role="alert">{t('密碼不正確，請再試一次。')}</span>
           {/if}
           <div class="password-row">
             <input
@@ -790,8 +791,8 @@
               bind:this={pdfPasswordEl}
               bind:value={pdfPasswordInput}
               type={pdfPasswordVisible ? 'text' : 'password'}
-              placeholder="PDF 密碼"
-              aria-label="PDF 密碼"
+              placeholder={t('PDF 密碼')}
+              aria-label={t('PDF 密碼')}
               autocomplete="off"
               autocapitalize="off"
               spellcheck="false"
@@ -806,8 +807,8 @@
               type="button"
               class="btn btn-soft password-toggle"
               onclick={() => (pdfPasswordVisible = !pdfPasswordVisible)}
-              title={pdfPasswordVisible ? '隱藏密碼' : '顯示密碼'}
-              aria-label={pdfPasswordVisible ? '隱藏密碼' : '顯示密碼'}
+              title={pdfPasswordVisible ? t('隱藏密碼') : t('顯示密碼')}
+              aria-label={pdfPasswordVisible ? t('隱藏密碼') : t('顯示密碼')}
             >
               {#if pdfPasswordVisible}<EyeOff size={15} />{:else}<Eye size={15} />{/if}
             </button>
@@ -815,28 +816,28 @@
           <div class="state-actions">
             <button type="button" class="btn btn-primary" disabled={!pdfPasswordInput} onclick={submitPdfPassword}>
               <Lock size={15} />
-              解鎖預覽
+              {t('解鎖預覽')}
             </button>
             <button type="button" class="btn btn-soft" onclick={() => void handleDownload()}>
               <Download size={15} />
-              下載原檔
+              {t('下載原檔')}
             </button>
-            <button type="button" class="btn btn-soft" onclick={close}>取消</button>
+            <button type="button" class="btn btn-soft" onclick={close}>{t('取消')}</button>
           </div>
         </div>
       {:else if status === 'error'}
         <div class="state-panel error">
           <span class="state-icon error"><CircleAlert size={24} strokeWidth={1.9} /></span>
-          <strong>無法預覽這個附件</strong>
-          <span>{errorMsg || '檔案可能已損毀或格式不受支援。'}</span>
+          <strong>{t('無法預覽這個附件')}</strong>
+          <span>{errorMsg || t('檔案可能已損毀或格式不受支援。')}</span>
           <div class="state-actions">
             <button type="button" class="btn btn-primary" onclick={() => void handleDownload()}>
               <Download size={15} />
-              下載附件
+              {t('下載附件')}
             </button>
             <button type="button" class="btn btn-soft" onclick={() => void loadAttachment()}>
               <RotateCw size={14} />
-              重試
+              {t('重試')}
             </button>
           </div>
         </div>
@@ -849,7 +850,7 @@
             onload={() => (imageLoaded = true)}
             onerror={() => {
               status = 'error'
-              errorMsg = '無法顯示這張圖片'
+              errorMsg = t('無法顯示這張圖片')
             }}
           />
           {#if !imageLoaded}
@@ -858,22 +859,22 @@
         </div>
       {:else if mode === 'pdf'}
         <div class="pdf-shell">
-          <div class="pdf-toolbar" role="toolbar" aria-label="PDF 控制列">
+          <div class="pdf-toolbar" role="toolbar" aria-label={t('PDF 控制列')}>
             {#if pdfPageCount > 1}
               <button
                 type="button"
                 class="pdf-sidebar-toggle"
                 class:active={pdfSidebarOpen}
                 onclick={togglePdfSidebar}
-                title={pdfSidebarOpen ? '隱藏頁面預覽' : '顯示頁面預覽'}
-                aria-label={pdfSidebarOpen ? '隱藏頁面預覽' : '顯示頁面預覽'}
+                title={pdfSidebarOpen ? t('隱藏頁面預覽') : t('顯示頁面預覽')}
+                aria-label={pdfSidebarOpen ? t('隱藏頁面預覽') : t('顯示頁面預覽')}
                 aria-pressed={pdfSidebarOpen}
               >
                 <PanelLeft size={15} />
               </button>
             {/if}
             <div class="pdf-nav">
-              <button type="button" onclick={() => goPdfPage(-1)} disabled={pdfPage <= 1 || pdfBusy} title="上一頁（←）" aria-label="上一頁">
+              <button type="button" onclick={() => goPdfPage(-1)} disabled={pdfPage <= 1 || pdfBusy} title={t('上一頁（←）')} aria-label={t('上一頁')}>
                 <ChevronLeft size={16} />
               </button>
               <span class="pdf-page-indicator">
@@ -883,7 +884,7 @@
                   inputmode="numeric"
                   bind:value={pdfPageField}
                   bind:this={pdfPageInputEl}
-                  aria-label={`目前第 ${pdfPage} 頁，共 ${pdfPageCount} 頁，輸入頁碼跳頁`}
+                  aria-label={t('目前第 {page} 頁，共 {count} 頁，輸入頁碼跳頁', { page: pdfPage, count: pdfPageCount })}
                   onfocus={() => pdfPageInputEl?.select()}
                   onkeydown={(e) => {
                     if (e.key === 'Enter' && !isImeComposing(e)) {
@@ -900,37 +901,37 @@
                 />
                 <span aria-hidden="true">/ {pdfPageCount}</span>
               </span>
-              <button type="button" onclick={() => goPdfPage(1)} disabled={pdfPage >= pdfPageCount || pdfBusy} title="下一頁（→）" aria-label="下一頁">
+              <button type="button" onclick={() => goPdfPage(1)} disabled={pdfPage >= pdfPageCount || pdfBusy} title={t('下一頁（→）')} aria-label={t('下一頁')}>
                 <ChevronRight size={16} />
               </button>
             </div>
             <div class="pdf-zoom">
-              <button type="button" onclick={() => zoomPdf(1 / 1.2)} disabled={pdfZoom <= 0.4} title="縮小" aria-label="縮小">
+              <button type="button" onclick={() => zoomPdf(1 / 1.2)} disabled={pdfZoom <= 0.4} title={t('縮小')} aria-label={t('縮小')}>
                 <ZoomOut size={15} />
               </button>
               <span class="pdf-zoom-label">{Math.round(pdfZoom * 100)}%</span>
-              <button type="button" onclick={() => zoomPdf(1.2)} disabled={pdfZoom >= 4} title="放大" aria-label="放大">
+              <button type="button" onclick={() => zoomPdf(1.2)} disabled={pdfZoom >= 4} title={t('放大')} aria-label={t('放大')}>
                 <ZoomIn size={15} />
               </button>
-              <button type="button" onclick={fitPdfWidth} disabled={pdfZoom === 1} title="符合視窗寬度" aria-label="符合視窗寬度">
+              <button type="button" onclick={fitPdfWidth} disabled={pdfZoom === 1} title={t('符合視窗寬度')} aria-label={t('符合視窗寬度')}>
                 <Maximize2 size={14} />
               </button>
             </div>
             {#if pdfBusy}
-              <span class="pdf-busy" aria-hidden="true"><RotateCw size={13} class="spinning" /> 繪製中</span>
+              <span class="pdf-busy" aria-hidden="true"><RotateCw size={13} class="spinning" /> {t('繪製中')}</span>
             {/if}
           </div>
           <div class="pdf-body">
             {#if pdfSidebarOpen && pdfPageCount > 1}
-              <aside class="pdf-sidebar scroll-area" bind:this={pdfThumbHostEl} aria-label="頁面預覽">
+              <aside class="pdf-sidebar scroll-area" bind:this={pdfThumbHostEl} aria-label={t('頁面預覽')}>
                 {#each pdfPageNumbers as page (page)}
                   <button
                     type="button"
                     class="pdf-thumb"
                     class:active={page === pdfPage}
                     data-thumb-btn={page}
-                    title={`第 ${page} 頁`}
-                    aria-label={`跳到第 ${page} 頁`}
+                    title={t('第 {page} 頁', { page })}
+                    aria-label={t('跳到第 {page} 頁', { page })}
                     aria-current={page === pdfPage ? 'page' : undefined}
                     onclick={() => jumpPdfPage(page)}
                   >
@@ -942,7 +943,7 @@
             {/if}
             <div class="pdf-stage scroll-area" bind:this={pdfStageEl}>
               <div class="pdf-page">
-                <canvas bind:this={pdfCanvasEl} aria-label={`PDF 第 ${pdfPage} 頁`}></canvas>
+                <canvas bind:this={pdfCanvasEl} aria-label={t('PDF 第 {page} 頁', { page: pdfPage })}></canvas>
               </div>
             </div>
           </div>
@@ -956,7 +957,7 @@
       {:else if mode === 'sheet'}
         <div class="sheet-shell">
           {#if sheets.length > 1}
-            <div class="sheet-tabs" role="tablist" aria-label="工作表">
+            <div class="sheet-tabs" role="tablist" aria-label={t('工作表')}>
               {#each sheets as sheet, index (sheet.name + index)}
                 <button
                   type="button"
@@ -965,7 +966,7 @@
                   class:active={index === activeSheet}
                   onclick={() => (activeSheet = index)}
                 >
-                  {sheet.name || `工作表 ${index + 1}`}
+                  {sheet.name || t('工作表 {n}', { n: index + 1 })}
                 </button>
               {/each}
             </div>
@@ -973,23 +974,23 @@
           {#if activeSheetData}
             <div class="sheet-meta">
               <span>
-                {activeSheetData.name || '工作表'} · {activeSheetData.totalRows} 列 × {activeSheetData.columnCount} 欄
+                {t('{name} · {rows} 列 × {cols} 欄', { name: activeSheetData.name || t('工作表'), rows: activeSheetData.totalRows, cols: activeSheetData.columnCount })}
                 {#if activeSheetData.truncated}
-                  <strong>（僅顯示前 {MAX_SHEET_ROWS} 列、{MAX_SHEET_COLS} 欄）</strong>
+                  <strong>{t('（僅顯示前 {rows} 列、{cols} 欄）', { rows: MAX_SHEET_ROWS, cols: MAX_SHEET_COLS })}</strong>
                 {/if}
               </span>
             </div>
             {#if activeSheetRowCount === 0}
               <div class="state-panel compact">
                 <FileSpreadsheet size={24} strokeWidth={1.7} />
-                <strong>這個工作表沒有內容</strong>
+                <strong>{t('這個工作表沒有內容')}</strong>
               </div>
             {:else}
               <div class="table-scroll scroll-area">
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th class="row-num" aria-label="列號"></th>
+                      <th class="row-num" aria-label={t('列號')}></th>
                       {#each activeSheetCols as c (c)}
                         <th class="col-head" scope="col">{columnName(c)}</th>
                       {/each}
@@ -1011,7 +1012,7 @@
           {:else}
             <div class="state-panel compact">
               <FileSpreadsheet size={24} strokeWidth={1.7} />
-              <strong>這份試算表沒有工作表</strong>
+              <strong>{t('這份試算表沒有工作表')}</strong>
             </div>
           {/if}
         </div>
@@ -1021,16 +1022,16 @@
           {#if pptxLoading}
             <div class="pptx-overlay">
               <span class="loader-ring"></span>
-              <strong>正在排版簡報投影片…</strong>
+              <strong>{t('正在排版簡報投影片…')}</strong>
             </div>
           {:else if pptxError}
             <div class="state-panel compact error">
               <span class="state-icon error"><CircleAlert size={24} strokeWidth={1.9} /></span>
-              <strong>無法預覽這份簡報</strong>
+              <strong>{t('無法預覽這份簡報')}</strong>
               <span>{pptxError}</span>
               <button type="button" class="btn btn-primary" onclick={() => void handleDownload()}>
                 <Download size={15} />
-                下載附件
+                {t('下載附件')}
               </button>
             </div>
           {/if}
@@ -1044,16 +1045,16 @@
       {:else if mode === 'json' || mode === 'text'}
         <div class="text-shell">
           <div class="text-toolbar">
-            <span class="text-lang">{textFormatLabel(attachment.name)}</span>
+            <span class="text-lang">{t(textFormatLabel(attachment.name))}</span>
             {#if textTruncated}
-              <span class="text-note">檔案較大，僅顯示前 {MAX_TEXT_CHARS.toLocaleString()} 個字元</span>
+              <span class="text-note">{t('檔案較大，僅顯示前 {n} 個字元', { n: MAX_TEXT_CHARS.toLocaleString() })}</span>
             {/if}
             <span class="text-toolbar-spacer"></span>
-            <button type="button" class="text-tool" class:active={textWrap} aria-pressed={textWrap} onclick={() => (textWrap = !textWrap)} title="切換自動換行">
-              {textWrap ? '自動換行：開' : '自動換行：關'}
+            <button type="button" class="text-tool" class:active={textWrap} aria-pressed={textWrap} onclick={() => (textWrap = !textWrap)} title={t('切換自動換行')}>
+              {textWrap ? t('自動換行：開') : t('自動換行：關')}
             </button>
-            <button type="button" class="text-tool" onclick={() => void copyContent()} title="複製全部內容">
-              {#if copied}<Check size={13} strokeWidth={2.4} /> 已複製{:else}<Copy size={13} /> 複製{/if}
+            <button type="button" class="text-tool" onclick={() => void copyContent()} title={t('複製全部內容')}>
+              {#if copied}<Check size={13} strokeWidth={2.4} /> {t('已複製')}{:else}<Copy size={13} /> {t('複製')}{/if}
             </button>
           </div>
           <div class="text-scroll scroll-area">
@@ -1069,30 +1070,30 @@
               <FileIcon size={24} strokeWidth={1.8} />
             {/if}
           </span>
-          <strong>此格式無法在瀏覽器內預覽</strong>
+          <strong>{t('此格式無法在瀏覽器內預覽')}</strong>
           {#if ['HEIC', 'HEIF', 'TIFF', 'TIF'].includes(ext)}
             <span>
-              {ext} 圖片無法在瀏覽器內預覽（多數瀏覽器不支援此格式解碼）。請下載後用本機相片程式開啟。
+              {t('{ext} 圖片無法在瀏覽器內預覽（多數瀏覽器不支援此格式解碼）。請下載後用本機相片程式開啟。', { ext })}
             </span>
           {:else if attachment.office}
             <span>
-              這是 {ext} 文件，瀏覽器內沒有唯讀預覽。可下載後用本機程式開啟{#if officeAvailable}，或改用 OnlyOffice 檢視／編輯{/if}。
+              {t('這是 {ext} 文件，瀏覽器內沒有唯讀預覽。可下載後用本機程式開啟', { ext })}{#if officeAvailable}{t('，或改用 OnlyOffice 檢視／編輯')}{/if}。
             </span>
           {:else}
             <span>
-              {ext} 檔案目前只支援下載。可線上唯讀檢視 PDF、DOCX、XLSX、ODS、PPTX 與常見純文字格式。
+              {t('{ext} 檔案目前只支援下載。可線上唯讀檢視 PDF、DOCX、XLSX、ODS、PPTX 與常見純文字格式。', { ext })}
             </span>
           {/if}
           <div class="state-actions">
             {#if officeAvailable}
               <button type="button" class="btn btn-primary" onclick={openInOffice}>
                 <span class="office-mark" aria-hidden="true">O</span>
-                以 OnlyOffice 檢視
+                {t('以 OnlyOffice 檢視')}
               </button>
             {/if}
             <button type="button" class="btn btn-soft" class:btn-primary={!officeAvailable} onclick={() => void handleDownload()}>
               <Download size={15} />
-              下載附件
+              {t('下載附件')}
             </button>
           </div>
         </div>
@@ -1102,18 +1103,18 @@
     <footer class="viewer-foot">
       <span class="foot-left">
         <span class="foot-dot"></span>
-        唯讀預覽，不會修改原始附件
+        {t('唯讀預覽，不會修改原始附件')}
       </span>
       <span class="foot-right">
         {#if mode === 'pptx' && pptxSlides > 0}
-          <span>{pptxSlides} 張投影片</span>
+          <span>{t('{n} 張投影片', { n: pptxSlides })}</span>
           <span class="foot-sep">·</span>
         {/if}
         {#if mode === 'pdf' && pdfPageCount > 0}
-          <span>{pdfPageCount} 頁</span>
+          <span>{t('{n} 頁', { n: pdfPageCount })}</span>
           <span class="foot-sep">·</span>
         {/if}
-        需要編輯請下載後使用本機程式{#if officeAvailable}，或交給 OnlyOffice{/if}
+        {t('需要編輯請下載後使用本機程式')}{#if officeAvailable}{t('，或交給 OnlyOffice')}{/if}
       </span>
     </footer>
   </div>

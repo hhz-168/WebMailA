@@ -14,6 +14,8 @@
  * Stored values from before multi-theme ('light' | 'dark' | 'system')
  * are still valid ids, so an existing choice is never reset.
  */
+import { t } from './i18n.svelte'
+
 export type ThemeId =
   | 'light'
   | 'outlook'
@@ -45,8 +47,12 @@ export interface ThemeMeta {
 export const THEME_CATALOG: ThemeMeta[] = [
   {
     id: 'light',
-    label: '暖紙淺色',
-    hint: '暖紙編輯風',
+    get label() {
+      return t('暖紙淺色')
+    },
+    get hint() {
+      return t('暖紙編輯風')
+    },
     scheme: 'light',
     swatch: { sidebar: '#11241c', paper: '#f6f2ea', card: '#fffefb', accent: '#1e5b48', ink: '#14211a' },
     metaColor: '#132019',
@@ -54,8 +60,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'outlook',
-    label: 'Outlook 藍',
-    hint: '白底藍色，近 Outlook',
+    get label() {
+      return t('Outlook 藍')
+    },
+    get hint() {
+      return t('白底藍色，近 Outlook')
+    },
     scheme: 'light',
     swatch: { sidebar: '#0b2f52', paper: '#eaf1f8', card: '#ffffff', accent: '#0f6cbd', ink: '#12212f' },
     metaColor: '#0b2f52',
@@ -63,8 +73,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'sakura',
-    label: '櫻花粉',
-    hint: '粉白櫻色，柔和明亮',
+    get label() {
+      return t('櫻花粉')
+    },
+    get hint() {
+      return t('粉白櫻色，柔和明亮')
+    },
     scheme: 'light',
     swatch: { sidebar: '#4a1626', paper: '#fbeef2', card: '#fffcfd', accent: '#b03060', ink: '#33161f' },
     metaColor: '#4a1626',
@@ -72,8 +86,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'seasalt',
-    label: '海鹽青',
-    hint: '青綠海鹽，清爽淺色',
+    get label() {
+      return t('海鹽青')
+    },
+    get hint() {
+      return t('青綠海鹽，清爽淺色')
+    },
     scheme: 'light',
     swatch: { sidebar: '#0a3330', paper: '#eaf5f2', card: '#fdfffe', accent: '#0e7c74', ink: '#0f2a2a' },
     metaColor: '#0a3330',
@@ -81,8 +99,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'dark',
-    label: '深綠夜',
-    hint: '深綠夜間介面',
+    get label() {
+      return t('深綠夜')
+    },
+    get hint() {
+      return t('深綠夜間介面')
+    },
     scheme: 'dark',
     swatch: { sidebar: '#0d1d15', paper: '#101c15', card: '#1a2b21', accent: '#63b696', ink: '#e9f1ea' },
     metaColor: '#0d1712',
@@ -90,8 +112,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'midnight',
-    label: '午夜藍',
-    hint: '深藍夜間介面',
+    get label() {
+      return t('午夜藍')
+    },
+    get hint() {
+      return t('深藍夜間介面')
+    },
     scheme: 'dark',
     swatch: { sidebar: '#081426', paper: '#0b1728', card: '#142a47', accent: '#6cb2f0', ink: '#e6eef8' },
     metaColor: '#081426',
@@ -99,8 +125,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'graphite',
-    label: '石墨灰',
-    hint: '中性深灰，低彩度',
+    get label() {
+      return t('石墨灰')
+    },
+    get hint() {
+      return t('中性深灰，低彩度')
+    },
     scheme: 'dark',
     swatch: { sidebar: '#0c0c0c', paper: '#161616', card: '#262626', accent: '#9fc7b8', ink: '#ececec' },
     metaColor: '#0c0c0c',
@@ -108,8 +138,12 @@ export const THEME_CATALOG: ThemeMeta[] = [
   },
   {
     id: 'lavender',
-    label: '薰衣草紫',
-    hint: '深紫夜間介面',
+    get label() {
+      return t('薰衣草紫')
+    },
+    get hint() {
+      return t('深紫夜間介面')
+    },
     scheme: 'dark',
     swatch: { sidebar: '#171130', paper: '#1a1530', card: '#2a2350', accent: '#c0a8f0', ink: '#efeaf9' },
     metaColor: '#171130',

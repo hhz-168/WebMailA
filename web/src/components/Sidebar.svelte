@@ -33,6 +33,8 @@
   import { isImeComposing } from '@/lib/ime'
   import { tailPath } from '@/lib/format'
   import { displayModeState } from '@/lib/displayMode.svelte'
+  import { folderLabel } from '@/lib/format'
+  import { t } from '@/lib/i18n.svelte'
 
   export interface SidebarFolderRef {
     /** Display path on the server (null when the special folder does not exist yet). */
@@ -131,29 +133,21 @@
       if (id === 'drafts') {
         return {
           id,
-          label: '草稿',
+          label: folderLabel(id),
           icon: FOLDER_ICONS[id],
-          hint: `${total} 封草稿`,
+          hint: t('{n} 封草稿', { n: total }),
           count: total,
           countKind: total > 0 ? 'total' : 'none'
         }
       }
       return {
         id,
-        label:
-          id === 'inbox'
-            ? '收件匣'
-            : id === 'starred'
-              ? '已加星號'
-              : id === 'sent'
-                ? '已寄出'
-                : id === 'archive'
-                  ? '封存'
-                  : id === 'junk'
-                    ? '垃圾郵件'
-                    : '刪除的郵件',
+        label: folderLabel(id),
         icon: FOLDER_ICONS[id],
-        hint: id === 'inbox' ? `${unread} 封未讀` : `${unread} 封未讀 · 共 ${total} 封`,
+        hint:
+          id === 'inbox'
+            ? t('{n} 封未讀', { n: unread })
+            : t('{unread} 封未讀 · 共 {total} 封', { unread, total }),
         count: unread,
         countKind: unread > 0 ? 'unread' : 'none'
       }
@@ -213,10 +207,10 @@
     const ok = await copyText(appInfo.vaultDir)
     if (ok) {
       copied = true
-      pushToast('已複製 Markdown 郵件庫路徑', 'success', appInfo.vaultDir)
+      pushToast(t('已複製 Markdown 郵件庫路徑'), 'success', appInfo.vaultDir)
       setTimeout(() => (copied = false), 1600)
     } else {
-      pushToast('無法存取剪貼簿', 'error')
+      pushToast(t('無法存取剪貼簿'), 'error')
     }
   }
 
@@ -423,33 +417,33 @@
   class="sidebar"
   class:open
   class:collapsed
-  aria-label="郵件資料夾與標籤"
+  aria-label={t('郵件資料夾與標籤')}
   aria-hidden={mobileClosed || undefined}
   inert={mobileClosed || undefined}
 >
   <div class="sidebar-glow" aria-hidden="true"></div>
 
   <div class="sidebar-top">
-    <button class="compose-btn" onclick={onCompose} title="撰寫新郵件 (C)" aria-label="撰寫新郵件">
+    <button class="compose-btn" onclick={onCompose} title={t('撰寫新郵件 (C)')} aria-label={t('撰寫新郵件')}>
       <span class="compose-icon"><SquarePen size={17} strokeWidth={2.2} /></span>
-      <span class="compose-label">新增郵件</span>
+      <span class="compose-label">{t('新增郵件')}</span>
       <span class="kbd kbd-dark compose-kbd">C</span>
     </button>
     <button
       type="button"
       class="collapse-btn"
       onclick={onToggleCollapsed}
-      title={collapsed ? '展開左欄' : '折疊左欄'}
-      aria-label={collapsed ? '展開左欄' : '折疊左欄'}
+      title={collapsed ? t('展開左欄') : t('折疊左欄')}
+      aria-label={collapsed ? t('展開左欄') : t('折疊左欄')}
       aria-expanded={!collapsed}
     >
       {#if collapsed}<PanelLeftOpen size={16} />{:else}<PanelLeftClose size={16} />{/if}
-      {#if !collapsed}<span>折疊左欄</span>{/if}
+      {#if !collapsed}<span>{t('折疊左欄')}</span>{/if}
     </button>
   </div>
 
-  <nav class="sidebar-scroll scroll-dark scroll-area" aria-label="資料夾" onkeydown={navKeydown}>
-    <div class="side-section-label">信箱</div>
+  <nav class="sidebar-scroll scroll-dark scroll-area" aria-label={t('資料夾')} onkeydown={navKeydown}>
+    <div class="side-section-label">{t('信箱')}</div>
     <ul class="nav-list">
       {#each folderRows as row (row.id)}
         {@const Icon = row.icon}
@@ -459,6 +453,7 @@
             class="nav-item"
             class:active
             data-roving
+            data-folder={row.id}
             tabindex={active ? 0 : -1}
             class:drop-target={dropKey === `special:${row.id}`}
             onclick={() => pickFolder(row.id)}
@@ -471,7 +466,7 @@
               if (dropKey === `special:${row.id}`) dropKey = null
             }}
             ondrop={(e) => handleDrop(specialRef(row.id), e)}
-            title={collapsed ? `${row.label}（${row.hint}）` : row.hint}
+            title={collapsed ? t('{label}（{hint}）', { label: row.label, hint: row.hint }) : row.hint}
             aria-label={row.label}
             aria-current={active ? 'page' : undefined}
           >
@@ -490,7 +485,7 @@
         <span
           class="side-section-label"
           class:drop-target-label={dropKey === 'root'}
-          title="拖拉資料夾到這裡可搬到根目錄"
+          title={t('拖拉資料夾到這裡可搬到根目錄')}
           ondragover={(e) => {
             if (dragKind(e) === 'folder') {
               e.preventDefault()
@@ -511,20 +506,20 @@
             } catch {
               // ignore malformed payload
             }
-          }}>伺服器資料夾</span
+          }}>{t('伺服器資料夾')}</span
         >
         <button
           type="button"
           class="side-add-btn"
           onclick={() => onCreateFolder(null)}
-          title="在根目錄新增伺服器資料夾"
-          aria-label="新增伺服器資料夾"
+          title={t('在根目錄新增伺服器資料夾')}
+          aria-label={t('新增伺服器資料夾')}
         >
           <Plus size={13} strokeWidth={2.4} />
         </button>
       </div>
       {#if customFolders.length === 0}
-        <div class="labels-empty">尚無自訂伺服器資料夾，點 + 建立，或在資料夾上按右鍵建子資料夾。</div>
+        <div class="labels-empty">{t('尚無自訂伺服器資料夾，點 + 建立，或在資料夾上按右鍵建子資料夾。')}</div>
       {/if}
       {#if collapsed}
         <!-- Icon rail: hierarchy cannot be drawn at 64px, so list the
@@ -586,8 +581,8 @@
                     },
                     e
                   )}
-                title={`${folder.imapName ?? folder.name ?? folder.id}：${displayModeState.mode === 'single' ? (folder.emailUnread ?? folder.unread) : folder.unread} 封未讀 · 共 ${displayModeState.mode === 'single' ? (folder.emailTotal ?? folder.total) : folder.total} 封`}
-                aria-label={`資料夾 ${folder.imapName ?? folder.name ?? folder.id}`}
+                title={t('{name}：{unread} 封未讀 · 共 {total} 封', { name: folder.imapName ?? folder.name ?? folder.id, unread: displayModeState.mode === 'single' ? (folder.emailUnread ?? folder.unread) : folder.unread, total: displayModeState.mode === 'single' ? (folder.emailTotal ?? folder.total) : folder.total })}
+                aria-label={t('資料夾 {name}', { name: folder.imapName ?? folder.name ?? folder.id })}
                 aria-current={active ? 'page' : undefined}
               >
                 <Folder size={17} strokeWidth={active ? 2.25 : 1.9} class="nav-icon" />
@@ -600,7 +595,7 @@
           {/each}
         </ul>
       {:else}
-        <ul class="nav-list folder-tree" role="tree" aria-label="伺服器資料夾樹">
+        <ul class="nav-list folder-tree" role="tree" aria-label={t('伺服器資料夾樹')}>
           {#each treeRows as row (row.node.path)}
             {@const node = row.node}
             {@const active = !activeLabel && node.folderId !== null && activeFolder === node.folderId}
@@ -679,8 +674,8 @@
                     class="tree-toggle"
                     class:expanded={row.expanded}
                     onclick={() => toggleTreeNode(node.path)}
-                    title={row.expanded ? `收合「${node.path}」` : `展開「${node.path}」`}
-                    aria-label={row.expanded ? `收合 ${node.path}` : `展開 ${node.path}`}
+                    title={row.expanded ? t('收合「{path}」', { path: node.path }) : t('展開「{path}」', { path: node.path })}
+                    aria-label={row.expanded ? t('收合 {path}', { path: node.path }) : t('展開 {path}', { path: node.path })}
                     aria-expanded={row.expanded}
                   >
                     <ChevronRight size={13} strokeWidth={2.4} />
@@ -698,9 +693,9 @@
                     else if (row.hasChildren) toggleTreeNode(node.path)
                   }}
                   title={node.selectable
-                    ? `${node.path}：${node.unread} 封未讀 · 共 ${node.total} 封`
-                    : `${node.path}（上層資料夾，未同步或不可選取，點擊展開/收合）`}
-                  aria-label={`資料夾 ${node.path}`}
+                    ? t('{path}：{unread} 封未讀 · 共 {total} 封', { path: node.path, unread: node.unread, total: node.total })
+                    : t('{path}（上層資料夾，未同步或不可選取，點擊展開/收合）', { path: node.path })}
+                  aria-label={t('資料夾 {name}', { name: node.path })}
                   aria-current={active ? 'page' : undefined}
                 >
                   {#if row.hasChildren && row.expanded}
@@ -710,7 +705,7 @@
                   {/if}
                   <span class="nav-label">{node.name}</span>
                   {#if badge > 0}
-                    <span class="nav-count" title={!row.expanded && row.hasChildren ? `含子資料夾共 ${badge} 封未讀` : undefined}>{badge}</span>
+                    <span class="nav-count" title={!row.expanded && row.hasChildren ? t('含子資料夾共 {n} 封未讀', { n: badge }) : undefined}>{badge}</span>
                   {/if}
                 </button>
               </div>
@@ -723,15 +718,15 @@
     <div class="side-divider"></div>
 
     <div class="side-section-head">
-      <span class="side-section-label">標籤</span>
+      <span class="side-section-label">{t('標籤')}</span>
       <span class="side-section-head-right">
-        <span class="side-section-meta">{labels.length} 個</span>
+        <span class="side-section-meta">{t('{n} 個', { n: labels.length })}</span>
         <button
           type="button"
           class="side-add-btn"
           onclick={openCreateLabel}
-          title="新增標籤"
-          aria-label="新增標籤"
+          title={t('新增標籤')}
+          aria-label={t('新增標籤')}
         >
           <Plus size={13} strokeWidth={2.4} />
         </button>
@@ -739,15 +734,15 @@
     </div>
 
     {#if editor}
-      <div class="label-editor" data-shortcut-shield bind:this={editorEl} use:popover={{ anchor: editorAnchor }} role="dialog" aria-label={editor.mode === 'create' ? '新增標籤' : '編輯標籤'}>
-        <div class="label-editor-title">{editor.mode === 'create' ? '新增標籤' : `編輯標籤「${editor.label.name}」`}</div>
+      <div class="label-editor" data-shortcut-shield bind:this={editorEl} use:popover={{ anchor: editorAnchor }} role="dialog" aria-label={editor.mode === 'create' ? t('新增標籤') : t('編輯標籤')}>
+        <div class="label-editor-title">{editor.mode === 'create' ? t('新增標籤') : t('編輯標籤「{name}」', { name: editor.label.name })}</div>
         <input
           bind:this={editorInputEl}
           bind:value={editorName}
           class="label-editor-input"
           type="text"
-          placeholder="標籤名稱"
-          aria-label="標籤名稱"
+          placeholder={t('標籤名稱')}
+          aria-label={t('標籤名稱')}
           maxlength="40"
           onkeydown={(e) => {
             if (e.key === 'Enter' && !isImeComposing(e)) {
@@ -759,7 +754,7 @@
             }
           }}
         />
-        <div class="label-palette" role="radiogroup" aria-label="標籤顏色">
+        <div class="label-palette" role="radiogroup" aria-label={t('標籤顏色')}>
           {#each LABEL_COLORS as color (color)}
             <button
               type="button"
@@ -767,29 +762,29 @@
               class:selected={editorColor === color}
               style:background={color}
               title={color}
-              aria-label={`顏色 ${color}`}
+              aria-label={t('顏色 {color}', { color })}
               aria-checked={editorColor === color}
               role="radio"
               onclick={() => (editorColor = color)}
             ></button>
           {/each}
-          <input type="color" class="palette-custom" bind:value={editorColor} title="自選顏色" aria-label="自選顏色" />
+          <input type="color" class="palette-custom" bind:value={editorColor} title={t('自選顏色')} aria-label={t('自選顏色')} />
         </div>
         <div class="label-editor-actions">
           {#if editor.mode === 'edit'}
             <button type="button" class="editor-btn danger" disabled={editorBusy} onclick={() => void deleteFromEditor()}>
-              刪除
+              {t('刪除')}
             </button>
           {/if}
           <span class="editor-spacer"></span>
-          <button type="button" class="editor-btn" disabled={editorBusy} onclick={() => (editor = null)}>取消</button>
+          <button type="button" class="editor-btn" disabled={editorBusy} onclick={() => (editor = null)}>{t('取消')}</button>
           <button
             type="button"
             class="editor-btn primary"
             disabled={editorBusy || !editorName.trim()}
             onclick={() => void saveEditor()}
           >
-            {editor.mode === 'create' ? '建立' : '儲存'}
+            {editor.mode === 'create' ? t('建立') : t('儲存')}
           </button>
         </div>
       </div>
@@ -810,9 +805,9 @@
               openEditLabel(label, e.currentTarget as HTMLElement)
             }}
             title={collapsed
-              ? `標籤「${label.name}」：${displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread} 封未讀 / 共 ${displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total} 封`
-              : `${label.name}：${displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread} 封未讀 / 共 ${displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total} 封（右鍵編輯）`}
-            aria-label={`標籤 ${label.name}`}
+              ? t('標籤「{name}」：{unread} 封未讀 / 共 {total} 封', { name: label.name, unread: displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread, total: displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total })
+              : t('{name}：{unread} 封未讀 / 共 {total} 封（右鍵編輯）', { name: label.name, unread: displayModeState.mode === 'single' ? (label.emailUnread ?? label.unread) : label.unread, total: displayModeState.mode === 'single' ? (label.emailTotal ?? label.total) : label.total })}
+            aria-label={t('標籤 {name}', { name: label.name })}
             aria-current={active ? 'page' : undefined}
           >
             <span class="label-dot" style:background={safeLabelColor(label.color)}></span>
@@ -828,8 +823,8 @@
               type="button"
               class="label-row-btn"
               tabindex="-1"
-              title={`編輯標籤「${label.name}」（改名/改色/刪除）`}
-              aria-label={`編輯標籤 ${label.name}`}
+              title={t('編輯標籤「{name}」（改名/改色/刪除）', { name: label.name })}
+              aria-label={t('編輯標籤 {name}', { name: label.name })}
               onclick={(e) => openEditLabel(label, e.currentTarget as HTMLElement)}
             >
               <Pencil size={12} />
@@ -838,8 +833,8 @@
               type="button"
               class="label-row-btn danger"
               tabindex="-1"
-              title={`刪除標籤「${label.name}」（只移除標記，不刪郵件）`}
-              aria-label={`刪除標籤 ${label.name}`}
+              title={t('刪除標籤「{name}」（只移除標記，不刪郵件）', { name: label.name })}
+              aria-label={t('刪除標籤 {name}', { name: label.name })}
               onclick={() => void onDeleteLabel(label)}
             >
               <Trash2 size={12} />
@@ -848,7 +843,7 @@
         </li>
       {/each}
       {#if labels.length === 0}
-        <li class="labels-empty">尚無標籤，點右上 + 建立，或在工具列標籤選單輸入名稱建立。</li>
+        <li class="labels-empty">{t('尚無標籤，點右上 + 建立，或在工具列標籤選單輸入名稱建立。')}</li>
       {/if}
     </ul>
 
@@ -857,9 +852,9 @@
     <div class="side-note">
       <div class="side-note-row">
         <AtSign size={13} />
-        <span>每封郵件都是一個 Markdown 檔</span>
+        <span>{t('每封郵件都是一個 Markdown 檔')}</span>
       </div>
-      <p>郵件、附件與修改紀錄都留在你的硬碟裡，隨時可以用任何編輯器打開，也能用 Git 備份。</p>
+      <p>{t('郵件、附件與修改紀錄都留在你的硬碟裡，隨時可以用任何編輯器打開，也能用 Git 備份。')}</p>
     </div>
   </nav>
 
@@ -867,27 +862,27 @@
     <div class="vault-head">
       <span class="vault-icon"><Database size={15} strokeWidth={2} /></span>
       <div class="vault-title">
-        <strong>Markdown 郵件庫</strong>
-        <span>{appInfo.demo ? '示範資料 · 可自由操作' : '本機資料庫'} · v{appInfo.version}</span>
+        <strong>{t('Markdown 郵件庫')}</strong>
+        <span>{appInfo.demo ? t('示範資料 · 可自由操作') : t('本機資料庫')} · v{appInfo.version}</span>
       </div>
     </div>
     <button
       class="vault-path"
       onclick={copyVaultPath}
-      title={`${appInfo.vaultDir}\n點擊複製完整路徑`}
-      aria-label={`Markdown 郵件庫路徑 ${appInfo.vaultDir}，點擊複製`}
+      title={t('{path}\n點擊複製完整路徑', { path: appInfo.vaultDir })}
+      aria-label={t('Markdown 郵件庫路徑 {path}，點擊複製', { path: appInfo.vaultDir })}
     >
       <span class="vault-path-text">{tailPath(appInfo.vaultDir)}</span>
       <span class="vault-copy" class:copied aria-hidden="true">{copied ? '✓' : ''}<Copy size={12} /></span>
     </button>
     <div class="vault-stats">
-      <span class="vault-stat" title="虛擬化清單：只有目前視窗內的項目會出現在 DOM 中">
+      <span class="vault-stat" title={t('虛擬化清單：只有目前視窗內的項目會出現在 DOM 中')}>
         <Zap size={12} />
-        僅渲染 {perfStats.renderedItems}/{perfStats.totalItems} 封
+        {t('僅渲染 {rendered}/{total} 封', { rendered: perfStats.renderedItems, total: perfStats.totalItems })}
       </span>
-      <span class="vault-stat" title="圖片只在進入可視區域時才向伺服器載入">
+      <span class="vault-stat" title={t('圖片只在進入可視區域時才向伺服器載入')}>
         <ImageIcon size={12} />
-        載入 {perfStats.loadedImages} 張圖
+        {t('載入 {n} 張圖', { n: perfStats.loadedImages })}
       </span>
     </div>
   </div>
@@ -1082,6 +1077,48 @@
     opacity: 1;
     color: var(--forest);
   }
+
+  /* Semantic folder icon colours (Outlook-style). The sidebar band is
+     dark in every theme, so inactive icons use the bright -on-dark
+     values; the active row is a light cream pill in every theme, so
+     it switches to the darker -on-light values for contrast. */
+  .sidebar {
+    --folder-inbox-on-dark: #7cc4ff;
+    --folder-inbox-on-light: #0f6cbd;
+    --folder-starred-on-dark: #ffd34d;
+    --folder-starred-on-light: #a16207;
+    --folder-sent-on-dark: #6ee7a0;
+    --folder-sent-on-light: #15803d;
+    --folder-drafts-on-dark: #c3cad4;
+    --folder-drafts-on-light: #5b6675;
+    --folder-archive-on-dark: #5fd68b;
+    --folder-archive-on-light: #166534;
+    --folder-junk-on-dark: #ffb84d;
+    --folder-junk-on-light: #b45309;
+    --folder-trash-on-dark: #ff8a7a;
+    --folder-trash-on-light: #c81e1e;
+    --folder-custom-on-dark: #ffcf6b;
+    --folder-custom-on-light: #b45309;
+  }
+  .nav-item[data-folder='inbox'] :global(.nav-icon) { color: var(--folder-inbox-on-dark); }
+  .nav-item[data-folder='starred'] :global(.nav-icon) { color: var(--folder-starred-on-dark); }
+  .nav-item[data-folder='sent'] :global(.nav-icon) { color: var(--folder-sent-on-dark); }
+  .nav-item[data-folder='drafts'] :global(.nav-icon) { color: var(--folder-drafts-on-dark); }
+  .nav-item[data-folder='archive'] :global(.nav-icon) { color: var(--folder-archive-on-dark); }
+  .nav-item[data-folder='junk'] :global(.nav-icon) { color: var(--folder-junk-on-dark); }
+  .nav-item[data-folder='trash'] :global(.nav-icon) { color: var(--folder-trash-on-dark); }
+  .nav-item.active[data-folder='inbox'] :global(.nav-icon) { color: var(--folder-inbox-on-light); }
+  .nav-item.active[data-folder='starred'] :global(.nav-icon) { color: var(--folder-starred-on-light); }
+  .nav-item.active[data-folder='sent'] :global(.nav-icon) { color: var(--folder-sent-on-light); }
+  .nav-item.active[data-folder='drafts'] :global(.nav-icon) { color: var(--folder-drafts-on-light); }
+  .nav-item.active[data-folder='archive'] :global(.nav-icon) { color: var(--folder-archive-on-light); }
+  .nav-item.active[data-folder='junk'] :global(.nav-icon) { color: var(--folder-junk-on-light); }
+  .nav-item.active[data-folder='trash'] :global(.nav-icon) { color: var(--folder-trash-on-light); }
+  /* Custom server folders: restrained amber folder, same dark/light split. */
+  .nav-item:not([data-folder]) :global(.nav-icon),
+  .tree-item :global(.nav-icon) { color: var(--folder-custom-on-dark); }
+  .nav-item.active:not([data-folder]) :global(.nav-icon),
+  .tree-row.active .tree-item :global(.nav-icon) { color: var(--folder-custom-on-light); }
 
   .nav-label {
     flex: 1;

@@ -21,6 +21,7 @@
   } from '@/lib/notifications.svelte'
   import { popover, swallowNextClick } from '@/lib/popover'
   import { isImeComposing } from '@/lib/ime'
+  import { currentLocale, intlLocale, t } from '@/lib/i18n.svelte'
 
   interface Props {
     onOpenNotification: (notification: AppNotification) => void
@@ -45,12 +46,12 @@
 
   function relativeTime(ts: number): string {
     const diff = Date.now() - ts
-    if (diff < 60_000) return '剛剛'
-    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分鐘前`
-    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小時前`
+    if (diff < 60_000) return t('剛剛')
+    if (diff < 3_600_000) return t('{n} 分鐘前', { n: Math.floor(diff / 60_000) })
+    if (diff < 86_400_000) return t('{n} 小時前', { n: Math.floor(diff / 3_600_000) })
     const d = new Date(ts)
     const sameYear = d.getFullYear() === new Date().getFullYear()
-    return d.toLocaleDateString('zh-TW', {
+    return d.toLocaleDateString(intlLocale(), {
       ...(sameYear ? {} : { year: 'numeric' }),
       month: 'numeric',
       day: 'numeric'
@@ -122,10 +123,10 @@
     class="icon-btn notif-bell"
     bind:this={bellEl}
     onclick={toggle}
-    aria-label={unread > 0 ? `通知中心，${unread} 則未讀` : '通知中心'}
+    aria-label={unread > 0 ? t('通知中心，{n} 則未讀', { n: unread }) : t('通知中心')}
     aria-haspopup="dialog"
     aria-expanded={open}
-    title="通知中心"
+    title={t('通知中心')}
   >
     <Bell size={18} strokeWidth={2} />
     {#if unread > 0}
@@ -137,16 +138,16 @@
     <div
       class="notif-panel"
       role="dialog"
-      aria-label="通知中心"
+      aria-label={t('通知中心')}
       data-shortcut-shield
       tabindex="-1"
       bind:this={panelEl}
       use:popover={{ anchor: bellEl, align: 'end', zIndex: 90 }}
     >
       <div class="notif-head">
-        <span class="notif-title">通知</span>
+        <span class="notif-title">{t('通知')}</span>
         {#if unread > 0}
-          <span class="notif-unread-count">{unread} 則未讀</span>
+          <span class="notif-unread-count">{t('{n} 則未讀', { n: unread })}</span>
         {/if}
         <span class="notif-head-spacer"></span>
         <button
@@ -154,17 +155,17 @@
           class="notif-head-btn"
           onclick={() => markAllNotificationsRead()}
           disabled={unread === 0}
-          title="全部標記為已讀"
+          title={t('全部標記為已讀')}
         >
-          <CheckCheck size={14} /> 全部已讀
+          <CheckCheck size={14} /> {t('全部已讀')}
         </button>
         <button
           type="button"
           class="notif-head-btn"
           onclick={() => clearNotifications()}
           disabled={notificationItems.length === 0}
-          title="清除全部通知"
-          aria-label="清除全部通知"
+          title={t('清除全部通知')}
+          aria-label={t('清除全部通知')}
         >
           <Trash2 size={14} />
         </button>
@@ -173,8 +174,8 @@
       {#if notificationItems.length === 0}
         <div class="notif-empty">
           <CircleAlert size={22} strokeWidth={1.6} />
-          <p>目前沒有通知</p>
-          <span>新信、同步錯誤、寄送失敗與行事曆邀請會出現在這裡</span>
+          <p>{t('目前沒有通知')}</p>
+          <span>{t('新信、同步錯誤、寄送失敗與行事曆邀請會出現在這裡')}</span>
         </div>
       {:else}
         <div class="notif-list scroll-area">
@@ -197,7 +198,7 @@
                 <span class="notif-time">{relativeTime(notification.createdAt)}</span>
               </span>
               {#if !notification.read}
-                <span class="notif-dot" aria-label="未讀"></span>
+                <span class="notif-dot" aria-label={t('未讀')}></span>
               {/if}
             </button>
           {/each}

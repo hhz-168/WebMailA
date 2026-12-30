@@ -1,3 +1,4 @@
+import { currentLocale, t } from './i18n.svelte'
 import type { BulkAction, DisplayMode, ThreadSummary } from './types'
 
 export type TargetMode = 'checked' | 'opened' | 'none'
@@ -63,10 +64,20 @@ const NO_LABEL = new Set(['trash', 'junk', 'drafts'])
 
 function folderReason(
   folders: string[],
-  verb: string,
+  verbSource: string,
   targets: ThreadSummary[] = [],
   displayMode: DisplayMode = 'thread'
 ): string {
+  // English needs the passive form ("cannot be archived"); the
+  // context-suffixed keys carry it without changing the zh wording.
+  const verb =
+    currentLocale() === 'en'
+      ? verbSource === '封存'
+        ? t('封存（被動式）')
+        : verbSource === '回報為垃圾郵件'
+          ? t('回報為垃圾郵件（被動式）')
+          : t('加上標籤（被動式）')
+      : t(verbSource)
   if (folders.length === 1) {
     switch (folders[0]) {
       case 'sent':
@@ -74,24 +85,29 @@ function folderReason(
         // mail you sent to yourself, which lives in both the inbox
         // and Sent — reads as "inbox mail that refuses to archive"
         // unless the reason names the sent copy inside the thread.
-        return targets.some((t) => t.messageCount > 1)
-          ? `這個對話包含已寄出的副本（寄給自己的信會同時有收件匣與已寄出兩份），最新一封在「已寄出」，所以不能${verb}；可改用刪除或搬移到其他資料夾`
-          : `已寄出的郵件不能${verb}`
+        return targets.some((item) => item.messageCount > 1)
+          ? t(
+              '這個對話包含已寄出的副本（寄給自己的信會同時有收件匣與已寄出兩份），最新一封在「已寄出」，所以不能{verb}；可改用刪除或搬移到其他資料夾',
+              { verb }
+            )
+          : t('已寄出的郵件不能{verb}', { verb })
       case 'drafts':
-        return `草稿不能${verb}，請先寄出或刪除草稿`
+        return t('草稿不能{verb}，請先寄出或刪除草稿', { verb })
       case 'trash':
-        return `「刪除的郵件」裡的郵件不能${verb}，請先還原`
+        return t('「刪除的郵件」裡的郵件不能{verb}，請先還原', { verb })
       case 'junk':
-        return `垃圾郵件不能${verb}，請先標示為不是垃圾郵件`
+        return t('垃圾郵件不能{verb}，請先標示為不是垃圾郵件', { verb })
       case 'archive':
-        return `已封存的郵件不能再${verb}`
+        return t('已封存的郵件不能再{verb}', { verb })
       default:
-        return displayMode === 'single' ? `目前的郵件不能${verb}` : `目前的對話不能${verb}`
+        return displayMode === 'single'
+          ? t('目前的郵件不能{verb}', { verb })
+          : t('目前的對話不能{verb}', { verb })
     }
   }
   return displayMode === 'single'
-    ? `選取的郵件來自不同資料夾，不能一起${verb}；請分開處理`
-    : `選取的對話來自不同資料夾，不能一起${verb}；請分開處理`
+    ? t('選取的郵件來自不同資料夾，不能一起{verb}；請分開處理', { verb })
+    : t('選取的對話來自不同資料夾，不能一起{verb}；請分開處理', { verb })
 }
 
 export function targetCapabilities(
@@ -123,17 +139,17 @@ export function targetCapabilities(
     canRestoreToInbox,
     restoreLabel:
       folders.length === 1 && folders[0] === 'junk'
-        ? '不是垃圾郵件'
+        ? t('不是垃圾郵件')
         : folders.length === 1 && folders[0] === 'trash'
-          ? '還原'
-          : '移回收件匣',
+          ? t('還原')
+          : t('移回收件匣'),
     canArchive: none(NO_ARCHIVE),
     archiveReason: folderReason(folders, '封存', targets, displayMode),
     canJunk: none(NO_JUNK),
     junkReason: folderReason(folders, '回報為垃圾郵件', targets, displayMode),
     canTrash: targets.length > 0 && folders.every((f) => !PERMANENT_DELETE.has(f)),
     canDeletePermanently,
-    deleteLabel: allDrafts ? '刪除草稿' : '永久刪除',
+    deleteLabel: allDrafts ? t('刪除草稿') : t('永久刪除'),
     canMarkRead: !allDrafts && targets.some((t) => t.unread),
     canMarkUnread: !allDrafts && targets.some((t) => !t.unread),
     canStar: targets.length > 0 && !allDrafts,
@@ -182,14 +198,14 @@ export function threadQuickActions(
     archiveAction: restorable ? 'inbox' : none(NO_ARCHIVE) ? 'archive' : null,
     archiveLabel: restorable
       ? folder === 'junk'
-        ? '不是垃圾郵件，移至收件匣'
+        ? t('不是垃圾郵件，移至收件匣')
         : folder === 'trash'
-          ? '還原至收件匣'
-          : '移回收件匣'
-      : '封存',
+          ? t('還原至收件匣')
+          : t('移回收件匣')
+      : t('封存'),
     deleteAction: every(PERMANENT_DELETE) ? 'delete' : 'trash',
     deleteLabel:
-      folder === 'drafts' ? '刪除草稿' : every(PERMANENT_DELETE) ? '永久刪除' : '刪除',
+      folder === 'drafts' ? t('刪除草稿') : every(PERMANENT_DELETE) ? t('永久刪除') : t('刪除'),
     canJunk: none(NO_JUNK),
     canMarkReadToggle: folder !== 'drafts',
     canStar: folder !== 'drafts'
@@ -524,9 +540,23 @@ export function bulkConfirmMessage(
   displayMode: DisplayMode = 'thread'
 ): string {
   const verb =
-    action === 'archive' ? '封存' : action === 'trash' ? '移至「刪除的郵件」' : '移至垃圾郵件'
-  const unit = displayMode === 'single' ? `${count} 封郵件` : `${count} 個對話`
-  return `確定要將選取的 ${unit}${verb}嗎？完成後可用通知上的「復原」移回原位置。`
+    action === 'archive'
+      ? t('封存')
+      : action === 'trash'
+        ? t('移至「刪除的郵件」')
+        : t('移至垃圾郵件')
+  const unit =
+    displayMode === 'single'
+      ? count === 1
+        ? t('1 封郵件')
+        : t('{n} 封郵件', { n: count })
+      : count === 1
+        ? t('1 個對話')
+        : t('{n} 個對話', { n: count })
+  return t('確定要將選取的 {unit}{verb}嗎？完成後可用通知上的「復原」移回原位置。', {
+    unit,
+    verb
+  })
 }
 
 /** Actions whose toast offers one-click undo back to the origin folder. */

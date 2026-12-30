@@ -1,3 +1,4 @@
+import { t } from './i18n.svelte'
 import type { ImapFolderInfo } from './types'
 
 /**
@@ -69,15 +70,17 @@ export function rewritePathPrefix(
 /** Validate one leaf segment; returns an error message or null. */
 export function validateFolderName(name: string, delimiter: string): string | null {
   const trimmed = name.trim()
-  if (!trimmed) return '資料夾名稱不能是空的'
-  if (trimmed.length > 100) return '資料夾名稱太長（最多 100 個字）'
+  if (!trimmed) return t('資料夾名稱不能是空的')
+  if (trimmed.length > 100) return t('資料夾名稱太長（最多 100 個字）')
   if (delimiter && trimmed.includes(delimiter)) {
-    return `名稱不能包含階層分隔符「${delimiter}」；要建子資料夾請在父資料夾上按右鍵選「新增子資料夾」`
+    return t('名稱不能包含階層分隔符「{delimiter}」；要建子資料夾請在父資料夾上按右鍵選「新增子資料夾」', {
+      delimiter
+    })
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return '名稱不能包含控制字元'
-  if (trimmed.includes('"') || trimmed.includes('\\')) return '名稱不能包含引號或反斜線'
-  if (trimmed.toLowerCase() === 'inbox') return 'INBOX 是系統保留名稱，不能使用'
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return t('名稱不能包含控制字元')
+  if (trimmed.includes('"') || trimmed.includes('\\')) return t('名稱不能包含引號或反斜線')
+  if (trimmed.toLowerCase() === 'inbox') return t('INBOX 是系統保留名稱，不能使用')
   return null
 }
 

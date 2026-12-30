@@ -1,4 +1,5 @@
 import { apiUrl } from './api'
+import { listSeparator, t } from './i18n.svelte'
 import { isRemoteImageUrl } from './markdown'
 import { highlightSearchInDom } from './searchHighlight'
 import type { Attachment } from './types'
@@ -12,15 +13,18 @@ export interface HtmlViewOptions {
   searchTerms?: string[]
 }
 
-const PLACEHOLDER_SVG =
-  'data:image/svg+xml;charset=utf-8,' +
-  encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="120">' +
-      '<rect width="100%" height="100%" fill="#eef1ee"/>' +
-      '<rect x="1" y="1" width="598" height="118" fill="none" stroke="#9aa79d" stroke-dasharray="6 4"/>' +
-      '<text x="50%" y="52%" font-family="sans-serif" font-size="15" fill="#5b6a5f" text-anchor="middle">遠端圖片已封鎖（點上方「顯示圖片」顯示）</text>' +
-      '</svg>'
+function placeholderSvg(): string {
+  return (
+    'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="120">' +
+        '<rect width="100%" height="100%" fill="#eef1ee"/>' +
+        '<rect x="1" y="1" width="598" height="118" fill="none" stroke="#9aa79d" stroke-dasharray="6 4"/>' +
+        `<text x="50%" y="52%" font-family="sans-serif" font-size="15" fill="#5b6a5f" text-anchor="middle">${t('遠端圖片已封鎖（點上方「顯示圖片」顯示）')}</text>` +
+        '</svg>'
+    )
   )
+}
 
 /** Count remote images in raw mail HTML (for the opt-in banner).
  * Covers quoted and unquoted attributes, srcset/data-src lazy
@@ -129,7 +133,8 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     if (!/^cid:/i.test(raw.trim())) return null
     return cidMap.get(decodeCid(raw.trim().slice(4))) ?? null
   }
-  const blockedTitle = '遠端圖片已封鎖，點上方「顯示圖片」顯示'
+  const blockedTitle = t('遠端圖片已封鎖，點上方「顯示圖片」顯示')
+  const PLACEHOLDER_SVG = placeholderSvg()
 
   // <base href> + meta refresh are captured before removal:
   // relative URLs resolve against the base (then the remote
@@ -202,7 +207,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       const p = doc.createElement('p')
       const a = doc.createElement('a')
       a.setAttribute('href', action)
-      a.textContent = `表單連結：${action}`
+      a.textContent = t('表單連結：{url}', { url: action })
       p.appendChild(a)
       el.replaceWith(...children, p)
     } else {
@@ -223,9 +228,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   doc.querySelectorAll('frame').forEach((el) => {
     const src = el.getAttribute('src') ?? ''
     const div = doc.createElement('div')
-    div.textContent = src
-      ? `【框架內容未載入：${src}】`
-      : '【框架內容未載入】'
+    div.textContent = src ? t('【框架內容未載入：{src}】', { src }) : t('【框架內容未載入】')
     el.replaceWith(div)
   })
   doc.querySelectorAll('frameset').forEach(unwrap)
@@ -238,7 +241,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     const p = doc.createElement('p')
     const a = doc.createElement('a')
     a.setAttribute('href', refreshUrl)
-    a.textContent = `此郵件要求轉址至：${refreshUrl}`
+    a.textContent = t('此郵件要求轉址至：{url}', { url: refreshUrl })
     p.appendChild(a)
     doc.body.insertBefore(p, doc.body.firstChild)
   }
@@ -268,13 +271,13 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
         ?.getAttribute('value') ?? ''
     const src = resolveUrl(el.getAttribute('src') ?? el.getAttribute('data') ?? paramSrc)
     const div = doc.createElement('div')
-    div.textContent = src ? `【嵌入內容已封鎖：${src}】` : '【嵌入內容已封鎖】'
+    div.textContent = src ? t('【嵌入內容已封鎖：{src}】', { src }) : t('【嵌入內容已封鎖】')
     el.replaceWith(div)
   })
   doc.querySelectorAll('embed').forEach((el) => {
     const src = el.getAttribute('src') ?? ''
     const div = doc.createElement('div')
-    div.textContent = src ? `【嵌入內容已封鎖：${src}】` : '【嵌入內容已封鎖】'
+    div.textContent = src ? t('【嵌入內容已封鎖：{src}】', { src }) : t('【嵌入內容已封鎖】')
     el.replaceWith(div)
   })
   // Canvas never paints without scripts; show its fallback text.
@@ -302,7 +305,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     if (/^(https?:|mailto:)/i.test(formaction)) {
       const a = doc.createElement('a')
       a.setAttribute('href', formaction)
-      a.textContent = span.textContent?.trim() || '表單連結'
+      a.textContent = span.textContent?.trim() || t('表單連結')
       el.replaceWith(a, ' ')
     } else {
       el.replaceWith(span)
@@ -325,7 +328,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     if (select.hasAttribute('multiple') || selected.length > 1) {
       // Every chosen option is content, not just the first.
       span.textContent =
-        selected.map((o) => (o.textContent ?? '').trim()).filter(Boolean).join('、') + ' '
+        selected.map((o) => (o.textContent ?? '').trim()).filter(Boolean).join(listSeparator()) + ' '
     } else {
       const chosen = selected[0] ?? options[0]
       span.textContent = (chosen?.textContent ?? '') + ' '
@@ -350,7 +353,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
       const img = doc.createElement('img')
       const src = input.getAttribute('src') ?? ''
       if (src) img.setAttribute('src', src)
-      img.setAttribute('alt', input.getAttribute('alt') ?? '圖片按鈕')
+      img.setAttribute('alt', input.getAttribute('alt') ?? t('圖片按鈕'))
       el.replaceWith(img)
       return
     }
@@ -421,7 +424,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
             PLACEHOLDER_SVG +
             '");background-size:cover;background-repeat:no-repeat;'
         )
-        el.setAttribute('title', '遠端背景圖片已封鎖，點上方「顯示圖片」顯示')
+        el.setAttribute('title', t('遠端背景圖片已封鎖，點上方「顯示圖片」顯示'))
       } else if (!isRemoteImageUrl(bg) && !/^data:/i.test(bg)) {
         // Relative background would fetch from the app origin.
         el.removeAttribute('background')
@@ -437,7 +440,7 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
   const parkRemote = (img: Element, src: string) => {
     img.setAttribute('data-remote-src', src)
     img.setAttribute('src', PLACEHOLDER_SVG)
-    if (!img.getAttribute('alt')) img.setAttribute('alt', '遠端圖片已封鎖')
+    if (!img.getAttribute('alt')) img.setAttribute('alt', t('遠端圖片已封鎖'))
     img.setAttribute('title', blockedTitle)
   }
   doc.querySelectorAll('img').forEach((img) => {
@@ -468,8 +471,8 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     }
     if (/^cid:/i.test(src)) {
       img.setAttribute('src', PLACEHOLDER_SVG)
-      img.setAttribute('title', '內嵌圖片找不到對應附件')
-      if (!img.getAttribute('alt')) img.setAttribute('alt', '內嵌圖片找不到對應附件')
+      img.setAttribute('title', t('內嵌圖片找不到對應附件'))
+      if (!img.getAttribute('alt')) img.setAttribute('alt', t('內嵌圖片找不到對應附件'))
       return
     }
     if (isRemoteImageUrl(src)) {
@@ -484,8 +487,8 @@ export function buildHtmlSrcdoc(html: string, options: HtmlViewOptions): string 
     // Relative/unknown scheme: would resolve against the app
     // origin inside srcdoc. Park it visibly instead.
     img.setAttribute('src', PLACEHOLDER_SVG)
-    img.setAttribute('title', '圖片路徑無法載入（相對路徑）')
-    if (!img.getAttribute('alt')) img.setAttribute('alt', '圖片無法載入')
+    img.setAttribute('title', t('圖片路徑無法載入（相對路徑）'))
+    if (!img.getAttribute('alt')) img.setAttribute('alt', t('圖片無法載入'))
   })
   // <picture><source srcset>: promote to the img when it has no
   // usable src of its own, then drop sources (their srcset would

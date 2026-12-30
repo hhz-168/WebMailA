@@ -18,6 +18,8 @@
  * - stale: account/server fields changed after a successful load →
  *   old list is invalid, must retest; existing checks kept
  */
+import { t } from './i18n.svelte'
+
 export type FolderPickerState =
   | 'unconfigured'
   | 'untested'
@@ -51,17 +53,17 @@ export function folderPickerState(input: FolderPickerInput): FolderPickerState {
 export function folderPickerMessage(state: FolderPickerState): string {
   switch (state) {
     case 'unconfigured':
-      return '先完成帳號設定並測試連線成功，才能勾選同步資料夾。'
+      return t('先完成帳號設定並測試連線成功，才能勾選同步資料夾。')
     case 'untested':
-      return '尚未測試連線：先按「測試連線」或「重新整理清單」成功載入資料夾後，才能勾選。'
+      return t('尚未測試連線：先按「測試連線」或「重新整理清單」成功載入資料夾後，才能勾選。')
     case 'loading':
-      return '正在向伺服器查詢資料夾清單…'
+      return t('正在向伺服器查詢資料夾清單…')
     case 'empty':
-      return '伺服器未回傳任何資料夾，無法勾選同步資料夾；請確認帳號的 IMAP 存取已開啟後重新整理清單。'
+      return t('伺服器未回傳任何資料夾，無法勾選同步資料夾；請確認帳號的 IMAP 存取已開啟後重新整理清單。')
     case 'error':
-      return '資料夾清單載入失敗，已勾選的資料夾會保留；修正帳號設定後重試。'
+      return t('資料夾清單載入失敗，已勾選的資料夾會保留；修正帳號設定後重試。')
     case 'stale':
-      return '帳號或伺服器設定已變更，舊資料夾清單已失效；請重新測試連線載入新清單（已勾選項目先保留）。'
+      return t('帳號或伺服器設定已變更，舊資料夾清單已失效；請重新測試連線載入新清單（已勾選項目先保留）。')
     case 'ready':
       return ''
   }

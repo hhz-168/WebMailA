@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Check, CircleAlert, Info, X } from '@lucide/svelte'
   import { dismissToast, toastItems } from '@/lib/toast.svelte'
+  import { t } from '@/lib/i18n.svelte'
 </script>
 
 <div class="toast-host" aria-live="polite" aria-atomic="false">
@@ -34,7 +35,7 @@
           {toast.action.label}
         </button>
       {/if}
-      <button type="button" class="toast-close" onclick={() => dismissToast(toast.id)} aria-label="關閉通知">
+      <button type="button" class="toast-close" onclick={() => dismissToast(toast.id)} aria-label={t('關閉通知')}>
         <X size={13} strokeWidth={2.4} />
       </button>
     </div>

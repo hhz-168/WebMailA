@@ -4,6 +4,7 @@
   import type { Contact } from '@/lib/types'
   import { popover } from '@/lib/popover'
   import { isImeComposing } from '@/lib/ime'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     recipients?: string[]
@@ -18,12 +19,17 @@
   let {
     recipients = $bindable([]),
     contacts,
-    label = '收件人',
-    placeholder = '輸入姓名或 Email',
+    label,
+    placeholder,
     autofocus = false,
     onsubmit,
     onchange
   }: Props = $props()
+
+  // Defaults resolve through t() at render time so a language
+  // switch updates them (a destructured default would freeze).
+  const displayLabel = $derived(label ?? t('收件人'))
+  const displayPlaceholder = $derived(placeholder ?? t('輸入姓名或 Email'))
 
   let inputValue = $state('')
   let focused = $state(false)
@@ -89,7 +95,7 @@
     if (/[,;\n\r]/.test(text)) return commitMany(text)
     const parsed = parseRecipient(text)
     if (!parsed) {
-      error = '請輸入完整的 Email，或從建議名單中挑選'
+      error = t('請輸入完整的 Email，或從建議名單中挑選')
       return false
     }
     if (already(parsed.email)) {
@@ -138,7 +144,7 @@
     activeIndex = -1
     if (invalid.length > 0) {
       inputValue = invalid.join(', ')
-      error = `無法辨識收件人：${invalid[0]}`
+      error = t('無法辨識收件人：{name}', { name: invalid[0] })
       return false
     }
     inputValue = ''
@@ -250,7 +256,7 @@
 </script>
 
 <div class="recipient-field" class:has-error={Boolean(error)}>
-  <span class="recipient-label">{label}</span>
+  <span class="recipient-label">{displayLabel}</span>
   <div class="recipient-box" bind:this={boxEl} onclick={() => inputEl?.focus()}>
     {#each recipients as value, index (value + index)}
       {@const parsed = parseRecipient(value)}
@@ -269,8 +275,8 @@
             e.stopPropagation()
             remove(index)
           }}
-          aria-label={`移除 ${value}`}
-          title="移除"
+          aria-label={t('移除 {name}', { name: value })}
+          title={t('移除')}
         >
           <X size={11} strokeWidth={2.8} />
         </button>
@@ -286,8 +292,8 @@
       onblur={handleBlur}
       type="text"
       class="recipient-input"
-      placeholder={recipients.length === 0 ? placeholder : '新增收件人…'}
-      aria-label={label}
+      placeholder={recipients.length === 0 ? displayPlaceholder : t('新增收件人…')}
+      aria-label={displayLabel}
       autocomplete="off"
       spellcheck="false"
     />

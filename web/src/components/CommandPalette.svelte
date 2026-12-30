@@ -5,6 +5,7 @@
   import Avatar from './Avatar.svelte'
   import { isImeComposing } from '@/lib/ime'
   import { modalTrap } from '@/lib/modal'
+  import { t } from '@/lib/i18n.svelte'
 
   interface Props {
     contacts: Contact[]
@@ -43,8 +44,8 @@
     {
       id: 'compose',
       group: '指令',
-      title: '撰寫新郵件',
-      subtitle: '以 Markdown 開啟新的撰寫視窗',
+      title: t('撰寫新郵件'),
+      subtitle: t('以 Markdown 開啟新的撰寫視窗'),
       icon: SquarePen,
       hint: 'C',
       run: () => onCompose()
@@ -52,8 +53,8 @@
     {
       id: 'view',
       group: '指令',
-      title: view === 'list' ? '切換為格狀檢視' : '切換為清單檢視',
-      subtitle: view === 'list' ? '用卡片牆掃描含圖片的郵件' : '用虛擬清單快速掃讀郵件',
+      title: view === 'list' ? t('切換為格狀檢視') : t('切換為清單檢視'),
+      subtitle: view === 'list' ? t('用卡片牆掃描含圖片的郵件') : t('用虛擬清單快速掃讀郵件'),
       icon: view === 'list' ? LayoutGrid : List,
       hint: 'G',
       run: onToggleView
@@ -61,32 +62,32 @@
     {
       id: 'read-all',
       group: '指令',
-      title: '將目前篩選範圍全部標示為已讀',
-      subtitle: '包含尚未載入的郵件，一次清除未讀標記',
+      title: t('將目前篩選範圍全部標示為已讀'),
+      subtitle: t('包含尚未載入的郵件，一次清除未讀標記'),
       icon: MailOpen,
       run: onMarkAllRead
     },
     {
       id: 'refresh',
       group: '指令',
-      title: '重新整理信箱',
-      subtitle: '重新載入資料夾、聯絡人與統計',
+      title: t('重新整理信箱'),
+      subtitle: t('重新載入資料夾、聯絡人與統計'),
       icon: RefreshCw,
       run: onRefresh
     },
     {
       id: 'settings',
       group: '指令',
-      title: '帳號與郵件伺服器設定',
-      subtitle: '設定 IMAP 收信、SMTP 寄信、密碼與顯示名稱',
+      title: t('帳號與郵件伺服器設定'),
+      subtitle: t('設定 IMAP 收信、SMTP 寄信、密碼與顯示名稱'),
       icon: Settings,
       run: onOpenSettings
     },
     {
       id: 'shortcuts',
       group: '指令',
-      title: '查看鍵盤快捷鍵',
-      subtitle: '像 Hotmail 一樣快，但更順手',
+      title: t('查看鍵盤快捷鍵'),
+      subtitle: t('像 Hotmail 一樣快，但更順手'),
       icon: Command,
       hint: '?',
       run: onShowShortcuts
@@ -164,7 +165,7 @@
     class="palette"
     role="dialog"
     aria-modal="true"
-    aria-label="指令面板"
+    aria-label={t('指令面板')}
     use:modalTrap={{ initialFocus: 'input' }}
     onkeydown={(e) => {
       // Esc must close even if focus left the input (e.g. after a
@@ -182,8 +183,8 @@
         bind:value={query}
         onkeydown={handleKeydown}
         type="text"
-        placeholder="輸入指令，或搜尋聯絡人直接寫信…"
-        aria-label="指令或聯絡人"
+        placeholder={t('輸入指令，或搜尋聯絡人直接寫信…')}
+        aria-label={t('指令或聯絡人')}
         autocomplete="off"
         spellcheck="false"
       />
@@ -194,12 +195,12 @@
       {#if results.length === 0}
         <div class="palette-empty">
           <span class="empty-icon"><Search size={20} strokeWidth={1.7} /></span>
-          <strong>找不到「{query}」相關的指令或聯絡人</strong>
-          <span>試試「新郵件」、「已讀」或聯絡人姓名</span>
+          <strong>{t('找不到「{query}」相關的指令或聯絡人', { query })}</strong>
+          <span>{t('試試「新郵件」、「已讀」或聯絡人姓名')}</span>
         </div>
       {:else}
         {#each grouped as group (group.label)}
-          <div class="palette-group-label">{group.label}</div>
+          <div class="palette-group-label">{t(group.label)}</div>
           {#each group.items as entry (entry.item.id)}
             {@const Icon = entry.item.icon}
             <button
@@ -224,7 +225,7 @@
               {#if entry.item.hint}
                 <kbd class="item-hint">{entry.item.hint}</kbd>
               {:else if entry.item.contact}
-                <span class="item-action">寫信</span>
+                <span class="item-action">{t('寫信')}</span>
               {/if}
             </button>
           {/each}
@@ -233,10 +234,10 @@
     </div>
 
     <footer class="palette-foot">
-      <span><kbd>↑</kbd><kbd>↓</kbd> 選取</span>
-      <span><kbd>↵</kbd> 執行</span>
-      <span><kbd>Esc</kbd> 關閉</span>
-      <span class="foot-brand"><UserRound size={12} /> WebMailA 指令中心</span>
+      <span><kbd>↑</kbd><kbd>↓</kbd> {t('選取')}</span>
+      <span><kbd>↵</kbd> {t('執行')}</span>
+      <span><kbd>Esc</kbd> {t('關閉')}</span>
+      <span class="foot-brand"><UserRound size={12} /> {t('WebMailA 指令中心')}</span>
     </footer>
   </section>
 </div>
