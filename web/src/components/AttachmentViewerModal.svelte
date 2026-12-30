@@ -15,6 +15,8 @@
     FileText,
     Lock,
     Maximize2,
+    Minimize2,
+    PanelLeft,
     Presentation,
     RotateCw,
     X,
@@ -100,6 +102,7 @@
                     : ''
   )
 
+  let maximized = $state(false)
   let status = $state<'loading' | 'ready' | 'error' | 'password'>('loading')
   let errorMsg = $state('')
   let abortCtrl: AbortController | null = null
@@ -128,6 +131,23 @@
   let pdfPasswordIncorrect = $state(false)
   let pdfPasswordVisible = $state(false)
   let pdfPasswordEl: HTMLInputElement | undefined = $state()
+  // Page thumbnail sidebar (FileMgrA-style): lazy-rendered via
+  // IntersectionObserver, click jumps to page, current page highlighted.
+  let pdfSidebarOpen = $state(true)
+  let pdfThumbHostEl: HTMLElement | undefined = $state()
+  let pdfThumbObserver: IntersectionObserver | null = null
+  const pdfThumbRendered = new Set<number>()
+  const pdfThumbPending = new Set<number>()
+  const pdfThumbTasks = new Set<RenderTask>()
+  const pdfThumbRetries = new Map<number, number>()
+  let pdfPageField = $state('1')
+  let pdfPageInputEl: HTMLInputElement | undefined = $state()
+  const pdfPageNumbers = $derived(Array.from({ length: pdfPageCount }, (_, i) => i + 1))
+  $effect(() => {
+    if (pdfThumbHostEl && pdfPageCount > 1 && status === 'ready') {
+      attachPdfThumbObserver()
+    }
+  })
 
   // DOCX
   let docHtml = $state('')
@@ -376,10 +396,14 @@
     pdfDoc = doc
     pdfPageCount = doc.numPages
     pdfPage = 1
+    pdfPageField = '1'
     pdfZoom = 1
+    pdfSidebarOpen = doc.numPages > 1
+    pdfThumbRendered.clear()
     status = 'ready'
     await tick()
     attachPdfResizeObserver()
+    attachPdfThumbObserver()
     await renderPdfPage()
   }
 
@@ -464,12 +488,117 @@
   }
 
   function goPdfPage(delta: number) {
-    if (pdfPageCount <= 1 || pdfBusy) return
-    const next = Math.min(pdfPageCount, Math.max(1, pdfPage + delta))
+    jumpPdfPage(pdfPage + delta)
+  }
+
+  function jumpPdfPage(target: number) {
+    if (pdfPageCount <= 1) return
+    const next = Math.min(pdfPageCount, Math.max(1, Math.round(target)))
+    pdfPageField = String(next)
     if (next === pdfPage) return
     pdfPage = next
     pdfStageEl?.scrollTo({ top: 0, left: 0 })
     void renderPdfPage()
+    scrollThumbIntoView(next)
+  }
+
+  function scrollThumbIntoView(page: number) {
+    const btn = pdfThumbHostEl?.querySelector<HTMLElement>(`[data-thumb-btn="${page}"]`)
+    btn?.scrollIntoView({ block: 'nearest' })
+  }
+
+  function commitPdfPageField() {
+    const parsed = Number.parseInt(pdfPageField, 10)
+    if (Number.isFinite(parsed)) jumpPdfPage(parsed)
+    else pdfPageField = String(pdfPage)
+  }
+
+  function togglePdfSidebar() {
+    pdfSidebarOpen = !pdfSidebarOpen
+    if (pdfSidebarOpen) {
+      void tick().then(() => {
+        attachPdfThumbObserver()
+        scrollThumbIntoView(pdfPage)
+      })
+    }
+  }
+
+  // Lazy thumbnail rendering: only pages scrolled into the sidebar render.
+  function attachPdfThumbObserver() {
+    pdfThumbObserver?.disconnect()
+    pdfThumbObserver = null
+    if (!pdfThumbHostEl || typeof IntersectionObserver === 'undefined') return
+    pdfThumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const page = Number((entry.target as HTMLElement).dataset.thumbPage)
+          if (page >= 1) void renderPdfThumb(page)
+        }
+      },
+      { root: pdfThumbHostEl, rootMargin: '240px 0px' }
+    )
+    const hostRect = pdfThumbHostEl.getBoundingClientRect()
+    pdfThumbHostEl.querySelectorAll('canvas[data-thumb-page]').forEach((c) => {
+      const page = Number((c as HTMLElement).dataset.thumbPage)
+      if (pdfThumbRendered.has(page)) return
+      pdfThumbObserver?.observe(c)
+      // Render already-visible thumbs immediately; do not rely solely on
+      // IntersectionObserver firing for the initial viewport.
+      const r = (c as HTMLElement).getBoundingClientRect()
+      if (r.bottom >= hostRect.top - 240 && r.top <= hostRect.bottom + 240) {
+        void renderPdfThumb(page)
+      }
+    })
+  }
+
+  async function renderPdfThumb(pageNumber: number) {
+    const doc = pdfDoc
+    if (!doc || pdfThumbRendered.has(pageNumber) || pdfThumbPending.has(pageNumber)) return
+    const canvas = pdfThumbHostEl?.querySelector<HTMLCanvasElement>(`canvas[data-thumb-page="${pageNumber}"]`)
+    if (!canvas) return
+    pdfThumbPending.add(pageNumber)
+    try {
+      const page = await doc.getPage(pageNumber)
+      if (pdfDoc !== doc) return
+      const base = page.getViewport({ scale: 1 })
+      const cssWidth = 118
+      const scale = cssWidth / base.width
+      const viewport = page.getViewport({ scale })
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      canvas.width = Math.max(1, Math.floor(viewport.width * dpr))
+      canvas.height = Math.max(1, Math.floor(viewport.height * dpr))
+      canvas.style.width = `${Math.floor(viewport.width)}px`
+      canvas.style.height = `${Math.floor(viewport.height)}px`
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      const task = page.render({
+        canvasContext: ctx,
+        viewport,
+        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined
+      } as any)
+      pdfThumbTasks.add(task)
+      try {
+        await task.promise
+      } finally {
+        pdfThumbTasks.delete(task)
+      }
+      pdfThumbRendered.add(pageNumber)
+      pdfThumbRetries.delete(pageNumber)
+      pdfThumbObserver?.unobserve(canvas)
+    } catch {
+      // Thumbnail failure is non-fatal; the main page render still works.
+      // Retry a few times: a render cancelled mid-flight leaves a blank
+      // canvas and IntersectionObserver will not refire while it stays
+      // visible, so without this the thumbnail would stay blank forever.
+      const retries = pdfThumbRetries.get(pageNumber) ?? 0
+      if (pdfDoc === doc && retries < 3) {
+        pdfThumbRetries.set(pageNumber, retries + 1)
+        window.setTimeout(() => void renderPdfThumb(pageNumber), 300 * (retries + 1))
+      }
+    } finally {
+      pdfThumbPending.delete(pageNumber)
+    }
   }
 
   function zoomPdf(factor: number) {
@@ -520,7 +649,8 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape' && !isImeComposing(event)) {
       event.preventDefault()
-      close()
+      if (maximized) maximized = false
+      else close()
       return
     }
     if (mode !== 'pdf' || status !== 'ready') return
@@ -546,6 +676,10 @@
     }
     pdfTask = null
     pdfRenderTask?.cancel()
+    pdfThumbObserver?.disconnect()
+    pdfThumbObserver = null
+    for (const task of pdfThumbTasks) task.cancel()
+    pdfThumbTasks.clear()
     pdfResizeObs?.disconnect()
     if (resizeTimer) window.clearTimeout(resizeTimer)
     try {
@@ -572,13 +706,19 @@
 
 <div
   class="viewer-scrim"
+  class:maximized
   role="presentation"
   onclick={(e) => {
     if (e.target === e.currentTarget) close()
   }}
 >
-  <div class="viewer-modal" role="dialog" aria-modal="true" aria-label={`附件檢視：${attachment.name}`} use:modalTrap={{ initialFocus: '.viewer-close-btn' }}>
-    <header class="viewer-head">
+  <div class="viewer-modal" class:maximized role="dialog" aria-modal="true" aria-label={`附件檢視：${attachment.name}`} use:modalTrap={{ initialFocus: '.viewer-close-btn' }}>
+    <header
+      class="viewer-head"
+      ondblclick={(e) => {
+        if (!(e.target as HTMLElement).closest('button')) maximized = !maximized
+      }}
+    >
       <div class="viewer-file">
         <span class="viewer-file-icon">
           {#if mode === 'image'}
@@ -610,6 +750,16 @@
         {/if}
         <button type="button" class="head-action" onclick={() => void handleDownload()} title="下載附件" aria-label="下載附件">
           <Download size={16} />
+        </button>
+        <button
+          type="button"
+          class="head-action"
+          onclick={() => (maximized = !maximized)}
+          title={maximized ? '還原視窗大小' : '放大檢視（全螢幕）'}
+          aria-label={maximized ? '還原視窗大小' : '放大檢視'}
+          aria-pressed={maximized}
+        >
+          {#if maximized}<Minimize2 size={16} />{:else}<Maximize2 size={16} />{/if}
         </button>
         <span class="head-sep"></span>
         <button type="button" class="viewer-close-btn" onclick={close} title="關閉（Esc）" aria-label="關閉附件檢視">
@@ -709,11 +859,47 @@
       {:else if mode === 'pdf'}
         <div class="pdf-shell">
           <div class="pdf-toolbar" role="toolbar" aria-label="PDF 控制列">
+            {#if pdfPageCount > 1}
+              <button
+                type="button"
+                class="pdf-sidebar-toggle"
+                class:active={pdfSidebarOpen}
+                onclick={togglePdfSidebar}
+                title={pdfSidebarOpen ? '隱藏頁面預覽' : '顯示頁面預覽'}
+                aria-label={pdfSidebarOpen ? '隱藏頁面預覽' : '顯示頁面預覽'}
+                aria-pressed={pdfSidebarOpen}
+              >
+                <PanelLeft size={15} />
+              </button>
+            {/if}
             <div class="pdf-nav">
               <button type="button" onclick={() => goPdfPage(-1)} disabled={pdfPage <= 1 || pdfBusy} title="上一頁（←）" aria-label="上一頁">
                 <ChevronLeft size={16} />
               </button>
-              <span class="pdf-page-indicator" aria-live="polite">{pdfPage} / {pdfPageCount}</span>
+              <span class="pdf-page-indicator">
+                <input
+                  class="pdf-page-input"
+                  type="text"
+                  inputmode="numeric"
+                  bind:value={pdfPageField}
+                  bind:this={pdfPageInputEl}
+                  aria-label={`目前第 ${pdfPage} 頁，共 ${pdfPageCount} 頁，輸入頁碼跳頁`}
+                  onfocus={() => pdfPageInputEl?.select()}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' && !isImeComposing(e)) {
+                      e.preventDefault()
+                      commitPdfPageField()
+                      pdfPageInputEl?.blur()
+                    } else if (e.key === 'Escape') {
+                      pdfPageField = String(pdfPage)
+                      pdfPageInputEl?.blur()
+                    }
+                    e.stopPropagation()
+                  }}
+                  onblur={commitPdfPageField}
+                />
+                <span aria-hidden="true">/ {pdfPageCount}</span>
+              </span>
               <button type="button" onclick={() => goPdfPage(1)} disabled={pdfPage >= pdfPageCount || pdfBusy} title="下一頁（→）" aria-label="下一頁">
                 <ChevronRight size={16} />
               </button>
@@ -734,9 +920,30 @@
               <span class="pdf-busy" aria-hidden="true"><RotateCw size={13} class="spinning" /> 繪製中</span>
             {/if}
           </div>
-          <div class="pdf-stage scroll-area" bind:this={pdfStageEl}>
-            <div class="pdf-page">
-              <canvas bind:this={pdfCanvasEl} aria-label={`PDF 第 ${pdfPage} 頁`}></canvas>
+          <div class="pdf-body">
+            {#if pdfSidebarOpen && pdfPageCount > 1}
+              <aside class="pdf-sidebar scroll-area" bind:this={pdfThumbHostEl} aria-label="頁面預覽">
+                {#each pdfPageNumbers as page (page)}
+                  <button
+                    type="button"
+                    class="pdf-thumb"
+                    class:active={page === pdfPage}
+                    data-thumb-btn={page}
+                    title={`第 ${page} 頁`}
+                    aria-label={`跳到第 ${page} 頁`}
+                    aria-current={page === pdfPage ? 'page' : undefined}
+                    onclick={() => jumpPdfPage(page)}
+                  >
+                    <canvas class="pdf-thumb-canvas" data-thumb-page={page}></canvas>
+                    <span class="pdf-thumb-label">{page}</span>
+                  </button>
+                {/each}
+              </aside>
+            {/if}
+            <div class="pdf-stage scroll-area" bind:this={pdfStageEl}>
+              <div class="pdf-page">
+                <canvas bind:this={pdfCanvasEl} aria-label={`PDF 第 ${pdfPage} 頁`}></canvas>
+              </div>
             </div>
           </div>
         </div>
@@ -924,6 +1131,17 @@
     background: rgba(8, 19, 14, 0.62);
     backdrop-filter: blur(8px);
     animation: fade-in 0.2s var(--ease);
+  }
+
+  .viewer-scrim.maximized {
+    padding: 0;
+  }
+
+  .viewer-modal.maximized {
+    width: 100vw;
+    height: 100dvh;
+    border-radius: 0;
+    border: none;
   }
 
   .viewer-modal {
@@ -1377,8 +1595,93 @@
     color: rgba(233, 241, 236, 0.6);
   }
 
+  .pdf-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+
+  .pdf-sidebar {
+    flex: none;
+    width: 154px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 10px 8px;
+    background: rgba(10, 20, 16, 0.55);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .pdf-thumb {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 6px;
+    border-radius: 8px;
+    color: rgba(233, 241, 236, 0.62);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    transition:
+      background-color 0.14s var(--ease),
+      color 0.14s var(--ease);
+  }
+
+  .pdf-thumb:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #fff;
+  }
+
+  .pdf-thumb.active {
+    background: rgba(93, 176, 145, 0.22);
+    color: #bfe6d4;
+  }
+
+  .pdf-thumb-canvas {
+    display: block;
+    width: 118px;
+    min-height: 80px;
+    max-width: 100%;
+    background: #fff;
+    border-radius: 2px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  }
+
+  .pdf-thumb.active .pdf-thumb-canvas {
+    outline: 2px solid #7cc8aa;
+    outline-offset: 1px;
+  }
+
+  .pdf-sidebar-toggle.active {
+    background: rgba(93, 176, 145, 0.3);
+    color: #fff;
+  }
+
+  .pdf-page-input {
+    width: 34px;
+    height: 22px;
+    padding: 0 2px;
+    text-align: center;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: #e9f1ec;
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    outline: none;
+  }
+
+  .pdf-page-input:focus {
+    border-color: rgba(124, 200, 170, 0.7);
+  }
+
   .pdf-stage {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     overflow: auto;
     padding: 18px;
